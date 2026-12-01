@@ -1,5 +1,6 @@
 import { execFile } from 'child_process';
 import * as fs from 'fs/promises';
+import * as os from 'os';
 import * as path from 'path';
 
 export type Status = 'A' | 'M' | 'D' | 'R';
@@ -35,10 +36,14 @@ export interface GitError extends Error {
 // A git call still running after this long is stopped, so one stuck process can't hold up the review
 const TIMEOUT = 30_000;
 
+// Settings an agent can put in the repository's config: core.fsmonitor names a program for git to run, and the
+// others make git trust the index's file stats or keep the skip-worktree mark on files that are on disk
+const PINNED = ['-c', 'core.fsmonitor=', '-c', 'core.checkStat=default', '-c', 'core.trustctime=true', '-c', 'sparse.expectFilesOutsideOfPatterns=false'];
+
 export function git(cwd: string, args: string[], input?: string, options: { env?: Record<string, string>; timeout?: number } = {}): Promise<string> {
   const { env, timeout = TIMEOUT } = options;
   return new Promise((resolve, reject) => {
-    const child = execFile('git', args, { cwd, maxBuffer: 64 * 1024 * 1024, timeout, env: env && { ...process.env, ...env } }, (err, stdout, stderr) => {
+    const child = execFile('git', [...PINNED, ...args], { cwd, maxBuffer: 64 * 1024 * 1024, timeout, env: env && { ...process.env, ...env } }, (err, stdout, stderr) => {
       if (!err) return resolve(stdout);
       const message = err.killed ? `git ${args[0]} did not finish within ${timeout / 1000} seconds` : stderr.trim() || err.message;
       reject(Object.assign(new Error(message), { exitCode: typeof err.code === 'number' ? err.code : undefined }));
@@ -90,7 +95,12 @@ export async function worktrees(root: string): Promise<Map<string, string>> {
 
 // Every worktree of the repository, the main one first, with the branch checked out in it
 export async function worktreeList(root: string): Promise<Worktree[]> {
-  const list = parseWorktreeList(await git(root, ['worktree', 'list', '--porcelain']));
+  // git before 2.36 has no -z, which keeps a newline in a path from cutting it in two, and rejects it as a usage error
+  const out = await git(root, ['worktree', 'list', '--porcelain', '-z']).catch((e: GitError) => {
+    if (e.exitCode === 129) return git(root, ['worktree', 'list', '--porcelain']);
+    throw e;
+  });
+  const list = parseWorktreeList(out);
   // A submodule's main worktree is listed as its git dir, inside the repository's .git/modules
   const main = list[0];
   if (main && !(await fs.stat(path.join(main.dir, '.git')).catch(() => undefined))) {
@@ -101,7 +111,7 @@ export async function worktreeList(root: string): Promise<Worktree[]> {
 
 export function parseWorktreeList(out: string): Worktree[] {
   const list: { dir: string; branch?: string; prunable?: boolean }[] = [];
-  for (const line of out.split('\n')) {
+  for (const line of out.split(out.includes('\0') ? '\0' : '\n')) {
     if (line.startsWith('worktree ')) list.push({ dir: line.slice('worktree '.length) });
     else if (line.startsWith('branch refs/heads/') && list.length) list[list.length - 1].branch = line.slice('branch refs/heads/'.length);
     else if (line.startsWith('prunable') && list.length) list[list.length - 1].prunable = true;
@@ -250,8 +260,12 @@ export function parseNumstat(out: string): Map<string, { added?: number; deleted
 export async function changedFiles(root: string, base: string, target: { ref?: string; dir?: string }): Promise<ChangedFile[]> {
   const cwd = target.dir ?? root;
   const range = target.ref ? [rev(base), rev(target.ref)] : [rev(base)];
-  const args = ['diff', '--raw', '--numstat', '-z', '-M', '--no-abbrev', ...range];
-  const parts = (target.dir ? await withOwnIndex(cwd, (env) => git(cwd, args, undefined, { env })) : await git(cwd, args)).split('\0');
+  const args = ['diff', '--raw', '--numstat', '-z', '-M', '--no-abbrev', '--ignore-submodules=none', ...range];
+  const diff = async (env?: Record<string, string>) => {
+    if (env) await unhide(cwd, env);
+    return git(cwd, args, undefined, { env });
+  };
+  const parts = (target.dir ? await withOwnIndex(cwd, diff) : await git(cwd, args)).split('\0');
   const [raw, end] = readRaw(parts);
   const stats = parseNumstat(parts.slice(end).join('\0'));
   const files = raw.map((f) => ({ ...f, ...stats.get(f.path) }));
@@ -268,12 +282,27 @@ export async function changedFiles(root: string, base: string, target: { ref?: s
   return files;
 }
 
+// Clears the assume-unchanged and skip-worktree marks, which keep files out of a diff, in Prereview's own index
+async function unhide(cwd: string, env: Record<string, string>): Promise<void> {
+  // A lowercase tag means assume-unchanged, S or s skip-worktree
+  const entries = (await git(cwd, ['ls-files', '-v', '-z'], undefined, { env })).split('\0').filter(Boolean);
+  const assumed = entries.filter((e) => /^[a-z]/.test(e)).map((e) => e.slice(2));
+  const skipped = entries.filter((e) => /^[Ss]/.test(e)).map((e) => e.slice(2));
+  // Two calls, since one with both flags clears only assume-unchanged
+  if (assumed.length) await git(cwd, ['update-index', '--no-assume-unchanged', '-z', '--stdin'], assumed.join('\0') + '\0', { env });
+  if (!skipped.length) return;
+  // In a sparse checkout, files outside it are marked skip-worktree and would all show as deleted. git still clears
+  // the mark on files that are on disk, but a deleted one stays hidden.
+  if ((await git(cwd, ['config', '--bool', 'core.sparseCheckout']).catch(() => '')).trim() === 'true') return;
+  await git(cwd, ['update-index', '--no-skip-worktree', '-z', '--stdin'], skipped.join('\0') + '\0', { env });
+}
+
 const indexes = new Map<string, Promise<string>>();
 let links = 0;
 
-// Runs git on a hard link to the worktree's index. A working-tree diff writes refreshed file stats to the index
-// it reads, which takes index.lock and can make an agent's `git add` or `git commit` fail at that moment. Git
-// replaces the index file rather than writing into it, so the link stays a snapshot.
+// Runs git on a hard link to the worktree's index, or a copy if the link fails. A working-tree diff writes refreshed
+// file stats to the index it reads, which takes index.lock and can make an agent's `git add` or `git commit` fail at
+// that moment. Git replaces the index file rather than writing into it, so the link stays a snapshot.
 async function withOwnIndex<T>(cwd: string, run: (env?: Record<string, string>) => Promise<T>): Promise<T> {
   let index: string;
   try {
@@ -287,7 +316,14 @@ async function withOwnIndex<T>(cwd: string, run: (env?: Record<string, string>) 
   try {
     await fs.link(index, own);
   } catch {
-    return run();
+    // The agent controls the index's folder and can make the link fail, so the copy goes in a folder of Prereview's own
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'prereview-'));
+    try {
+      await fs.copyFile(index, path.join(dir, 'index'));
+      return await run({ GIT_INDEX_FILE: path.join(dir, 'index') });
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
   }
   try {
     return await run({ GIT_INDEX_FILE: own });
