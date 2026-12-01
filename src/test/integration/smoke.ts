@@ -1,5 +1,6 @@
 // Runs inside VS Code, started by runTests.ts, against its one-file repository.
 import * as assert from 'assert';
+import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -295,6 +296,62 @@ const tests: [string, () => Promise<void>][] = [
         assert.strictEqual(await tone('passed'), 'passed');
       } finally {
         window.showWarningMessage = ask;
+      }
+    },
+  ],
+  [
+    // The notes spike's scriptable questions: notes from a controller without commenting ranges show in review diffs,
+    // the + on a note's line toggles it, the + below it starts a thread, and a note above line 1 leaves its + free
+    'shows the walkthrough notes at their code, where the + on their line toggles them',
+    async () => {
+      const lines = Array.from({ length: 10 }, (_, i) => `line ${i + 1}`);
+      fs.writeFileSync(path.join(root(), 'tour.ts'), lines.join('\n') + '\n');
+      const commit = (...args: string[]) => execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { cwd: root() });
+      commit('add', 'tour.ts');
+      commit('commit', '-qm', 'tour');
+      lines[5] = 'six';
+      fs.writeFileSync(path.join(root(), 'tour.ts'), lines.join('\n') + '\n');
+      fs.writeFileSync(path.join(root(), 'added.ts'), 'a\nb\n');
+      const data = JSON.parse(fs.readFileSync(review.filePath, 'utf8'));
+      const walkthrough = { steps: [{ id: 'tour', title: 'Tour', body: 'Line six.', code: ['tour.ts:6', 'added.ts'] }] };
+      fs.writeFileSync(review.filePath, JSON.stringify({ ...data, walkthrough }));
+      await review.refresh();
+      await until(() => !!review.coverage()?.steps.length);
+      const editor = (file: string) => (vscode.window.activeTextEditor?.document.uri.fsPath === path.join(root(), file) ? vscode.window.activeTextEditor : undefined);
+      const boxes = () => vscode.window.visibleTextEditors.filter((e) => e.document.uri.scheme === 'comment').length;
+      // Whether the + on a line, as Add Comment does it, opens a comment box
+      const opens = async (file: string, line: number) => {
+        editor(file)!.selection = new vscode.Selection(line, 0, line, 0);
+        const before = boxes();
+        await vscode.commands.executeCommand('workbench.action.addComment');
+        await until(() => boxes() > before);
+        await sleep(500);
+        return boxes() > before;
+      };
+      await vscode.commands.executeCommand('prereview.continueWalkthrough');
+      await until(() => !!editor('tour.ts'));
+      assert.ok(editor('tour.ts'), 'the first stop opened');
+      await sleep(1000);
+      // The note sits below line 5, right above the changed line 6
+      assert.strictEqual(await opens('tour.ts', 4), false, "the + on the note's line opened a comment box instead of toggling the note");
+      assert.strictEqual(await opens('tour.ts', 5), true, 'the + below the note opened no comment box');
+      await vscode.commands.executeCommand('prereview.nextStop');
+      await until(() => !!editor('added.ts'));
+      await sleep(1000);
+      assert.strictEqual(await opens('added.ts', 0), true, 'the + on line 1 under a note above the file opened no comment box');
+
+      // Without preview tabs, each stop opens a tab of its own
+      const config = vscode.workspace.getConfiguration('workbench.editor');
+      try {
+        await config.update('enablePreview', false, vscode.ConfigurationTarget.Global);
+        const tabs = () => vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter((t) => t.input instanceof vscode.TabInputTextDiff).length;
+        const before = tabs();
+        await vscode.commands.executeCommand('prereview.previousStop');
+        await vscode.commands.executeCommand('prereview.nextStop');
+        await sleep(1000);
+        console.log(`spike: ${tabs() - before} more diff tabs after two stops with workbench.editor.enablePreview off`);
+      } finally {
+        await config.update('enablePreview', undefined, vscode.ConfigurationTarget.Global);
       }
     },
   ],

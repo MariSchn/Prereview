@@ -7,16 +7,23 @@ import { orderFiles } from '../fileTree';
 import { ChangedFile, Hunk, git } from '../git';
 import { CodeRef, ReviewData, Step } from '../model';
 import {
+  TourContext,
+  completedFiles,
   coverage,
   entryFlag,
   existingFiles,
   filesInSteps,
   fixRequest,
+  hunkKey,
   notInWalkthrough,
+  notePlace,
   readingRank,
   stepChange,
   stepHash,
+  stepState,
+  stopKey,
   threadInStep,
+  tourSteps,
   unsafeNames,
   walkthroughState,
 } from '../walkthrough';
@@ -184,4 +191,87 @@ test('Changed Files gives each file its steps, its first note and what the walkt
   );
   assert.deepStrictEqual(found.get('b.ts')?.entries, ['Step 1 · one, lines 3–4', 'Step 2 · two: Its use']);
   assert.strictEqual(filesInSteps([], files).size, 0);
+});
+
+const tour = (context: Partial<TourContext> = {}): TourContext => ({ present: new Set(), visited: new Set(), reviewed: () => false, since: () => undefined, ...context });
+
+test('the tour takes the steps in order, then the changes no step claims, then the mechanical steps, one stop per entry', () => {
+  const files = [changed('a.ts'), changed('b.ts'), changed('c.ts'), { ...changed('gone.ts'), status: 'D' as const }];
+  const hunks = new Map([
+    ['a.ts', [lines(10, 2), lines(30, 1)]],
+    ['b.ts', [lines(5, 1)]],
+    ['c.ts', [lines(1, 3, 0)]],
+    ['gone.ts', [{ start: 0, added: 0, deleted: 4 }]],
+  ]);
+  const list = [
+    entries('rename', [{ file: 'c.ts' }], true),
+    entries('cart', [{ file: 'a.ts', startLine: 10, endLine: 11, note: 'total()' }, { file: 'README.md', startLine: 4, endLine: 6 }, { file: 'nowhere.ts' }]),
+    entries('api', [{ file: 'b.ts' }, { file: 'gone.ts' }]),
+  ];
+  const steps = tourSteps(list, files, hunks, tour({ present: new Set(['README.md']) }));
+  assert.deepStrictEqual(
+    steps.map((t) => [t.step?.id, t.number, t.stops.map((s) => [s.file, s.note, s.line])]),
+    [
+      // A file that doesn't exist isn't a stop; one that is unchanged opens as it is
+      ['cart', 2, [['a.ts', 9, 10], ['README.md', 3, 4]]],
+      ['api', 3, [['b.ts', 4, 5], ['gone.ts', 0, 1]]],
+      [undefined, undefined, [['a.ts', 29, 30]]],
+      // An added file's note goes above its first line
+      ['rename', 1, [['c.ts', 0, 1]]],
+    ],
+  );
+  assert.deepStrictEqual([steps[0].stops[0].key, steps[2].stops[0].key], [stopKey('cart', 0), hunkKey('a.ts', hunks.get('a.ts')!, hunks.get('a.ts')![1])]);
+});
+
+test("a note goes above the entry's first changed line, after the line a deletion follows, or above the entry without changes", () => {
+  assert.deepStrictEqual(notePlace({ startLine: 12 }, [lines(10, 5)]), { note: 11, line: 12 });
+  assert.deepStrictEqual(notePlace({}, [lines(20, 1), { start: 7, added: 0, deleted: 2 }]), { note: 7, line: 7 });
+  assert.deepStrictEqual(notePlace({ startLine: 40 }, []), { note: 39, line: 40 });
+  assert.deepStrictEqual(notePlace({}, [{ start: 0, added: 0, deleted: 0 }]), { note: 1, line: 1 });
+});
+
+test('changes no step claims are visited by their content, and a step changed since reviewed has stops only in its changed files', () => {
+  const files = [changed('a.ts'), changed('b.ts'), changed('new.ts')];
+  const moved = { ...lines(3, 1), id: 'x' };
+  const hunks = new Map([['a.ts', [lines(1, 1)]], ['b.ts', [lines(1, 1)]], ['new.ts', [moved]]]);
+  const list = [entries('s', [{ file: 'a.ts' }, { file: 'b.ts' }])];
+  const before = { ...lines(9, 1), id: 'x' };
+  const visited = new Set([hunkKey('new.ts', [before], before)]);
+  const steps = tourSteps(list, files, hunks, tour({ visited, since: () => ['b.ts'] }));
+  assert.deepStrictEqual(steps[0].stops.map((s) => [s.file, s.since]), [['b.ts', true]]);
+  assert.strictEqual(steps[1].reviewed, true);
+  assert.strictEqual(tourSteps(list, files, new Map([...hunks, ['new.ts', [{ ...moved, id: 'y' }]]]), tour({ visited }))[1].reviewed, false);
+});
+
+test('changes no step claims with the same content in one file are stops of their own', () => {
+  const hunks = new Map([['x.ts', [{ ...lines(2, 1, 1), id: 'same' }, { ...lines(10, 1, 1), id: 'same' }]]]);
+  const [rest] = tourSteps([], [changed('x.ts')], hunks, tour());
+  assert.deepStrictEqual(rest.stops.map((s) => s.line), [2, 10]);
+  assert.strictEqual(new Set(rest.stops.map((s) => s.key)).size, 2);
+});
+
+test("a step is reviewed when its files are viewed or its mark matches, and changed since reviewed once it doesn't", () => {
+  const s = entries('s', [{ file: 'a.ts', note: 'n' }]);
+  const files = [changed('a.ts')];
+  const blob = () => 'b1';
+  const mark = { hash: stepHash(s), blobs: { 'a.ts': 'b1' } };
+  assert.strictEqual(stepState(s, files, undefined, blob, () => true), 'reviewed');
+  assert.strictEqual(stepState(s, files, undefined, blob, () => false), 'unreviewed');
+  assert.strictEqual(stepState(s, files, mark, blob, () => false), 'reviewed');
+  assert.strictEqual(stepState(s, files, mark, () => 'b2', () => false), 'changed');
+  assert.strictEqual(stepState({ ...s, body: 'rewritten' }, files, mark, blob, () => false), 'changed');
+  // New line numbers alone don't count
+  assert.strictEqual(stepState(entries('s', [{ file: 'a.ts', startLine: 3, endLine: 4, note: 'n' }]), files, mark, blob, () => false), 'reviewed');
+});
+
+test('a file is complete once a reviewed step claims each of its hunks, or no step does and the tour visited it', () => {
+  const files = [changed('cart.ts'), changed('promo.ts'), changed('yarn.lock', true)];
+  const hunks = new Map([['cart.ts', [lines(10, 2), lines(40, 1), lines(80, 1)]], ['promo.ts', [lines(1, 1)]], ['yarn.lock', [lines(1, 1)]]]);
+  const list = [entries('a', [{ file: 'cart.ts', startLine: 10, endLine: 12 }]), entries('b', [{ file: 'cart.ts', startLine: 40, endLine: 40 }, { file: 'yarn.lock' }])];
+  const done = (reviewed: string[], visited: number[]) =>
+    completedFiles(list, (s) => reviewed.includes(s.id), files, hunks, (_, h) => visited.includes(h.start)).map((f) => f.path);
+  assert.deepStrictEqual(done(['a'], []), []);
+  assert.deepStrictEqual(done(['a', 'b'], []), []);
+  assert.deepStrictEqual(done(['a', 'b'], [80]), ['cart.ts']);
+  assert.deepStrictEqual(done([], [1]), ['promo.ts']);
 });

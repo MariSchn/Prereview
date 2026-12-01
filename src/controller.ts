@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { Checks } from './checks';
-import { CommentsController, ReviewComment } from './comments';
+import { CommentsController, ReviewComment, WalkthroughNotes } from './comments';
 import { TreeNode, flatten } from './fileTree';
 import { FileItem, FilesView } from './filesView';
 import { ChangedFile, branches, commitOf, defaultBase, git, gitVersion, repoRoot, submodules, worktrees } from './git';
@@ -10,12 +10,13 @@ import { FileError, Thread, ThreadStatus, checkPastable, countStatuses, describe
 import { Overview, VIEW_TYPE, confirmDelete } from './overview';
 import { Review, ReviewChange, SCHEME, contentProvider, createReview, deleteReview } from './review';
 import { ReviewEntry, ReviewsView, Suggestion, allReviews, countsLabel, entryLabel, reviewRoot } from './reviewsView';
-import { steps, walkthroughState } from './walkthrough';
+import { Stop, TourStep, steps, walkthroughState } from './walkthrough';
 
 const ACTIVE_KEY = 'prereview.activeReview';
 const TERMINAL_KEY = 'prereview.agentTerminal';
 const REVIEW_AGENT_TERMINAL_KEY = 'prereview.reviewAgentTerminal';
 const HIDE_VIEWED_KEY = 'prereview.hideViewed';
+const NOTES_HIDDEN_KEY = 'prereview.notesHidden';
 
 // Which prompt to give an agent: the agent's, the review agent's, or the one asking the agent for a walkthrough
 type Prompt = 'agent' | 'reviewAgent' | 'walkthrough';
@@ -25,6 +26,7 @@ type Prompt = 'agent' | 'reviewAgent' | 'walkthrough';
 export class Controller implements vscode.Disposable {
   review?: Review;
   private readonly comments: CommentsController;
+  private readonly notes: WalkthroughNotes;
   private readonly reviews = new ReviewsView();
   private readonly reviewsTree: vscode.TreeView<ReviewEntry | Suggestion>;
   private readonly files = new FilesView();
@@ -45,10 +47,16 @@ export class Controller implements vscode.Disposable {
   private stepCount = 0;
   private arrival?: NodeJS.Timeout;
   private announced = new Set<string>();
+  // Whether the walkthrough tour is on: the current step's notes show, and V goes to the next stop on its current one
+  private touring = false;
+  private notesHidden: boolean;
+  // Counts the updates of the tour's notes, so a slow one doesn't replace a later one
+  private tourVersion = 0;
   readonly restored: Promise<void>;
 
   constructor(private readonly context: vscode.ExtensionContext) {
     this.comments = new CommentsController(vscode.Uri.joinPath(context.extensionUri, 'media'));
+    this.notes = new WalkthroughNotes(vscode.Uri.joinPath(context.extensionUri, 'media'));
     this.reviewsTree = vscode.window.createTreeView('prereview.reviews', { treeDataProvider: this.reviews });
     this.tree = vscode.window.createTreeView('prereview.files', {
       treeDataProvider: this.files,
@@ -61,6 +69,7 @@ export class Controller implements vscode.Disposable {
       (thread) => (this.review ? openThread(this.review, thread) : Promise.resolve()),
       this.checks,
       (filePath) => this.stopChecks(filePath),
+      (key, file, line) => this.openStopByKey(key, file, line),
     );
     this.statusItem.command = 'prereview.openOverview';
     this.disposables = [
@@ -74,6 +83,7 @@ export class Controller implements vscode.Disposable {
       this.checks,
       this.checks.onDidChange(() => void this.overview.update()),
       this.comments,
+      this.notes,
       this.tree,
       this.overview,
       this.statusItem,
@@ -96,6 +106,7 @@ export class Controller implements vscode.Disposable {
         this.review?.markRead(this.review.data.threads.filter((t) => t.file && files.has(t.file)).map((t) => t.id));
       }),
       vscode.workspace.onDidChangeWorkspaceFolders(() => this.repository()),
+      vscode.workspace.onDidChangeConfiguration((e) => e.affectsConfiguration('comments.visible') && void this.overview.update()),
       this.tree.onDidChangeCheckboxState(async (event) => {
         try {
           for (const [node, state] of event.items) {
@@ -111,6 +122,8 @@ export class Controller implements vscode.Disposable {
     ];
     this.files.hideViewed = context.workspaceState.get<boolean>(HIDE_VIEWED_KEY) ?? false;
     void vscode.commands.executeCommand('setContext', 'prereview.hidingViewed', this.files.hideViewed);
+    this.notesHidden = context.workspaceState.get<boolean>(NOTES_HIDDEN_KEY) ?? false;
+    void vscode.commands.executeCommand('setContext', 'prereview.notesHidden', this.notesHidden);
     this.restored = this.restore();
   }
 
@@ -175,6 +188,7 @@ export class Controller implements vscode.Disposable {
     this.listener?.dispose();
     this.review?.dispose();
     this.review = next;
+    this.touring = false;
     this.files.review = next;
     this.comments.setReview(next);
     this.overview.setReview(next);
@@ -203,8 +217,8 @@ export class Controller implements vscode.Disposable {
     if (review) {
       const viewed = review.files.filter((f) => review.viewState(f) === 'viewed').length;
       const updated = review.files.filter((f) => review.viewState(f) === 'updated').length;
-      const reviewed = steps(review.data).map((s) => review.stepReviewed(s)).filter((r) => r !== undefined);
-      const progress = reviewed.length ? ` · ${reviewed.filter((r) => r).length} of ${reviewed.length} steps` : '';
+      const counted = review.progress();
+      const progress = counted.total ? ` · ${counted.reviewed} of ${counted.total} steps` : '';
       this.tree.description = review.title;
       this.tree.message = review.fileError
         ? `The review file ${describeFileError(review.fileError)}. Comments can't be saved until it is fixed.`
@@ -232,6 +246,7 @@ export class Controller implements vscode.Disposable {
     this.counts = next;
     this.updateViewedContext();
     this.updateActiveFile();
+    void this.updateTour();
     const noFiles = !!review && review.files.length === 0;
     const clean = noFiles && !review.changesError && review.data.threads.length === 0;
     const setContext = (key: string, value: unknown) => vscode.commands.executeCommand('setContext', key, value);
@@ -242,6 +257,7 @@ export class Controller implements vscode.Disposable {
     setContext('prereview.changedSinceHandoff', !!review?.changedSinceHandoff().length);
     setContext('prereview.canUndo', !!review?.canUndo);
     setContext('prereview.walkthrough', review && walkthroughState(review.data));
+    setContext('prereview.hasWalkthrough', !!review && steps(review.data).length > 0);
   }
 
   // Tells about a walkthrough that arrived while the overview is hidden, once per review. Agents may write it in several
@@ -327,6 +343,172 @@ export class Controller implements vscode.Disposable {
     await (reviewAgent ? review.handOffToReviewAgent() : prompt === 'walkthrough' ? review.handOffForWalkthrough() : review.handOff());
     terminal.show();
     terminal.sendText(text, false);
+  }
+
+  // Shows the current step's notes and publishes the current stop's documents while the tour is on. A stop's title bar
+  // shows Next Stop, and V goes there, also in a stop beside the overview while the overview has the focus.
+  private async updateTour(): Promise<void> {
+    const version = ++this.tourVersion;
+    const review = this.review;
+    const plan = review && this.touring ? await review.tourSteps() : [];
+    if (version !== this.tourVersion) return;
+    const at = review && locate(plan, review.tour.stop);
+    let documents: string[] = [];
+    if (review && at) {
+      const stop = at.step.stops[at.index];
+      const file = review.files.find((f) => f.path === stop.file);
+      const since = file && stop.since && at.step.step ? review.sinceReviewedUris(at.step.step, file).map(String) : [];
+      documents = file ? [...review.documentsOf(file), ...since] : [review.headUri(stop.file).toString()];
+      if (this.notesHidden) this.notes.hide();
+      else this.notes.show(review, at.step, steps(review.data).length, stop.key);
+    } else {
+      this.notes.hide();
+    }
+    void vscode.commands.executeCommand('setContext', 'prereview.inStep', documents);
+  }
+
+  // Opens a stop of the tour: in its diff in the preview tab, with the cursor on its first changed line, or for an entry
+  // in an unchanged file, the file. Only from the overview does it open beside.
+  private async openStop(stop: Stop, beside = false, line = stop.line): Promise<void> {
+    const review = this.review;
+    if (!review) return;
+    this.touring = true;
+    await review.setTour({ ...review.tour, stop: stop.key });
+    const at = new vscode.Position(line - 1, 0);
+    const selection = new vscode.Range(at, at);
+    const viewColumn = beside ? vscode.ViewColumn.Beside : undefined;
+    const file = review.files.find((f) => f.path === stop.file);
+    const step = steps(review.data).find((s) => s.id === stop.step);
+    if (!file) await vscode.window.showTextDocument(review.headUri(stop.file), { selection, preview: true, viewColumn });
+    else if (stop.since && step) {
+      const title = `${path.posix.basename(file.path)} (since reviewed)`;
+      await vscode.commands.executeCommand('vscode.diff', ...review.sinceReviewedUris(step, file), title, { preview: true, selection, viewColumn });
+    } else await openDiff(review, file, selection, beside);
+    await this.updateTour();
+  }
+
+  // Opens the current stop, or the first stop of the first step not reviewed
+  private async continueTour(beside = false): Promise<void> {
+    const review = this.review;
+    if (!review) return;
+    const plan = await review.tourSteps();
+    const at = locate(plan, review.tour.stop);
+    if (at && !at.step.reviewed) return this.openStop(at.step.stops[at.index], beside);
+    const next = plan.find((t) => !t.reviewed && t.stops.length);
+    if (!next) return void vscode.window.showInformationMessage("That's the whole walkthrough.");
+    await this.openStop(firstStop(next, review.tour.visited), beside);
+  }
+
+  // Notes the stop as visited and opens the next, for the changes no step claims the next not visited. After a step's
+  // last stop, once every stop of it was visited, the step is reviewed and the tour moves into the next step not
+  // reviewed; with a stop skipped, it goes back to that one. A step already reviewed is left as it is.
+  private async nextStop(): Promise<void> {
+    const review = this.review;
+    if (!review) return;
+    const plan = await review.tourSteps();
+    const at = locate(plan, review.tour.stop);
+    if (!at || !this.touring) return this.continueTour();
+    const stop = at.step.stops[at.index];
+    const visited = [...new Set([...review.tour.visited, stop.key])];
+    await review.setTour({ stop: stop.key, visited });
+    const after = at.step.stops.slice(at.index + 1);
+    const unvisited = (stops: Stop[]) => stops.find((s) => !visited.includes(s.key));
+    const next = (at.step.step ? after[0] : unvisited(after)) ?? (at.step.reviewed ? undefined : unvisited(at.step.stops));
+    if (next) return this.openStop(next);
+    if (!at.step.reviewed) await this.completeStep(at.step);
+    await this.goToNextStep(at.step);
+  }
+
+  private async previousStop(): Promise<void> {
+    const review = this.review;
+    if (!review) return;
+    const plan = await review.tourSteps();
+    const at = locate(plan, review.tour.stop);
+    if (!at || !this.touring) return this.continueTour();
+    const before = at.index > 0 ? at.step.stops[at.index - 1] : plan.slice(0, at.i).reverse().find((t) => t.stops.length)?.stops.at(-1);
+    if (!before) return void vscode.window.showInformationMessage('This is the first stop of the walkthrough.');
+    await this.openStop(before);
+  }
+
+  // Marks the current step reviewed, whatever was visited of it, and moves into the next one not reviewed
+  private async markStepReviewed(): Promise<void> {
+    const review = this.review;
+    if (!review) return;
+    const at = locate(await review.tourSteps(), review.tour.stop);
+    if (!at) return void vscode.window.showInformationMessage('Start the walkthrough first.');
+    await this.completeStep(at.step);
+    await this.goToNextStep(at.step);
+  }
+
+  // Marks a step reviewed or, for the changes no step claims, every stop visited, and ticks the files that leaves
+  // nothing unread in
+  private async completeStep(step: TourStep): Promise<void> {
+    const review = this.review!;
+    if (step.step) return review.setStepReviewed(step.step, true);
+    await review.setTour({ ...review.tour, visited: [...new Set([...review.tour.visited, ...step.stops.map((s) => s.key)])] });
+    await review.setViewed(review.completed(review.files.filter((f) => step.stops.some((s) => s.file === f.path))), true);
+  }
+
+  // Opens the next step not reviewed after this one, or else before it
+  private async goToNextStep(from: TourStep): Promise<void> {
+    const review = this.review!;
+    const plan = await review.tourSteps();
+    const i = plan.findIndex((t) => t.step?.id === from.step?.id);
+    const next = [...plan.slice(i + 1), ...plan.slice(0, i + 1)].find((t) => !t.reviewed && t.stops.length);
+    if (!next) return void vscode.window.showInformationMessage("That's the whole walkthrough.");
+    await this.openStop(firstStop(next, review.tour.visited));
+  }
+
+  // A step's files from when it was marked reviewed to now, the current step's without an id
+  private async showSinceReviewed(id?: string): Promise<void> {
+    const review = this.review;
+    if (!review) return;
+    id ??= locate(await review.tourSteps(), review.tour.stop)?.step.step?.id;
+    const step = steps(review.data).find((s) => s.id === id);
+    const files = step ? review.sinceReviewed(step) : [];
+    if (!step || !files.length) {
+      const text = step && review.stepState(step) === 'changed' ? "Only the step's text changed since you reviewed it." : "The step hasn't changed since you reviewed it.";
+      return void vscode.window.showInformationMessage(text);
+    }
+    const resources = files.map((f) => {
+      const uris = review.sinceReviewedUris(step, f);
+      return [uris[1], ...uris];
+    });
+    await vscode.commands.executeCommand('vscode.changes', `Since reviewed: ${step.title}`, resources);
+  }
+
+  // A stop clicked in the overview, which opens beside it; one that isn't a stop now opens like a mention
+  private async openStopByKey(key: string, file: string, line?: number): Promise<void> {
+    const review = this.review;
+    if (!review) return;
+    const stop = (await review.tourSteps()).flatMap((t) => t.stops).find((s) => s.key === key);
+    await (stop ? this.openStop(stop, true) : this.openPath(file, line));
+  }
+
+  // A mention in a note keeps the tour: a stop of the current step at the line becomes the current one, and anything
+  // else opens like a stop, for Continue to come back from
+  private async openNoteLink(file: string, line?: number): Promise<void> {
+    const review = this.review;
+    if (!review) return;
+    const at = locate(await review.tourSteps(), review.tour.stop);
+    const stop = at?.step.stops.find((s) => s.file === file && (!s.lines || line === undefined || (line >= s.lines.start && line <= s.lines.end)));
+    if (stop) return this.openStop(stop, false, line ?? stop.line);
+    const pos = line ? new vscode.Position(line - 1, 0) : undefined;
+    // Notes link only changed files
+    const changed = review.files.find((f) => f.path === file);
+    if (changed) await openDiff(review, changed, pos && new vscode.Range(pos, pos));
+  }
+
+  private leaveTour(): void {
+    this.touring = false;
+    void this.updateTour();
+  }
+
+  private setNotesHidden(hidden: boolean): void {
+    this.notesHidden = hidden;
+    void this.context.workspaceState.update(NOTES_HIDDEN_KEY, hidden);
+    void vscode.commands.executeCommand('setContext', 'prereview.notesHidden', hidden);
+    void this.updateTour();
   }
 
   private async markViewedAndNext(arg?: FileItem | ChangedFile | vscode.Uri): Promise<void> {
@@ -442,6 +624,7 @@ export class Controller implements vscode.Disposable {
       }),
       command('prereview.openOverview', () => overview.show()),
       command('prereview.openDiff', (arg: FileItem | ChangedFile, options?: { beside?: boolean }) => {
+        this.leaveTour();
         const file = this.fileArg(arg);
         if (this.review && file) return openDiff(this.review, file, undefined, options?.beside);
       }),
@@ -548,7 +731,18 @@ export class Controller implements vscode.Disposable {
       command('prereview.nextThread', () => this.goToThread(1)),
       command('prereview.previousThread', () => this.goToThread(-1)),
       command('prereview.applySuggestion', (threadId: string, commentId: string) => this.review?.applySuggestion(threadId, commentId)),
-      command('prereview.openPath', (file: string, line?: number) => this.openPath(file, line)),
+      command('prereview.openPath', (file: string, line?: number) => {
+        this.leaveTour();
+        return this.openPath(file, line);
+      }),
+      command('prereview.openNoteLink', (file: string, line?: number) => this.openNoteLink(file, line)),
+      command('prereview.continueWalkthrough', (options?: { beside?: boolean }) => this.continueTour(options?.beside)),
+      command('prereview.nextStop', () => this.nextStop()),
+      command('prereview.previousStop', () => this.previousStop()),
+      command('prereview.markStepReviewed', () => this.markStepReviewed()),
+      command('prereview.showSinceReviewed', (id?: string) => this.showSinceReviewed(typeof id === 'string' ? id : undefined)),
+      command('prereview.hideNotes', () => this.setNotesHidden(true)),
+      command('prereview.showNotes', () => this.setNotesHidden(false)),
       command('prereview.openSinceComment', (arg: string | vscode.CommentThread, options?: { beside?: boolean }) => {
         const review = this.review;
         const id = typeof arg === 'string' ? arg : comments.threadIdOf(arg);
@@ -630,6 +824,20 @@ function statusText(counts: Record<ThreadStatus, number>): string {
   if (counts.awaitingAgent) return `$(comment-discussion) ${counts.awaitingAgent} awaiting agent`;
   if (counts.resolved) return '$(pass) All threads resolved';
   return '$(comment-discussion) Review';
+}
+
+// Where the tour's current stop is in the tour
+function locate(plan: TourStep[], key: string | undefined): { step: TourStep; i: number; index: number } | undefined {
+  for (const [i, step] of plan.entries()) {
+    const index = step.stops.findIndex((s) => s.key === key);
+    if (index >= 0) return { step, i, index };
+  }
+  return undefined;
+}
+
+// Where to start in a step: its first stop not visited, or its first
+function firstStop(step: TourStep, visited: string[]): Stop {
+  return step.stops.find((s) => !visited.includes(s.key)) ?? step.stops[0];
 }
 
 // From the overview, diffs open beside it, so it stays in view as a list of what to look at

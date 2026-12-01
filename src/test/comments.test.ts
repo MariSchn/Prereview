@@ -5,9 +5,11 @@ import * as os from 'os';
 import * as path from 'path';
 import { test } from 'node:test';
 import * as fake from './fakeVscode';
-import { CommentsController, ReviewComment } from '../comments';
+import { CommentsController, ReviewComment, WalkthroughNotes } from '../comments';
+import { Controller } from '../controller';
 import { git } from '../git';
-import { Review } from '../review';
+import { Review, createReview } from '../review';
+import { stopKey, steps } from '../walkthrough';
 
 test('a review change redraws only the threads it changed, and an edit survives new replies', async () => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-')));
@@ -102,6 +104,117 @@ test('offers comments on a changed file while its review diff is on show, and se
     controller.dispose();
     review.dispose();
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the tour's notes sit above their code without a reply box, link mentions to the tour, and are made anew when the stop changes", async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-')));
+  try {
+    await git(root, ['init', '-q', '-b', 'main']);
+    await git(root, ['config', 'user.email', 't@t']);
+    await git(root, ['config', 'user.name', 't']);
+    fs.writeFileSync(path.join(root, 'a.ts'), 'one\ntwo\n');
+    await git(root, ['add', '.']);
+    await git(root, ['commit', '-qm', 'base']);
+    fs.mkdirSync(path.join(root, '.prereview'));
+    fs.writeFileSync(path.join(root, '.prereview', '.gitignore'), '*\n');
+    fs.writeFileSync(path.join(root, 'a.ts'), 'one\ntwo\nthree\n');
+    fs.writeFileSync(path.join(root, 'new.ts'), 'x\n');
+    const review = await Review.open(root, 'main', null, new fake.Memento());
+    const data = JSON.parse(fs.readFileSync(review.filePath, 'utf8'));
+    const code = [{ file: 'a.ts', startLine: 3, endLine: 3, note: 'Adds three, used in `new.ts:1`' }, 'new.ts'];
+    fs.writeFileSync(review.filePath, JSON.stringify({ ...data, walkthrough: { steps: [{ id: 'c', title: 'Count', body: 'Counts to three.', attention: 'Off by one?', code }] } }));
+    await review.refresh();
+    const [step] = await review.tourSteps();
+    const notes = new WalkthroughNotes(fake.Uri.file('/media') as any);
+    const before = fake.commentThreads.length;
+    notes.show(review, step, 1, step.stops[0].key);
+    const [three, added]: any[] = fake.commentThreads.slice(before);
+    assert.deepStrictEqual([three.range?.start.line, added.range], [1, undefined]);
+    assert.deepStrictEqual([three.canReply, three.label, three.collapsibleState, added.collapsibleState], [false, 'Step 1 of 1 · Count', fake.CommentThreadCollapsibleState.Expanded, fake.CommentThreadCollapsibleState.Collapsed]);
+    const [agent] = three.comments;
+    assert.strictEqual(agent.label, '1 of 2');
+    assert.match(agent.body.value, /^Counts to three\.\n\nHere: Adds three, used in \[`new\.ts:1`\]\(command:prereview\.openNoteLink\?.*\)\n\nLook closely: Off by one\?$/);
+    assert.deepStrictEqual(agent.body.isTrusted, { enabledCommands: ['prereview.openNoteLink'] });
+    assert.match(added.comments[0].body.value, /^Here: \[`new\.ts`\]/);
+    // Shown again unchanged, the notes stay; at another stop, they are made anew with that one open
+    notes.show(review, step, 1, step.stops[0].key);
+    assert.strictEqual(fake.commentThreads.length, before + 2);
+    notes.show(review, step, 1, step.stops[1].key);
+    const [, next]: any[] = fake.commentThreads.slice(before + 2);
+    assert.deepStrictEqual([three.disposed, added.disposed, next.collapsibleState], [true, true, fake.CommentThreadCollapsibleState.Expanded]);
+    notes.dispose();
+    review.dispose();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('V on a stop walks the tour: a step is reviewed once each of its stops was visited, then come the changes no step claims', async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-')));
+  const numbered = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`);
+  const write = (file: string, lines: string[]) => fs.writeFileSync(path.join(root, file), lines.join('\n') + '\n');
+  try {
+    await git(root, ['init', '-q', '-b', 'main']);
+    await git(root, ['config', 'user.email', 't@t']);
+    await git(root, ['config', 'user.name', 't']);
+    for (const file of ['a.ts', 'b.ts', 'promo.ts']) write(file, numbered);
+    await git(root, ['add', '.']);
+    await git(root, ['commit', '-qm', 'base']);
+    fs.mkdirSync(path.join(root, '.prereview'));
+    fs.writeFileSync(path.join(root, '.prereview', '.gitignore'), '*\n');
+    for (const file of ['a.ts', 'b.ts', 'promo.ts']) write(file, numbered.map((l, i) => (i === 2 || (file === 'a.ts' && i === 14) ? l.toUpperCase() : l)));
+    fake.workspace.workspaceFolders = [{ uri: fake.Uri.file(root) }];
+    const state = new fake.Memento();
+    const filePath = await createReview(root, 'main', null, state);
+    const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const walkthrough = { steps: [{ id: 'one', title: 'One', code: ['a.ts:3', 'b.ts'] }, { id: 'two', title: 'Two', code: ['a.ts:15'] }] };
+    fs.writeFileSync(filePath, JSON.stringify({ ...data, walkthrough }));
+    const contexts: Record<string, unknown> = {};
+    const opened: string[] = [];
+    const listeners = [
+      fake.commands.registerCommand('setContext', (key: string, value: unknown) => (contexts[key] = value)),
+      fake.commands.registerCommand('vscode.diff', (_left: unknown, right: fake.Uri, _title: string, options: { selection: fake.Range }) =>
+        opened.push(`${path.basename(right.path)}:${options.selection.start.line + 1}`),
+      ),
+    ];
+    const controller = new Controller({ workspaceState: state, extensionUri: fake.Uri.file(root) } as any);
+    await controller.restored;
+    const review = (await controller.open(filePath))!;
+    for (let i = 0; i < 100 && !review.coverage(); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+    const step = (id: string) => steps(review.data).find((s) => s.id === id)!;
+    const viewed = () => review.files.filter((f) => review.viewState(f) === 'viewed').map((f) => f.path);
+    const run = (command: string) => fake.commands.executeCommand(`prereview.${command}`);
+    const settled = () => new Promise((resolve) => setTimeout(resolve, 50));
+
+    await run('continueWalkthrough');
+    await settled();
+    assert.deepStrictEqual(opened, ['a.ts:3']);
+    assert.ok((contexts['prereview.inStep'] as string[]).includes(review.diffUris(review.files[0])[1].toString()));
+    const notes = fake.commentThreads.filter((t) => !t.disposed && t.label === 'Step 1 of 2 · One');
+    assert.deepStrictEqual(notes.map((t) => [t.range?.start.line, t.collapsibleState]), [[1, fake.CommentThreadCollapsibleState.Expanded], [1, fake.CommentThreadCollapsibleState.Collapsed]]);
+    // Skipping the first stop, V at the step's last one goes back to it
+    await (controller as any).openStopByKey(stopKey('one', 1), 'b.ts');
+    await run('nextStop');
+    assert.deepStrictEqual(opened.slice(1), ['b.ts:3', 'a.ts:3']);
+    assert.strictEqual(review.stepState(step('one')), 'unreviewed');
+    await run('nextStop');
+    await run('nextStop');
+    // Visited throughout, step one is reviewed and ticks b.ts, which no other step has changes in, and step two is next
+    assert.deepStrictEqual([review.stepState(step('one')), viewed(), opened.slice(3)], ['reviewed', ['b.ts'], ['b.ts:3', 'a.ts:15']]);
+    await run('nextStop');
+    assert.deepStrictEqual([viewed(), opened.at(-1)], [['a.ts', 'b.ts'], 'promo.ts:3']);
+    await run('nextStop');
+    assert.deepStrictEqual(viewed(), ['a.ts', 'b.ts', 'promo.ts']);
+    // Opening a file from Changed Files leaves the tour
+    await run('openDiff');
+    await settled();
+    assert.deepStrictEqual([contexts['prereview.inStep'], fake.commentThreads.filter((t) => !t.disposed && t.label?.startsWith('Step')).length], [[], 0]);
+    for (const listener of listeners) listener.dispose();
+    controller.dispose();
+  } finally {
+    fake.workspace.workspaceFolders = undefined;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

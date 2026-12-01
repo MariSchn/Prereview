@@ -263,3 +263,137 @@ export function filesInSteps(steps: Step[], files: ChangedFile[], uncovered?: Se
   }
   return found;
 }
+
+// What the reviewer marked of a step: what it said then, and the version of each changed file it named
+export interface StepMark {
+  hash: string;
+  blobs: Record<string, string>;
+}
+
+export type StepState = 'reviewed' | 'changed' | 'unreviewed';
+
+// A step is reviewed when every changed file it names is viewed, or when its mark still matches: the agent didn't
+// rewrite it and none of its files changed. A mark that no longer matches is a step changed since reviewed.
+export function stepState<T extends { path: string }>(
+  step: Step,
+  files: T[],
+  mark: StepMark | undefined,
+  blob: (file: T) => string | undefined,
+  viewed: (file: T) => boolean,
+): StepState {
+  if (files.length && files.every(viewed)) return 'reviewed';
+  if (!mark) return 'unreviewed';
+  return mark.hash === stepHash(step) && files.every((f) => mark.blobs[f.path] === blob(f)) ? 'reviewed' : 'changed';
+}
+
+// The changed files whose every hunk a reviewed step claims, or no step claims and the tour visited
+export function completedFiles(
+  steps: Step[],
+  reviewed: (step: Step) => boolean,
+  files: ChangedFile[],
+  hunks: Map<string, Hunk[]>,
+  visited: (file: string, hunk: Hunk) => boolean,
+): ChangedFile[] {
+  return files.filter((file) => {
+    if (file.generated) return false;
+    const refs = steps.flatMap((step) => step.code.filter((c) => changedFileOf(c.file, files) === file).map((ref) => ({ step, ref })));
+    return (hunks.get(file.path) ?? []).every((h) => {
+      const by = refs.filter((r) => claims(r.ref, h));
+      return by.length ? by.some((r) => reviewed(r.step)) : visited(file.path, h);
+    });
+  });
+}
+
+// One stop of the tour: an entry of a step, or a change no step claims
+export interface Stop {
+  key: string;
+  // The step's id, or none for a change no step claims
+  step?: string;
+  entry?: number;
+  file: string;
+  // The lines the stop is about, or none for the whole file
+  lines?: Span;
+  // The line its note goes on, 0 for above the first line, and the line the cursor goes to
+  note: number;
+  line: number;
+  // Whether it shows what changed since the step was reviewed
+  since?: boolean;
+  whitespace?: boolean;
+}
+
+export interface TourStep {
+  // The step, or none for the changes no step claims
+  step?: Step;
+  number?: number;
+  stops: Stop[];
+  reviewed: boolean;
+}
+
+export function stopKey(step: string, entry: number): string {
+  return JSON.stringify([step, entry]);
+}
+
+// Changes no step claims are keyed by their path, their content and which of the file's hunks with that content they
+// are, so one that only moves stays visited
+export function hunkKey(file: string, hunks: Hunk[], hunk: Hunk): string {
+  const same = hunks.filter((h) => h.id === hunk.id).indexOf(hunk);
+  return JSON.stringify([file, hunk.id ?? `${hunk.start},${hunk.added},${hunk.deleted}`, same]);
+}
+
+// Where a note goes for code at these lines with these hunks: on the line above the first changed line, or for a pure
+// deletion, the line it follows; for no changed lines, above the code's first line, or on line 1 for a whole file
+export function notePlace(lines: { startLine?: number }, hunks: Hunk[]): { note: number; line: number } {
+  let best: { note: number; line: number } | undefined;
+  for (const h of hunks) {
+    if (!h.added && !h.deleted) continue;
+    const line = h.added ? Math.max(h.start, lines.startLine ?? h.start) : Math.max(h.start, 1);
+    const place = { note: h.added ? line - 1 : h.start, line };
+    if (!best || place.note < best.note) best = place;
+  }
+  if (best) return best;
+  return lines.startLine === undefined ? { note: 1, line: 1 } : { note: lines.startLine - 1, line: Math.max(lines.startLine, 1) };
+}
+
+export interface TourContext {
+  // The unchanged files there are, for entries that point at them for context
+  present: Set<string>;
+  visited: Set<string>;
+  reviewed(step: Step): boolean;
+  // The files a step names that changed since it was reviewed, once its mark no longer matches
+  since(step: Step): string[] | undefined;
+}
+
+// The tour: the steps that aren't mechanical, then the changes no step claims, then the mechanical steps. A step's
+// stops are its entries, or once it changed since reviewed, those in the files that changed.
+export function tourSteps(steps: Step[], files: ChangedFile[], hunks: Map<string, Hunk[]> | undefined, context: TourContext): TourStep[] {
+  const entries = steps.map((step, i): TourStep => {
+    const since = context.since(step);
+    const stops = step.code.flatMap((ref, k): Stop[] => {
+      const file = changedFileOf(ref.file, files);
+      if (!file && !context.present.has(ref.file)) return [];
+      if (since?.length && !(file && since.includes(file.path))) return [];
+      const claimed = file && !file.generated ? (hunks?.get(file.path) ?? []).filter((h) => claims(ref, h)) : [];
+      const place = file?.status === 'D' ? { note: 0, line: 1 } : notePlace(ref, claimed);
+      const lines = ref.startLine === undefined ? undefined : { start: ref.startLine, end: ref.endLine ?? ref.startLine };
+      const whitespace = claimed.some((h) => h.whitespace) || undefined;
+      return [{ key: stopKey(step.id, k), step: step.id, entry: k, file: file?.path ?? ref.file, lines, ...place, since: !!since?.length || undefined, whitespace }];
+    });
+    return { step, number: i + 1, stops, reviewed: context.reviewed(step) };
+  });
+  const stops = uncoveredStops(steps, files, hunks);
+  const rest = stops.length ? [{ stops, reviewed: stops.every((s) => context.visited.has(s.key)) }] : [];
+  return [...entries.filter((t) => !t.step!.mechanical), ...rest, ...entries.filter((t) => t.step!.mechanical)];
+}
+
+// The tour's stops for the changes no step claims: one per hunk, or without hunks, one per file no step names
+export function uncoveredStops(steps: Step[], files: ChangedFile[], hunks: Map<string, Hunk[]> | undefined): Stop[] {
+  const uncovered = hunks
+    ? coverage(steps, files, hunks).uncovered
+    : notInWalkthrough(steps, files).map((file) => ({ file, hunks: [{ start: 1, added: file.added ?? 0, deleted: file.deleted ?? 0 } as Hunk] }));
+  return uncovered.flatMap(({ file, hunks: unclaimed }) =>
+    unclaimed.map((h): Stop => {
+      const place = file.status === 'D' ? { note: 0, line: 1 } : notePlace({}, [h]);
+      return { key: hunkKey(file.path, hunks?.get(file.path) ?? unclaimed, h), file: file.path, lines: hunkSpan(h), ...place, whitespace: h.whitespace };
+    }),
+  );
+}

@@ -4,10 +4,12 @@ import { Comment, KIND_LABELS, REVIEWER, STATUS_LABELS, Thread, authorName, comm
 // A fenced code block, left alone, or a file mention in inline code such as `src/a.ts:12`
 const MENTION = /(^(`{3,})[^\n]*\n[\s\S]*?^\2[^\S\n]*$)|`([^`\s:]+)(?::(\d+)(?:-\d+)?)?`/gm;
 import { Review, SCHEME } from './review';
+import { Stop, TourStep } from './walkthrough';
 
 export interface AuthorIcons {
   reviewer: vscode.Uri;
   agent: vscode.Uri;
+  prereview: vscode.Uri;
 }
 
 function authorIcons(media: vscode.Uri): AuthorIcons {
@@ -16,7 +18,16 @@ function authorIcons(media: vscode.Uri): AuthorIcons {
   return {
     reviewer: vscode.Uri.joinPath(media, `reviewer-${variant}.svg`),
     agent: vscode.Uri.joinPath(media, `agent-${variant}.svg`),
+    prereview: vscode.Uri.joinPath(media, `icon-${variant}.svg`),
   };
+}
+
+// Links `path:line` mentions of changed files, outside code blocks, to a command that opens them
+function linkMentions(text: string, files: Set<string>, command: string): string {
+  return text.replace(MENTION, (match, block, _fence, file, line) => {
+    if (block || !files.has(file)) return match;
+    return `[${match}](command:${command}?${encodeURIComponent(JSON.stringify([file, line ? Number(line) : undefined]))})`;
+  });
 }
 
 export class ReviewComment implements vscode.Comment {
@@ -196,11 +207,7 @@ export class CommentsController implements vscode.Disposable {
   // suggestion that can be applied
   private text(t: Thread, c: Comment): string {
     const review = this.review!;
-    const files = new Set(review.files.map((f) => f.path));
-    let text = c.body.replace(MENTION, (match, block, _fence, file, line) => {
-      if (block || !files.has(file)) return match;
-      return `[${match}](command:prereview.openPath?${encodeURIComponent(JSON.stringify([file, line ? Number(line) : undefined]))})`;
-    });
+    let text = linkMentions(c.body, new Set(review.files.map((f) => f.path)), 'prereview.openPath');
     if (c.author === REVIEWER && suggestions(c.body).length && review.canApply(t)) {
       text += `\n\n[Apply suggestion](command:prereview.applySuggestion?${encodeURIComponent(JSON.stringify([t.id, c.id]))})`;
     }
@@ -338,4 +345,75 @@ export class CommentsController implements vscode.Disposable {
 
 function editKey(threadId: string, commentId: string): string {
   return `${threadId}\n${commentId}`;
+}
+
+// The walkthrough's notes at the code of the tour's current step, one per stop, with the current stop's open. They
+// have no reply box: the reviewer comments in review threads.
+export class WalkthroughNotes implements vscode.Disposable {
+  private readonly controller = vscode.comments.createCommentController('prereview-walkthrough', 'Walkthrough');
+  private threads: vscode.CommentThread[] = [];
+  // What the notes on show were made from
+  private shown?: string;
+
+  constructor(private readonly media: vscode.Uri) {}
+
+  // VS Code doesn't report a note opened or closed by hand, so the notes are made anew whenever the stop changes
+  show(review: Review, step: TourStep, steps: number, current: string): void {
+    const icons = authorIcons(this.media);
+    const files = new Set(review.files.map((f) => f.path));
+    const change = step.step && review.stepChange(step.step);
+    const notes = step.stops.map((stop, i) => {
+      const file = review.files.find((f) => f.path === stop.file);
+      const uri = !file ? review.headUri(stop.file) : file.status === 'D' ? review.baseUri(file.path) : review.diffUris(file)[1];
+      const label = `${i + 1} of ${step.stops.length}`;
+      const facts = [
+        step.step ? '' : 'Not in the walkthrough: no step explains this change.',
+        change?.kind === 'stale' && change.files.includes(stop.file) ? 'Changed since the agent described it.' : '',
+        stop.since ? 'Changed since you reviewed this step.' : '',
+        stop.whitespace ? "Whitespace-only change: the diff doesn't mark it." : '',
+      ].filter(Boolean);
+      const comments = [
+        step.step && { author: 'Agent', icon: icons.agent, label, body: agentNote(step, stop, i) },
+        facts.length && { author: 'Prereview', icon: icons.prereview, label: step.step ? undefined : label, body: facts.join('\n\n') },
+      ].filter((c) => !!c);
+      return { uri, line: stop.note, open: stop.key === current, comments };
+    });
+    const key = JSON.stringify([notes, step.step?.title, steps]);
+    if (key === this.shown) return;
+    this.hide();
+    this.shown = key;
+    for (const note of notes) {
+      const range = note.line ? new vscode.Range(note.line - 1, 0, note.line - 1, 0) : undefined;
+      // An undefined range puts the note above the file's first line
+      const thread = this.controller.createCommentThread(note.uri, range as vscode.Range, []);
+      thread.canReply = false;
+      thread.label = step.step ? `Step ${step.number} of ${steps} · ${step.step.title}` : 'Not in the walkthrough';
+      thread.collapsibleState = note.open ? vscode.CommentThreadCollapsibleState.Expanded : vscode.CommentThreadCollapsibleState.Collapsed;
+      thread.comments = note.comments.map((c) => {
+        const body = new vscode.MarkdownString(linkMentions(c.body, files, 'prereview.openNoteLink'));
+        body.isTrusted = { enabledCommands: ['prereview.openNoteLink'] };
+        return { body, mode: vscode.CommentMode.Preview, author: { name: c.author, iconPath: c.icon }, label: c.label };
+      });
+      this.threads.push(thread);
+    }
+  }
+
+  hide(): void {
+    for (const thread of this.threads) thread.dispose();
+    this.threads = [];
+    this.shown = undefined;
+  }
+
+  dispose(): void {
+    this.hide();
+    this.controller.dispose();
+  }
+}
+
+// The agent's words at a stop: the entry's note, after the step's explanation at its first stop, and what to look at closely
+function agentNote(step: TourStep, stop: Stop, i: number): string {
+  const { body, attention, code } = step.step!;
+  const ref = code[stop.entry!];
+  const where = ref.startLine === undefined ? `\`${ref.file}\`` : `\`${ref.file}:${ref.startLine}${ref.endLine !== ref.startLine ? `-${ref.endLine}` : ''}\``;
+  return [i === 0 ? body : '', `Here: ${ref.note ?? where}`, i === 0 && attention ? `Look closely: ${attention}` : ''].filter(Boolean).join('\n\n');
 }

@@ -33,14 +33,24 @@ import {
 import {
   Coverage,
   StepChange,
+  StepMark,
   StepRecord,
+  StepState,
+  TourStep,
+  changedFileOf,
+  completedFiles,
   coverage,
   existingFiles,
+  hunkKey,
   readingRank,
   stepChange,
   stepFiles,
   stepHash,
+  stepState,
   steps,
+  stopKey,
+  tourSteps,
+  uncoveredStops,
   walkthroughState,
 } from './walkthrough';
 
@@ -115,6 +125,16 @@ function handoffKey(filePath: string): string {
   return `prereview.handoff:${filePath}`;
 }
 
+// The steps the reviewer marked reviewed
+function stepsKey(filePath: string): string {
+  return `prereview.steps:${filePath}`;
+}
+
+// Where the walkthrough tour is
+function tourKey(filePath: string): string {
+  return `prereview.tour:${filePath}`;
+}
+
 // The code version each reported check was first seen on
 export function checkReportsKey(filePath: string): string {
   return `prereview.checkReports:${filePath}`;
@@ -154,7 +174,7 @@ export async function deleteReview(filePath: string, state: vscode.Memento): Pro
 }
 
 async function clearState(filePath: string, state: vscode.Memento): Promise<void> {
-  const keys = [viewedKey, anchorsKey, lastReadKey, seenKey, readKey, commentedKey, handoffKey, checkReportsKey, checkRunsKey, checkApprovalsKey].map((key) => key(filePath));
+  const keys = [viewedKey, anchorsKey, lastReadKey, seenKey, readKey, commentedKey, handoffKey, stepsKey, tourKey, checkReportsKey, checkRunsKey, checkApprovalsKey].map((key) => key(filePath));
   for (const key of keys) await state.update(key, undefined);
 }
 
@@ -175,6 +195,12 @@ export type ViewState = 'viewed' | 'updated' | 'unviewed';
 
 export interface ReviewChange {
   external: boolean;
+}
+
+// The tour's current stop, by its key, and the stops it visited
+export interface TourState {
+  stop?: string;
+  visited: string[];
 }
 
 interface Source {
@@ -242,6 +268,9 @@ export class Review implements vscode.Disposable {
   private hunksFor?: string;
   private hunksVersion = 0;
   private covered?: { data: ReviewData; files: ChangedFile[]; hunks: Map<string, Hunk[]>; coverage: Coverage };
+  // The steps the reviewer marked reviewed, by id
+  private marks: Record<string, StepMark>;
+  private tourState: TourState;
   files: ChangedFile[] = [];
   // The hunks of each changed file, worked out while the walkthrough has steps
   hunks?: Map<string, Hunk[]>;
@@ -267,6 +296,8 @@ export class Review implements vscode.Disposable {
     this.looked = state.get(readKey(filePath)) ?? {};
     this.commented = state.get(commentedKey(filePath)) ?? {};
     this.handoff = state.get(handoffKey(filePath));
+    this.marks = state.get(stepsKey(filePath)) ?? {};
+    this.tourState = state.get(tourKey(filePath)) ?? { visited: [] };
     this.listeners = [
       vscode.workspace.onDidChangeTextDocument((e) => {
         if (e.contentChanges.length) this.edited(e.document.uri);
@@ -399,6 +430,8 @@ export class Review implements vscode.Disposable {
       [...this.positions],
       this.sourcesVersion,
       this.undos.length,
+      this.marks,
+      this.tourState,
     ]);
     if (snapshot === this.snapshot) return;
     this.snapshot = snapshot;
@@ -605,10 +638,106 @@ export class Review implements vscode.Disposable {
     return this.handoff?.steps?.[id]?.title;
   }
 
-  // Whether every changed file a step names is viewed, or undefined for a step that names none
-  stepReviewed(step: Step): boolean | undefined {
-    const files = stepFiles(step, this.files);
-    return files.length ? files.every((f) => this.viewState(f) === 'viewed') : undefined;
+  // Whether every changed file a step names is viewed, or the reviewer marked it and it is as it was then
+  stepState(step: Step): StepState {
+    return stepState(step, stepFiles(step, this.files), this.marks[step.id], (f) => this.blobs.get(f.path), (f) => this.viewState(f) === 'viewed');
+  }
+
+  // The files of a step that changed since the reviewer marked it, while the mark no longer matches
+  sinceReviewed(step: Step): ChangedFile[] {
+    const mark = this.marks[step.id];
+    if (!mark || this.stepState(step) !== 'changed') return [];
+    return stepFiles(step, this.files).filter((f) => mark.blobs[f.path] !== this.blobs.get(f.path));
+  }
+
+  // A file as it was when the reviewer marked the step, next to the current one
+  sinceReviewedUris(step: Step, file: ChangedFile): [vscode.Uri, vscode.Uri] {
+    const id = this.marks[step.id]?.blobs[file.path];
+    const left = id && /^[0-9a-f]{40,64}$/.test(id) ? this.gitUri(file.path, { blob: id }) : this.gitUri(file.path);
+    return [left, this.diffUris(file)[1]];
+  }
+
+  // Marks a step reviewed, with its files as they are now, and ticks the files that leaves nothing unread in; or takes
+  // the mark back and unticks its files. Either way the tour's visits to the step are forgotten, so a tour of it
+  // after the mark no longer matches, or is taken back, visits each stop again. Undo takes back all at once.
+  async setStepReviewed(step: Step, reviewed: boolean): Promise<void> {
+    const mine = stepFiles(step, this.files);
+    const ids = reviewed ? await this.enqueue(() => this.blobsOf(mine, true)) : [];
+    mine.forEach((f, i) => ids[i] && this.blobs.set(f.path, ids[i]!));
+    // Taken after the wait, so a mark set meanwhile isn't lost
+    const before = this.marks[step.id];
+    const marks = { ...this.marks };
+    if (reviewed) marks[step.id] = { hash: stepHash(step), blobs: Object.fromEntries(mine.map((f, i) => [f.path, ids[i] ?? ''])) };
+    else delete marks[step.id];
+    await this.saveMarks(marks);
+    const ticks = await this.applyViewed(reviewed ? this.completed(mine) : mine.filter((f) => this.viewState(f) !== 'unviewed'), reviewed);
+    const keys = new Set(step.code.map((_, k) => stopKey(step.id, k)));
+    const visits = this.tourState.visited.filter((k) => keys.has(k));
+    if (visits.length) await this.setTour({ ...this.tourState, visited: this.tourState.visited.filter((k) => !keys.has(k)) });
+    if (!reviewed && !before && !ticks && !visits.length) return;
+    this.undoable(async () => {
+      const marks = { ...this.marks };
+      if (before) marks[step.id] = before;
+      else delete marks[step.id];
+      await this.saveMarks(marks);
+      if (ticks) await this.restoreViewed(ticks);
+      if (visits.length) await this.setTour({ ...this.tourState, visited: [...new Set([...this.tourState.visited, ...visits])] });
+    });
+  }
+
+  // Of these files, the ones not yet viewed whose every hunk a reviewed step claims, or no step claims and the tour visited
+  completed(files: ChangedFile[]): ChangedFile[] {
+    const { hunks } = this;
+    if (!hunks) return [];
+    const visited = new Set(this.tourState.visited);
+    const list = steps(this.data);
+    const done = completedFiles(list, (s) => this.stepState(s) === 'reviewed', files, hunks, (file, h) => visited.has(hunkKey(file, hunks.get(file)!, h)));
+    return done.filter((f) => this.viewState(f) !== 'viewed');
+  }
+
+  private async saveMarks(marks: Record<string, StepMark>): Promise<void> {
+    this.marks = marks;
+    await this.state.update(stepsKey(this.filePath), marks);
+    this.announce(false);
+  }
+
+  get tour(): TourState {
+    return this.tourState;
+  }
+
+  async setTour(tour: TourState): Promise<void> {
+    this.tourState = tour;
+    await this.state.update(tourKey(this.filePath), tour);
+    this.announce(false);
+  }
+
+  // The tour's steps and their stops
+  async tourSteps(present?: Set<string>): Promise<TourStep[]> {
+    const list = steps(this.data);
+    present ??= await this.filesAt(list.flatMap((s) => s.code.map((c) => c.file)).filter((p) => !changedFileOf(p, this.files)));
+    const visited = new Set(this.tourState.visited);
+    return tourSteps(list, this.files, this.hunks, {
+      present,
+      visited,
+      reviewed: (s) => this.stepState(s) === 'reviewed',
+      since: (s) => {
+        const files = this.sinceReviewed(s);
+        return files.length ? files.map((f) => f.path) : undefined;
+      },
+    });
+  }
+
+  // How many of the steps that count are reviewed: those with changed files, and while there are changes no step
+  // claims, those, once the tour visited each
+  progress(): { reviewed: number; total: number } {
+    const list = steps(this.data);
+    if (!list.length) return { reviewed: 0, total: 0 };
+    const counted = list.filter((s) => stepFiles(s, this.files).length);
+    const reviewed = counted.filter((s) => this.stepState(s) === 'reviewed').length;
+    const rest = uncoveredStops(list, this.files, this.hunks);
+    if (!rest.length) return { reviewed, total: counted.length };
+    const visited = new Set(this.tourState.visited);
+    return { reviewed: reviewed + (rest.every((s) => visited.has(s.key)) ? 1 : 0), total: counted.length + 1 };
   }
 
   // Files the agent changed since the review was last handed to it, also ones it changed back to their base
@@ -744,7 +873,14 @@ export class Review implements vscode.Disposable {
     return this.blobs.get(file.path) === seen ? 'viewed' : 'updated';
   }
 
-  setViewed(files: ChangedFile[], viewed: boolean): Promise<void> {
+  async setViewed(files: ChangedFile[], viewed: boolean): Promise<void> {
+    const before = await this.applyViewed(files, viewed);
+    // Puts back the versions noted before, so a file changed since it was viewed shows that again
+    if (before) this.undoable(() => this.restoreViewed(before));
+  }
+
+  // Ticks or unticks files, and returns the versions noted before if that changed any
+  private applyViewed(files: ChangedFile[], viewed: boolean): Promise<[string, string | undefined][] | undefined> {
     // Show the new state right away, so a refresh that finishes first does not briefly undo the checkbox.
     for (const f of files) this.pendingViewed.set(f.path, viewed);
     let saved = false;
@@ -764,8 +900,7 @@ export class Review implements vscode.Disposable {
         }
         await this.state.update(this.viewedKey, all);
         saved = true;
-        // Puts back the versions noted before, so a file changed since it was viewed shows that again
-        if (before.some(([file, id]) => all[file] !== id)) this.undoable(() => this.restoreViewed(before));
+        return before.some(([file, id]) => all[file] !== id) ? before : undefined;
       } finally {
         for (const f of files) {
           if (this.pendingViewed.get(f.path) === viewed) this.pendingViewed.delete(f.path);

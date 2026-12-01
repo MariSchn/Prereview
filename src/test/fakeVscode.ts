@@ -71,9 +71,9 @@ export class Position {
 export class Range {
   readonly start: Position;
   readonly end: Position;
-  constructor(startLine: number, startCharacter: number, endLine: number, endCharacter: number) {
-    this.start = new Position(startLine, startCharacter);
-    this.end = new Position(endLine, endCharacter);
+  constructor(start: number | Position, end: number | Position, endLine?: number, endCharacter?: number) {
+    this.start = start instanceof Position ? start : new Position(start, end as number);
+    this.end = end instanceof Position ? end : new Position(endLine!, endCharacter!);
   }
 }
 
@@ -239,6 +239,7 @@ export const workspace = {
   getConfiguration: (section = '') => ({ get: (name: string) => settings[section]?.[name] }),
   registerTextDocumentContentProvider: () => ({ dispose() {} }),
   onDidChangeWorkspaceFolders: never,
+  onDidChangeConfiguration: never,
   openTextDocument: async (uri: Uri) => {
     const open = workspace.textDocuments.find((d) => d.uri.toString() === uri.toString());
     if (open) return open;

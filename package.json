@@ -177,6 +177,51 @@
         "category": "Prereview"
       },
       {
+        "command": "prereview.continueWalkthrough",
+        "title": "Continue Walkthrough",
+        "category": "Prereview",
+        "icon": "$(play)"
+      },
+      {
+        "command": "prereview.nextStop",
+        "title": "Next Stop",
+        "category": "Prereview",
+        "icon": "$(arrow-right)"
+      },
+      {
+        "command": "prereview.previousStop",
+        "title": "Previous Stop",
+        "category": "Prereview",
+        "icon": "$(arrow-left)"
+      },
+      {
+        "command": "prereview.markStepReviewed",
+        "title": "Mark Step Reviewed",
+        "category": "Prereview",
+        "icon": "$(check)"
+      },
+      {
+        "command": "prereview.showSinceReviewed",
+        "title": "Show Changes Since Step Reviewed",
+        "category": "Prereview",
+        "icon": "$(history)"
+      },
+      {
+        "command": "prereview.hideNotes",
+        "title": "Hide Walkthrough Notes",
+        "category": "Prereview",
+        "icon": "$(eye-closed)"
+      },
+      {
+        "command": "prereview.showNotes",
+        "title": "Show Walkthrough Notes",
+        "category": "Prereview"
+      },
+      {
+        "command": "prereview.openNoteLink",
+        "title": "Open Mentioned File"
+      },
+      {
         "command": "prereview.runChecks",
         "title": "Run Checks",
         "category": "Prereview"
@@ -255,7 +300,7 @@
       },
       {
         "command": "prereview.undo",
-        "title": "Undo Resolve or Viewed",
+        "title": "Undo Resolve, Viewed or Step Reviewed",
         "category": "Prereview"
       },
       {
@@ -405,7 +450,13 @@
         "command": "prereview.markViewedAndNext",
         "key": "ctrl+alt+v",
         "mac": "cmd+alt+v",
-        "when": "prereview.active && (resource in prereview.viewedDocuments || resource in prereview.unviewedDocuments || activeEditor == multiDiffEditor && prereview.activeFile)"
+        "when": "prereview.active && (resource in prereview.viewedDocuments || resource in prereview.unviewedDocuments || activeEditor == multiDiffEditor && prereview.activeFile) && !(resource in prereview.inStep)"
+      },
+      {
+        "command": "prereview.nextStop",
+        "key": "ctrl+alt+v",
+        "mac": "cmd+alt+v",
+        "when": "prereview.active && resource in prereview.inStep"
       },
       {
         "command": "prereview.nextThread",
@@ -454,6 +505,11 @@
           "command": "prereview.startReview",
           "when": "view == prereview.reviews",
           "group": "navigation"
+        },
+        {
+          "command": "prereview.continueWalkthrough",
+          "when": "view == prereview.files && prereview.hasWalkthrough",
+          "group": "navigation@0"
         },
         {
           "command": "prereview.openOverview",
@@ -615,6 +671,16 @@
       ],
       "editor/title": [
         {
+          "command": "prereview.previousStop",
+          "when": "resource in prereview.inStep",
+          "group": "navigation@0"
+        },
+        {
+          "command": "prereview.nextStop",
+          "when": "resource in prereview.inStep",
+          "group": "navigation@1"
+        },
+        {
           "command": "prereview.markViewed",
           "when": "resource in prereview.unviewedDocuments || activeEditor == multiDiffEditor && prereview.activeFile == unviewed",
           "group": "navigation"
@@ -631,7 +697,7 @@
         },
         {
           "command": "prereview.markViewedAndNext",
-          "when": "resource in prereview.unviewedDocuments || activeEditor == multiDiffEditor && prereview.activeFile == unviewed",
+          "when": "(resource in prereview.unviewedDocuments || activeEditor == multiDiffEditor && prereview.activeFile == unviewed) && !(resource in prereview.inStep)",
           "group": "1_prereview@1"
         },
         {
@@ -663,6 +729,26 @@
         }
       ],
       "comments/commentThread/title": [
+        {
+          "command": "prereview.previousStop",
+          "group": "inline@1",
+          "when": "commentController == prereview-walkthrough"
+        },
+        {
+          "command": "prereview.nextStop",
+          "group": "inline@2",
+          "when": "commentController == prereview-walkthrough"
+        },
+        {
+          "command": "prereview.markStepReviewed",
+          "group": "inline@3",
+          "when": "commentController == prereview-walkthrough"
+        },
+        {
+          "command": "prereview.hideNotes",
+          "group": "inline@4",
+          "when": "commentController == prereview-walkthrough"
+        },
         {
           "command": "prereview.openSinceComment",
           "group": "inline@0",
@@ -714,6 +800,10 @@
         },
         {
           "command": "prereview.openPath",
+          "when": "false"
+        },
+        {
+          "command": "prereview.openNoteLink",
           "when": "false"
         },
         {
@@ -855,6 +945,34 @@
         {
           "command": "prereview.sendWalkthroughPromptToTerminal",
           "when": "prereview.active && !prereview.noFiles && prereview.walkthrough == none"
+        },
+        {
+          "command": "prereview.continueWalkthrough",
+          "when": "prereview.hasWalkthrough"
+        },
+        {
+          "command": "prereview.nextStop",
+          "when": "prereview.hasWalkthrough"
+        },
+        {
+          "command": "prereview.previousStop",
+          "when": "prereview.hasWalkthrough"
+        },
+        {
+          "command": "prereview.markStepReviewed",
+          "when": "prereview.hasWalkthrough"
+        },
+        {
+          "command": "prereview.showSinceReviewed",
+          "when": "prereview.hasWalkthrough"
+        },
+        {
+          "command": "prereview.hideNotes",
+          "when": "prereview.hasWalkthrough && !prereview.notesHidden"
+        },
+        {
+          "command": "prereview.showNotes",
+          "when": "prereview.notesHidden"
         },
         {
           "command": "prereview.runChecks",

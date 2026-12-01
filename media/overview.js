@@ -14,6 +14,11 @@
     'not found': 'There is no such file in the version under review',
     'points at unchanged lines': 'None of the changes in this file is on these lines',
   };
+  const STEP_STATES = {
+    reviewed: ['resolved', 'Reviewed'],
+    changed: ['awaitingYou', 'Changed since you reviewed it'],
+    unreviewed: ['circle', 'Not reviewed'],
+  };
   // The controls the step list moves the focus between with the arrow keys
   const STEP_STOPS = 'button.step-head, button.entry-link:not(:disabled)';
   const CHECK_ICONS = { failing: 'x', passed: 'resolved', reported: 'circle', notRun: 'dash', outdated: 'circle', pending: 'outdated', running: 'refresh', neutral: 'dash' };
@@ -41,6 +46,8 @@
   let composing = false;
   // The walkthrough step shown open: undefined for the first, null for none
   let openStep;
+  // The step the tour was on at the last render, to open the one it moves to
+  let tourStep;
   // Whether every step was reviewed at the last render, to close the card once they are
   let stepsDone = false;
   // Whether the next toggle of the walkthrough card is the panel's own, not the reviewer's
@@ -114,6 +121,7 @@
     filesFocus = null;
     stepsFocus = null;
     openStep = undefined;
+    tourStep = undefined;
     stepsDone = false;
     autoToggle = false;
     drafts.clear();
@@ -188,6 +196,7 @@
     comment: '<path d="M2.25 3.25h11.5v8H8.5L5 14v-2.75H2.25z"/>',
     branch: '<circle cx="4.75" cy="3.5" r="1.5"/><circle cx="4.75" cy="12.5" r="1.5"/><circle cx="11.25" cy="4.75" r="1.5"/><path d="M4.75 5v6M11.25 6.25c0 3-6.5 2.25-6.5 4.75"/>',
     arrow: '<path d="M12.5 8h-9M7 4.5 3.5 8 7 11.5"/>',
+    forward: '<path d="M3.5 8h9M9 4.5 12.5 8 9 11.5"/>',
     worktree: '<path d="M1.75 3.25h4.5l1.5 1.5h6.5v8.5H1.75z"/>',
     copy: '<rect x="5.75" y="5.75" width="7.5" height="8" rx="1.25"/><path d="M10.25 5.75V3.5c0-.7-.55-1.25-1.25-1.25H4c-.7 0-1.25.55-1.25 1.25V10c0 .7.55 1.25 1.25 1.25h1.75"/>',
     diff: '<path d="M3.75 1.75h5l3.5 3.5v9h-8.5z"/><path d="M8 5.5v3.5M6.25 7.25h3.5M6.25 11.5h3.5"/>',
@@ -631,6 +640,10 @@
     if (tone === 'awaitingAgent') return h('span', { class: 'handoff' }, copyButton('secondary', 'copy:status'), terminalButton());
     if (tone === 'resolved' && state.threads.length) return button('Finish review', 'secondary', command('finishReview'), 'finish');
     if (!state.files.length) return button('Refresh', 'secondary', command('refresh'), 'refresh', 'refresh');
+    const w = state.walkthrough;
+    if (w.state === 'steps' && w.tour.next) {
+      return button(w.tour.started ? 'Continue walkthrough' : 'Start walkthrough', 'secondary', () => post({ type: 'continueWalkthrough' }), 'forward', 'walkthrough-status');
+    }
     return button('Open all changes', 'secondary', command('openAllChanges'), 'diff');
   }
 
@@ -664,7 +677,7 @@
     const sinceHandoff = state.handoff?.changed ?? 0;
     const stepsChanged = state.handoff?.steps ?? 0;
     const progress = state.walkthrough.state === 'steps' && state.walkthrough.progress.total ? state.walkthrough.progress : null;
-    const data = [tone, title, text, waiting, counts, threads.length, files.length, viewed, updated, sinceHandoff, stepsChanged, progress];
+    const data = [tone, title, text, waiting, counts, threads.length, files.length, viewed, updated, sinceHandoff, stepsChanged, progress, state.walkthrough.tour];
     return part('status', data, () =>
       h(
         'section',
@@ -1071,8 +1084,11 @@
         ),
       );
     }
+    // The step the tour moved to, which narrates where it is when notes don't show
+    if (w.tour.step !== tourStep && w.tour.step) openStep = w.tour.step;
+    tourStep = w.tour.step;
     // The step the reviewer opened, or the first one not reviewed
-    const current = w.steps.find((s) => s.reviewed === false) ?? w.steps[0];
+    const current = w.steps.find((s) => s.counted && s.state !== 'reviewed') ?? w.steps[0];
     const open = openStep === null || w.steps.some((s) => s.id === openStep) ? openStep : current?.id;
     const card = part('walkthrough', 0, () =>
       h('details', {
@@ -1112,6 +1128,18 @@
       ),
     );
     const attention = w.steps.filter((s) => s.attention);
+    const resume = w.tour.next
+      ? part('walkthrough-continue', [w.tour.next, w.tour.started, w.tour.notesOff], () =>
+          h(
+            'div',
+            { class: 'walkthrough-section continue' },
+            button(`${w.tour.started ? 'Continue' : 'Start'}: ${w.tour.next}`, 'primary', () => post({ type: 'continueWalkthrough' }), 'forward', 'continue-walkthrough'),
+            w.tour.notesOff
+              ? h('span', { class: 'muted' }, icon('prereview', 'mark'), "Comments are turned off (comments.visible), so the agent's notes don't show in diffs.")
+              : null,
+          ),
+        )
+      : null;
     const list = place(
       part('walkthrough-steps', 0, () => {
         const ol = h('ol', { class: 'steps', 'aria-label': 'Steps' });
@@ -1127,6 +1155,7 @@
     );
     return place(card, [
       head,
+      resume,
       w.budget ? part('walkthrough-budget', w.budget, () => h('div', { class: 'walkthrough-section budget' }, icon('prereview', 'mark'), h('span', {}, w.budget))) : null,
       w.unreadable ? part('walkthrough-unreadable', w.unreadable, () => unreadableRow(`${plural(w.unreadable, 'step')} in the walkthrough can't be read.`)) : null,
       attention.length
@@ -1159,11 +1188,11 @@
                 w.uncovered.map((f) =>
                   h(
                     'li',
-                    { class: 'entry fact' },
+                    { class: `entry fact${f.current ? ' current' : ''}` },
                     icon('prereview', 'mark'),
                     h(
                       'button',
-                      { class: 'plain entry-link', type: 'button', title: 'Open in diff', onclick: () => post({ type: 'openPath', path: f.path, line: f.line }) },
+                      { class: 'plain entry-link', type: 'button', title: 'Open in diff', onclick: () => post({ type: 'openStop', key: f.key, path: f.path, line: f.line }) },
                       filePath(f.path),
                       f.lines ? h('span', { class: 'entry-lines' }, f.lines) : null,
                     ),
@@ -1204,6 +1233,13 @@
     const row = rows.find((r) => r.contains(active));
     const controls = [...row.querySelectorAll(STEP_STOPS)];
     const step = { ArrowDown: 1, ArrowUp: -1, ArrowRight: 1, ArrowLeft: -1 }[event.key];
+    // Space on a step marks it reviewed, or takes the mark back
+    if (event.key === ' ' && active.matches('.step-head')) {
+      event.preventDefault();
+      const s = state.walkthrough.steps.find((x) => x.id === row.dataset.step);
+      if (s) toggleReviewed(s);
+      return;
+    }
     let next;
     if (event.key === 'ArrowRight' && !row.classList.contains('open')) {
       // Right on a collapsed step opens it
@@ -1229,7 +1265,7 @@
     const fact = (...children) => h('div', { class: 'entry fact' }, icon('prereview', 'mark'), ...children);
     return h(
       'li',
-      { class: `step${expanded ? ' open' : ''}${s.reviewed ? ' reviewed' : ''}`, 'data-step': s.id },
+      { class: `step${expanded ? ' open' : ''} ${s.state}`, 'data-step': s.id },
       h(
         'button',
         {
@@ -1242,9 +1278,7 @@
             render();
           },
         },
-        s.reviewed === undefined
-          ? h('span', { class: 'step-state' })
-          : h('span', { class: 'step-state', title: s.reviewed ? 'Every changed file of this step is viewed' : 'Not reviewed' }, icon(s.reviewed ? 'resolved' : 'circle')),
+        h('span', { class: 'step-state', title: STEP_STATES[s.state][1] }, icon(STEP_STATES[s.state][0])),
         h('span', { class: 'step-number' }, s.number),
         h('span', { class: 'step-title' }, s.title),
         s.attention ? h('span', { class: 'pill attention' }, 'Look closely') : null,
@@ -1254,6 +1288,9 @@
           ? h('span', { class: 'pill fact', title: "Files this step names changed since you handed off, and the agent didn't update the step" }, icon('prereview', 'mark'), 'Changed since described')
           : null,
         s.change === 'rewritten' ? h('span', { class: 'pill fact', title: 'The agent rewrote this step since you handed off' }, icon('prereview', 'mark'), 'Note updated') : null,
+        s.state === 'changed'
+          ? h('span', { class: 'pill fact', title: 'The step or its files changed since you marked it reviewed' }, icon('prereview', 'mark'), 'Changed since reviewed')
+          : null,
         s.files ? h('span', { class: 'step-files' }, plural(s.files, 'file')) : null,
         s.added || s.deleted
           ? h('span', { class: 'step-size' }, s.added ? h('span', { class: 'added' }, `+${s.added}`) : null, s.deleted ? h('span', { class: 'deleted' }, `−${s.deleted}`) : null)
@@ -1279,7 +1316,7 @@
                   s.code.map((c, k) =>
                     h(
                       'li',
-                      { class: 'entry' },
+                      { class: `entry${c.current ? ' current' : ''}` },
                       h(
                         'button',
                         {
@@ -1288,7 +1325,7 @@
                           title: c.flag === 'not found' ? undefined : 'Open beside',
                           disabled: c.flag === 'not found',
                           'data-key': `entry:${s.id}:${k}`,
-                          onclick: () => post({ type: 'openPath', path: c.file, line: c.line }),
+                          onclick: () => post({ type: 'openStop', key: c.key, path: c.file, line: c.line }),
                         },
                         filePath(c.file),
                         c.lines ? h('span', { class: 'entry-lines' }, c.lines) : null,
@@ -1321,10 +1358,20 @@
                 )
               : null,
             stepComment(s),
-            s.canOpen ? h('div', { class: 'step-actions' }, button('Open step', 'secondary', () => post({ type: 'openStep', id: s.id }), 'diff')) : null,
+            h(
+              'div',
+              { class: 'step-actions' },
+              s.canOpen ? button('Open step', 'secondary', () => post({ type: 'openStep', id: s.id }), 'diff') : null,
+              button(s.state === 'reviewed' ? 'Mark not reviewed' : 'Mark reviewed', 'secondary', () => toggleReviewed(s), 'check'),
+              s.since ? button('Show changes since reviewed', 'ghost', () => post({ type: 'stepSinceReviewed', id: s.id }), 'history') : null,
+            ),
           )
         : null,
     );
+  }
+
+  function toggleReviewed(s) {
+    post({ type: 'stepReviewed', id: s.id, reviewed: s.state !== 'reviewed' });
   }
 
   function stepComment(s) {
