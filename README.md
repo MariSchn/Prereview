@@ -41,6 +41,7 @@ Prereview needs VS Code 1.99 or later and a local git repository. It is not publ
 ## Use
 
 1. Open **Prereview** in the activity bar and click **Start Review**. Pick the base branch, or type any commit, tag or `HEAD~3`, then what to compare it with. Branches checked out in other worktrees, such as an agent's, are also offered under **Reviews** as one-click reviews.
+   - In a repository with submodules, you first pick the repository or one of its checked-out submodules. A submodule's review is kept in that submodule's `.prereview/`.
    - **Working tree** is the branch you have open, plus uncommitted changes.
    - **Another branch** shows that branch's commits. If the branch is checked out in another worktree, for example an agent's, the review includes that worktree's uncommitted changes, and you can edit the code right in the diff.
 2. The overview works like a pull request's Conversation tab. It shows the title and description, every thread, and a box for a general comment.

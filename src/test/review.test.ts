@@ -8,7 +8,7 @@ import * as fake from './fakeVscode';
 import { git, repoRoot } from '../git';
 import { AGENT_INSTRUCTIONS, REVIEWER } from '../model';
 import { Review, contentProvider, createReview } from '../review';
-import { ReviewsView, listReviews } from '../reviewsView';
+import { ReviewsView, allReviews, listReviews, reviewRoot } from '../reviewsView';
 
 // A repository with `base` committed on main and the review folder ignored, as Prereview leaves it
 async function repo(base: Record<string, string>) {
@@ -532,6 +532,30 @@ test("a review of a worktree's branch is kept in that worktree, and found from t
     await git(root, ['worktree', 'remove', '--force', worktree]).catch(() => undefined);
     fs.rmSync(worktree, { recursive: true, force: true });
     r.cleanup();
+  }
+});
+
+test("a submodule's changes are reviewed in the submodule, and its review is listed with the repository's", async () => {
+  const lib = await repo({ 'lib.ts': lines('one') });
+  const r = await repo({});
+  const root = await repoRoot(r.root);
+  try {
+    await git(root, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', lib.root, 'vendor/lib']);
+    await git(root, ['commit', '-qm', 'add lib']);
+    const sub = path.join(root, 'vendor', 'lib');
+    fs.writeFileSync(path.join(sub, 'lib.ts'), lines('one', 'two'));
+    const filePath = await createReview(sub, 'main', null);
+    assert.strictEqual(path.dirname(filePath), path.join(sub, '.prereview'));
+    assert.strictEqual(await reviewRoot(root, filePath), sub);
+    assert.deepStrictEqual((await allReviews(root)).entries.map((e) => [e.filePath, e.submodule]), [[filePath, 'vendor/lib']]);
+    const review = await Review.load(filePath, new fake.Memento(), sub);
+    assert.deepStrictEqual(review.files.map((f) => [f.path, f.added]), [['lib.ts', 1]]);
+    review.dispose();
+    // The repository's own reviews are still its own
+    assert.strictEqual(await reviewRoot(root, await createReview(root, 'main', null)), root);
+  } finally {
+    r.cleanup();
+    lib.cleanup();
   }
 });
 

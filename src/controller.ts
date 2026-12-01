@@ -4,11 +4,11 @@ import * as vscode from 'vscode';
 import { CommentsController, ReviewComment } from './comments';
 import { TreeNode, flatten, orderFiles } from './fileTree';
 import { FileItem, FilesView } from './filesView';
-import { ChangedFile, branches, commitOf, defaultBase, git, repoRoot, worktrees } from './git';
-import { FileError, Thread, ThreadStatus, countStatuses, describeFileError, pairLabel, reviewMarkdown, tildify } from './model';
+import { ChangedFile, branches, commitOf, defaultBase, git, repoRoot, submodules, worktrees } from './git';
+import { FileError, Thread, ThreadStatus, countStatuses, describeFileError, reviewMarkdown, tildify } from './model';
 import { Overview, VIEW_TYPE, confirmDelete } from './overview';
 import { Review, ReviewChange, SCHEME, contentProvider, createReview, deleteReview } from './review';
-import { ReviewEntry, ReviewsView, Suggestion, countsLabel, entryLabel, listReviews } from './reviewsView';
+import { ReviewEntry, ReviewsView, Suggestion, allReviews, countsLabel, entryLabel, reviewRoot } from './reviewsView';
 
 const ACTIVE_KEY = 'prereview.activeReview';
 const TERMINAL_KEY = 'prereview.agentTerminal';
@@ -103,11 +103,13 @@ export class Controller implements vscode.Disposable {
   async open(filePath: string): Promise<Review | undefined> {
     const ticket = ++this.opening;
     if (filePath === this.review?.filePath) return this.review;
-    const next = await Review.load(filePath, this.context.workspaceState, await this.repository());
+    const repository = await this.repository();
+    const next = await Review.load(filePath, this.context.workspaceState, repository && (await reviewRoot(repository, filePath)));
     if (ticket !== this.opening) {
       next.dispose();
       return undefined;
     }
+    if (!repository) this.reviews.setRoot(next.root);
     this.setReview(next);
     return next;
   }
@@ -149,7 +151,6 @@ export class Controller implements vscode.Disposable {
     this.files.review = next;
     this.comments.setReview(next);
     this.overview.setReview(next);
-    if (next) this.reviews.setRoot(next.root);
     this.reviews.setActive(next?.filePath);
     this.counts = countStatuses(next?.data.threads ?? []);
     this.listener = next?.onDidChange((change) => this.updateUi(change));
@@ -573,9 +574,9 @@ async function openThread(review: Review, thread: Thread, beside = true): Promis
 
 // Asks for a review to open, or what to compare in a new one, and returns the path of its file
 async function pickReview(root: string, suggestions: Suggestion[]): Promise<string | undefined> {
-  const existing = (await listReviews(root)).map((e) => ({
-    label: e.error ? `$(warning) ${entryLabel(e)}` : e.data.title || pairLabel(e.data),
-    description: e.data.title ? pairLabel(e.data) : undefined,
+  const existing = (await allReviews(root)).entries.map((e) => ({
+    label: e.error ? `$(warning) ${entryLabel(e)}` : e.data.title || entryLabel(e),
+    description: e.data.title ? entryLabel(e) : undefined,
     detail: e.error ? `${path.basename(e.filePath)} ${describeFileError(e.error)}` : countsLabel(e.counts),
     filePath: e.filePath,
   }));
@@ -594,12 +595,14 @@ async function pickReview(root: string, suggestions: Suggestion[]): Promise<stri
     if ('filePath' in picked) return picked.filePath;
     if ('branch' in picked) return reviewWorktree(root, picked.branch);
   }
-  const refs = await branches(root);
-  const base = await pickBase(root, refs);
+  const repo = await pickRepository(root);
+  if (!repo) return undefined;
+  const refs = await branches(repo);
+  const base = await pickBase(repo, refs);
   if (!base) return undefined;
-  const head = (await git(root, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim();
-  const trees = await worktrees(root);
-  const elsewhere = (r: string) => trees.has(r) && trees.get(r) !== root;
+  const head = (await git(repo, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim();
+  const trees = await worktrees(repo);
+  const elsewhere = (r: string) => trees.has(r) && trees.get(r) !== repo;
   const candidates = refs.filter((r) => r !== base).sort((a, b) => Number(elsewhere(b)) - Number(elsewhere(a)));
   const targets: (vscode.QuickPickItem & { target: string | null })[] = [
     { label: '$(edit) Working tree', description: `${head} + uncommitted changes`, target: null },
@@ -611,7 +614,19 @@ async function pickReview(root: string, suggestions: Suggestion[]): Promise<stri
   ];
   const picked = await vscode.window.showQuickPick(targets, { placeHolder: `Compare ${base} with` });
   if (!picked) return undefined;
-  return createReview(root, base, picked.target);
+  return createReview(repo, base, picked.target);
+}
+
+// The repository or one of its checked-out submodules, asked only when it has any
+async function pickRepository(root: string): Promise<string | undefined> {
+  const subs = await submodules(root).catch(() => []);
+  if (!subs.length) return root;
+  const items = [
+    { label: `$(repo) ${path.basename(root)}`, description: 'this repository', dir: root },
+    ...subs.map((sub) => ({ label: `$(file-submodule) ${sub}`, description: 'submodule', dir: path.join(root, sub) })),
+  ];
+  const picked = await vscode.window.showQuickPick(items, { placeHolder: 'Repository to review' });
+  return picked?.dir;
 }
 
 // Starts a review of a worktree's branch against the default branch, and asks for a base only without one

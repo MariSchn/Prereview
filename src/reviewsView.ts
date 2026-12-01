@@ -1,7 +1,7 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { Worktree, branches, defaultBase, git, worktreeList } from './git';
+import { Worktree, branches, commonDir, defaultBase, git, submodules, worktreeList } from './git';
 import { FileError, ReviewData, ThreadStatus, countStatuses, describeFileError, fileError, pairLabel, parseReview, readPair, tildify } from './model';
 
 export interface ReviewEntry {
@@ -10,6 +10,8 @@ export interface ReviewEntry {
   counts: Record<ThreadStatus, number>;
   // Set when the file can't be read; `data` then only holds what it compares, if that could be found
   error?: FileError;
+  // The submodule the review is of, relative to the repository
+  submodule?: string;
 }
 
 // A branch checked out in another worktree, such as an agent's, that has no review yet
@@ -24,6 +26,27 @@ export async function listReviews(root: string, trees?: Worktree[]): Promise<Rev
   trees ??= await worktreeList(root).catch(() => []);
   const lists = await Promise.all(reviewDirs(root, trees).map(readReviews));
   return lists.flatMap((entries, i) => (i === 0 ? entries : entries.filter((e) => !e.data.base || e.data.target !== null)));
+}
+
+// The reviews of a repository and of its checked-out submodules, and the folders they are kept in
+export async function allReviews(root: string, trees?: Worktree[]): Promise<{ entries: ReviewEntry[]; dirs: string[] }> {
+  trees ??= await worktreeList(root).catch(() => []);
+  const subs = await submodules(root).catch(() => []);
+  const subTrees = await Promise.all(subs.map((sub) => worktreeList(path.join(root, sub)).catch(() => [])));
+  const lists = await Promise.all([listReviews(root, trees), ...subs.map((sub, i) => listReviews(path.join(root, sub), subTrees[i]))]);
+  return {
+    entries: lists.flatMap((entries, i) => (i === 0 ? entries : entries.map((e) => ({ ...e, submodule: subs[i - 1] })))),
+    dirs: [...reviewDirs(root, trees), ...subs.flatMap((sub, i) => reviewDirs(path.join(root, sub), subTrees[i]))],
+  };
+}
+
+// The checkout a review is looked at from: the repository, or the submodule of it whose review file this is
+export async function reviewRoot(root: string, filePath: string): Promise<string> {
+  const subs = await submodules(root).catch(() => []);
+  if (!subs.length) return root;
+  const own = await commonDir(path.dirname(path.dirname(filePath))).catch(() => undefined);
+  for (const sub of subs) if (own && own === (await commonDir(path.join(root, sub)).catch(() => undefined))) return path.join(root, sub);
+  return root;
 }
 
 function reviewDirs(root: string, trees: Worktree[]): string[] {
@@ -54,9 +77,10 @@ async function readReviews(worktree: string): Promise<ReviewEntry[]> {
   return entries;
 }
 
-// What a review compares, or its file name when that can't be read from it
+// What a review compares, or its file name when that can't be read from it, and in which submodule
 export function entryLabel(entry: ReviewEntry): string {
-  return entry.data.base ? pairLabel(entry.data) : path.basename(entry.filePath);
+  const label = entry.data.base ? pairLabel(entry.data) : path.basename(entry.filePath);
+  return entry.submodule ? `${entry.submodule}: ${label}` : label;
 }
 
 export function countsLabel(counts: Record<ThreadStatus, number>): string {
@@ -113,13 +137,13 @@ export class ReviewsView implements vscode.TreeDataProvider<Item>, vscode.Dispos
     const version = ++this.version;
     const root = this.root;
     const trees = root ? await worktreeList(root).catch(() => []) : [];
-    const entries = root ? await listReviews(root, trees) : [];
+    const { entries, dirs } = root ? await allReviews(root, trees) : { entries: [], dirs: [] };
     // Other worktrees' branches without a review, except the default branch, which reviews compare with
-    const unreviewed = trees.filter((w) => w.branch && w.dir !== root && !entries.some((e) => e.data.target === w.branch));
+    const unreviewed = trees.filter((w) => w.branch && w.dir !== root && !entries.some((e) => !e.submodule && e.data.target === w.branch));
     const base = root && unreviewed.length ? defaultBase(await branches(root).catch(() => [])) : undefined;
     const gitDir = await this.gitDir;
     if (version !== this.version) return;
-    if (root && gitDir) this.watch(reviewDirs(root, trees), gitDir);
+    if (root && gitDir) this.watch(dirs, gitDir);
     this.entries = entries;
     this.suggestions = unreviewed.filter((w) => w.branch !== base).map((w) => ({ branch: w.branch!, dir: w.dir }));
     this.changed.fire();
