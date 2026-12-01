@@ -12,6 +12,7 @@ import {
   withoutSuggestion,
   fileError,
   follow,
+  hasControlCharacter,
   locate,
   parseReview,
   readPair,
@@ -20,6 +21,7 @@ import {
   reviewFilePath,
   serializeReview,
   threadStatus,
+  unlinked,
 } from '../model';
 
 test('locate keeps a thread whose snippet still matches', () => {
@@ -328,4 +330,16 @@ test('suggestions reads the replacement code of suggestion blocks, also an empty
 test('agentPrompt puts the review path in the prompt', () => {
   assert.strictEqual(agentPrompt('Address ${path} now. (${path})', '/r/.prereview/x.json'), 'Address /r/.prereview/x.json now. (/r/.prereview/x.json)');
   assert.strictEqual(agentPrompt('Review this:', '/x.json'), 'Review this: /x.json');
+});
+
+test('agentPrompt refuses a review path with a control character, which a terminal would act on', () => {
+  for (const c of ['\r', '\n', '\x1b', '\x7f', '\x9b']) assert.throws(() => agentPrompt('Address ${path}', `/r/.prereview/${c}echo hi${c}.json`), /control character/);
+  assert.ok(hasControlCharacter('Address\tthis'));
+  assert.ok(!hasControlCharacter('Address /r/.prereview/ünïcode ✓.json'));
+});
+
+test('unlinked breaks command links in text shown in a notification', () => {
+  const text = unlinked('bad revision x[Open](command:workbench.action.reloadWindow)');
+  assert.ok(!/\]\(command:/.test(text));
+  assert.strictEqual(text.replace(/\u200b/g, ''), 'bad revision x[Open](command:workbench.action.reloadWindow)');
 });

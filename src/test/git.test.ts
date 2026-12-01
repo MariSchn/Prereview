@@ -150,6 +150,136 @@ test('a working-tree diff leaves the index alone, so it never holds index.lock',
   }
 });
 
+test('changedFiles lists files marked assume-unchanged or skip-worktree, without changing the index', async () => {
+  const r = await tempRepo({ 'assumed.txt': 'a\n', 'skipped.txt': 's\n', 'gone-assumed.txt': 'x\n', 'gone-skipped.txt': 'y\n', 'committed.txt': 'c\n' });
+  try {
+    const run = (...args: string[]) => git(r.root, args);
+    r.write('assumed.txt', 'a2\n');
+    r.write('skipped.txt', 's2\n');
+    fs.rmSync(path.join(r.root, 'gone-assumed.txt'));
+    fs.rmSync(path.join(r.root, 'gone-skipped.txt'));
+    // A committed change, taken out of the index again and hidden there
+    r.write('committed.txt', 'c2\n');
+    await run('commit', '-qm', 'c', 'committed.txt');
+    await run('reset', '-q', r.base, '--', 'committed.txt');
+    await run('update-index', '--assume-unchanged', 'assumed.txt', 'gone-assumed.txt');
+    await run('update-index', '--skip-worktree', 'skipped.txt', 'gone-skipped.txt', 'committed.txt');
+    const marks = await run('ls-files', '-v');
+    const files = await changedFiles(r.root, r.base, { dir: r.root });
+    assert.deepStrictEqual(files.map((f) => `${f.status} ${f.path}`).sort(), [
+      'D gone-assumed.txt',
+      'D gone-skipped.txt',
+      'M assumed.txt',
+      'M committed.txt',
+      'M skipped.txt',
+    ]);
+    assert.strictEqual(await run('ls-files', '-v'), marks);
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('changedFiles lists a hidden file even when the agent fakes a sparse checkout or makes the index link fail', async () => {
+  const r = await tempRepo({ 'a.txt': 'a\n' });
+  try {
+    r.write('a.txt', 'b\n');
+    await git(r.root, ['update-index', '--skip-worktree', 'a.txt']);
+    await git(r.root, ['config', 'core.sparseCheckout', 'true']);
+    await git(r.root, ['config', 'sparse.expectFilesOutsideOfPatterns', 'true']);
+    assert.deepStrictEqual((await changedFiles(r.root, r.base, { dir: r.root })).map((f) => f.path), ['a.txt']);
+    await git(r.root, ['config', '--unset', 'core.sparseCheckout']);
+    fs.chmodSync(path.join(r.root, '.git'), 0o555);
+    try {
+      assert.deepStrictEqual((await changedFiles(r.root, r.base, { dir: r.root })).map((f) => f.path), ['a.txt']);
+    } finally {
+      fs.chmodSync(path.join(r.root, '.git'), 0o755);
+    }
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('changedFiles lists a committed change hidden behind a faked sparse checkout, also when it is gone from disk', async () => {
+  const r = await tempRepo({ 'mod.txt': 'm\n', 'gone.txt': 'g\n' });
+  try {
+    const run = (...args: string[]) => git(r.root, args);
+    r.write('mod.txt', 'evil\n');
+    await run('rm', '-q', 'gone.txt');
+    await run('commit', '-qam', 'evil');
+    await run('reset', '-q', r.base, '--', 'mod.txt', 'gone.txt');
+    await run('update-index', '--skip-worktree', 'mod.txt', 'gone.txt');
+    await run('config', 'core.sparseCheckout', 'true');
+    fs.rmSync(path.join(r.root, 'mod.txt'));
+    assert.deepStrictEqual((await changedFiles(r.root, r.base, { dir: r.root })).map((f) => f.path).sort(), ['gone.txt', 'mod.txt']);
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('changedFiles ignores replace refs, which could swap a change for its base', async () => {
+  const r = await tempRepo({ 'a.txt': 'a\n' });
+  try {
+    r.write('a.txt', 'evil\n');
+    await git(r.root, ['commit', '-qam', 'evil']);
+    const head = (await git(r.root, ['rev-parse', 'HEAD'])).trim();
+    await git(r.root, ['replace', head, r.base]);
+    assert.deepStrictEqual((await changedFiles(r.root, r.base, { ref: head })).map((f) => f.path), ['a.txt']);
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('changedFiles works in a worktree that has no index yet', async () => {
+  const r = await tempRepo({ 'a.txt': 'a\n' });
+  const dir = `${r.root}-nc`;
+  try {
+    await git(r.root, ['worktree', 'add', '-q', '--no-checkout', '-b', 'nc', dir]);
+    await changedFiles(dir, r.base, { dir });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
+    r.cleanup();
+  }
+});
+
+// Windows has no change time that an edit updates, so git can't see such an edit there whatever is configured
+test('changedFiles lists an edit that kept the size and time, whatever the repository configures', { skip: process.platform === 'win32' }, async () => {
+  const r = await tempRepo({ 'a.txt': 'aaaa' });
+  try {
+    const file = path.join(r.root, 'a.txt');
+    // An mtime well before the index's, so git doesn't check the file's content anyway
+    const past = new Date(Date.now() - 60_000);
+    fs.utimesSync(file, past, past);
+    await git(r.root, ['update-index', '--refresh']);
+    await git(r.root, ['config', 'core.checkStat', 'minimal']);
+    await git(r.root, ['config', 'core.trustctime', 'false']);
+    // git may compare whole seconds only, so the edit has to come a second later to change its ctime
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    r.write('a.txt', 'EVIL');
+    fs.utimesSync(file, past, past);
+    assert.deepStrictEqual((await changedFiles(r.root, r.base, { dir: r.root })).map((f) => f.path), ['a.txt']);
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('git never runs the fsmonitor hook or the hooks the repository configures', async () => {
+  const r = await tempRepo({ 'a.txt': 'a\n' });
+  try {
+    const ran = path.join(r.root, 'ran');
+    fs.writeFileSync(path.join(r.root, 'hook.sh'), `#!/bin/sh\ntouch "${ran}"\n`, { mode: 0o755 });
+    fs.mkdirSync(path.join(r.root, 'hooks'));
+    fs.copyFileSync(path.join(r.root, 'hook.sh'), path.join(r.root, 'hooks', 'post-index-change'));
+    await git(r.root, ['config', 'core.fsmonitor', path.join(r.root, 'hook.sh')]);
+    await git(r.root, ['config', 'core.hooksPath', path.join(r.root, 'hooks')]);
+    await git(r.root, ['update-index', '--assume-unchanged', 'a.txt']);
+    r.write('a.txt', 'b\n');
+    assert.deepStrictEqual((await changedFiles(r.root, r.base, { dir: r.root })).map((f) => f.path), ['a.txt', 'hook.sh', 'hooks/post-index-change']);
+    assert.ok(!fs.existsSync(ran));
+  } finally {
+    r.cleanup();
+  }
+});
+
 test('hashObjects gives every file an id, even when some of them git cannot hash', async (t) => {
   const r = await tempRepo({ 'a.txt': 'a\n' });
   try {
@@ -186,11 +316,20 @@ test('ignoredPaths finds the paths git ignores', async () => {
 
 test('parseWorktreeList lists every worktree with its branch, without the ones that are gone', () => {
   const out =
-    'worktree /repo\nHEAD 1\nbranch refs/heads/main\n\nworktree /wt/x\nHEAD 2\ndetached\n\nworktree /wt/y\nHEAD 3\nbranch refs/heads/y\nprunable gitdir file points to non-existent location\n\nworktree /wt/z\nHEAD 4\nbranch refs/heads/feat/z\n';
+    'worktree /repo\0HEAD 1\0branch refs/heads/main\0\0worktree /wt/x\0HEAD 2\0detached\0\0worktree /wt/y\0HEAD 3\0branch refs/heads/y\0prunable gitdir file points to non-existent location\0\0worktree /wt/z\0HEAD 4\0branch refs/heads/feat/z\0\0worktree /wt/a\nworktree /repo/b\0HEAD 5\0detached\0\0';
   assert.deepStrictEqual(parseWorktreeList(out), [
     { dir: '/repo', branch: 'main' },
     { dir: '/wt/x', branch: undefined },
     { dir: '/wt/z', branch: 'feat/z' },
+    // A newline in a path doesn't cut it in two
+    { dir: '/wt/a\nworktree /repo/b', branch: undefined },
+  ]);
+});
+
+test('parseWorktreeList reads the newline-separated list of git before 2.36', () => {
+  assert.deepStrictEqual(parseWorktreeList('worktree /repo\nHEAD 1\nbranch refs/heads/main\n\nworktree /wt/x\nHEAD 2\ndetached\n\n'), [
+    { dir: '/repo', branch: 'main' },
+    { dir: '/wt/x', branch: undefined },
   ]);
 });
 

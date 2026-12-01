@@ -101,7 +101,13 @@ export const AGENT_PROMPT = 'Address the code review in ${path}. The file explai
 export const REVIEW_AGENT_PROMPT = 'Review the changes for the code review in ${path}, and leave your comments in that file. It explains how.';
 
 export function agentPrompt(template: string, filePath: string): string {
+  checkPastable(filePath);
   return template.includes('${path}') ? template.split('${path}').join(filePath) : `${template} ${filePath}`;
+}
+
+// The review file's path, refused if pasting it into a terminal could run a command
+export function checkPastable(filePath: string): void {
+  if (hasControlCharacter(filePath)) throw new Error("The review file's path contains a control character, which a terminal would act on. Rename the file or its folder.");
 }
 
 export function threadStatus(thread: Thread): ThreadStatus {
@@ -136,6 +142,17 @@ export function reviewMarkdown(data: ReviewData, lines: (thread: Thread) => Span
     for (const c of t.comments) out.push(`**${authorName(c.author)}:**`, '', c.body, '');
   }
   return out.join('\n').trimEnd() + '\n';
+}
+
+// Whether text has a character a terminal can act on, such as a carriage return, which presses Enter
+export function hasControlCharacter(text: string): boolean {
+  return /[\u0000-\u001f\u007f-\u009f]/.test(text);
+}
+
+// Text Prereview didn't write, such as a file name or git's error, with VS Code's [label](command:...) link syntax
+// broken, so a notification shows it as text instead of a link that runs a command
+export function unlinked(text: string): string {
+  return text.replace(/\]\(/g, ']\u200b(');
 }
 
 // A path with the home folder shortened to ~

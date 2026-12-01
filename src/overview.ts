@@ -9,10 +9,12 @@ import {
   ThreadStatus,
   authorName,
   commentKind,
+  checkPastable,
   countStatuses,
   describeFileError,
   suggestions,
   threadStatus,
+  unlinked,
   withoutSuggestion,
 } from './model';
 import { Position, Review } from './review';
@@ -120,7 +122,7 @@ export class Overview implements vscode.Disposable {
 </body>
 </html>`;
     webview.onDidReceiveMessage((message) =>
-      this.handle(message).catch((e) => vscode.window.showErrorMessage(`Prereview: ${(e as Error).message}`)),
+      this.handle(message).catch((e) => vscode.window.showErrorMessage(`Prereview: ${unlinked((e as Error).message)}`)),
     );
     panel.onDidChangeViewState(() => {
       if (panel.visible) void webview.postMessage({ type: 'shown' });
@@ -165,14 +167,18 @@ export class Overview implements vscode.Disposable {
         review.markRead([thread.id]);
         return;
       }
-      case 'copyPrompt':
+      case 'copyPrompt': {
+        const text = review.prompt();
         await review.handOff();
-        return vscode.env.clipboard.writeText(review.prompt());
+        return vscode.env.clipboard.writeText(text);
+      }
       case 'sendToTerminal':
         return vscode.commands.executeCommand('prereview.sendToTerminal');
-      case 'copyReviewAgentPrompt':
+      case 'copyReviewAgentPrompt': {
+        const text = review.reviewAgentPrompt();
         await review.handOffToReviewAgent();
-        return vscode.env.clipboard.writeText(review.reviewAgentPrompt());
+        return vscode.env.clipboard.writeText(text);
+      }
       case 'sendToReviewAgentTerminal':
         return vscode.commands.executeCommand('prereview.sendToReviewAgentTerminal');
       case 'applySuggestion':
@@ -207,6 +213,7 @@ export class Overview implements vscode.Disposable {
         if (COMMANDS.includes(message.name)) await vscode.commands.executeCommand(`prereview.${message.name}`);
         return;
       case 'copyPath':
+        checkPastable(review.filePath);
         await review.handOff();
         return vscode.env.clipboard.writeText(review.filePath);
       case 'openReviewFile':

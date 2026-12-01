@@ -25,6 +25,7 @@ import {
   reviewFilePath,
   serializeReview,
   suggestions,
+  unlinked,
 } from './model';
 
 export const SCHEME = 'prereview';
@@ -302,7 +303,7 @@ export class Review implements vscode.Disposable {
     if (text !== undefined && this.targetDir !== targetDir) this.read(text);
     if (this.disposed) return;
     for (const warning of warnings) {
-      if (!this.warnings.has(warning)) vscode.window.showWarningMessage(`Prereview: ${warning}`);
+      if (!this.warnings.has(warning)) vscode.window.showWarningMessage(`Prereview: ${unlinked(warning)}`);
     }
     this.warnings = new Set(warnings);
     await this.reanchor();

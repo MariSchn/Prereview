@@ -5,7 +5,7 @@ import { CommentsController, ReviewComment } from './comments';
 import { TreeNode, flatten, orderFiles } from './fileTree';
 import { FileItem, FilesView } from './filesView';
 import { ChangedFile, branches, commitOf, defaultBase, git, repoRoot, submodules, worktrees } from './git';
-import { FileError, Thread, ThreadStatus, countStatuses, describeFileError, reviewMarkdown, tildify } from './model';
+import { FileError, Thread, ThreadStatus, checkPastable, countStatuses, describeFileError, hasControlCharacter, reviewMarkdown, tildify, unlinked } from './model';
 import { Overview, VIEW_TYPE, confirmDelete } from './overview';
 import { Review, ReviewChange, SCHEME, contentProvider, createReview, deleteReview } from './review';
 import { ReviewEntry, ReviewsView, Suggestion, allReviews, countsLabel, entryLabel, reviewRoot } from './reviewsView';
@@ -83,7 +83,7 @@ export class Controller implements vscode.Disposable {
             await this.review?.setViewed(changed, state === vscode.TreeItemCheckboxState.Checked);
           }
         } catch (e) {
-          vscode.window.showErrorMessage(`Prereview: ${(e as Error).message}`);
+          vscode.window.showErrorMessage(`Prereview: ${unlinked((e as Error).message)}`);
           this.files.refresh();
         }
       }),
@@ -123,7 +123,7 @@ export class Controller implements vscode.Disposable {
     } catch (e) {
       // A file that can't be read is still listed under Reviews, to fix or finish it there
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') this.context.workspaceState.update(ACTIVE_KEY, undefined);
-      else vscode.window.showWarningMessage(`Prereview: ${(e as Error).message}`);
+      else vscode.window.showWarningMessage(`Prereview: ${unlinked((e as Error).message)}`);
     }
   }
 
@@ -259,10 +259,12 @@ export class Controller implements vscode.Disposable {
         ? terminals[0]
         : (await vscode.window.showQuickPick(terminals.map((t) => ({ label: t.name, terminal: t })), { placeHolder: `The terminal your ${agent} runs in` }))?.terminal;
     if (!terminal) return;
+    const text = reviewAgent ? review.reviewAgentPrompt() : review.prompt();
+    if (hasControlCharacter(text)) throw new Error('The prompt contains a control character, which the terminal would act on. Copy the prompt instead.');
     void this.context.workspaceState.update(key, terminal.name);
     await (reviewAgent ? review.handOffToReviewAgent() : review.handOff());
     terminal.show();
-    terminal.sendText(reviewAgent ? review.reviewAgentPrompt() : review.prompt(), false);
+    terminal.sendText(text, false);
   }
 
   private async markViewedAndNext(arg?: FileItem | ChangedFile | vscode.Uri): Promise<void> {
@@ -355,7 +357,7 @@ export class Controller implements vscode.Disposable {
         try {
           await fn(...args);
         } catch (e) {
-          vscode.window.showErrorMessage(`Prereview: ${(e as Error).message}`);
+          vscode.window.showErrorMessage(`Prereview: ${unlinked((e as Error).message)}`);
         }
       });
     const { comments, overview, files } = this;
@@ -409,7 +411,7 @@ export class Controller implements vscode.Disposable {
       command('prereview.copyReviewMarkdown', async (entry?: ReviewEntry) => {
         const text = this.markdown(entry);
         if (!text) {
-          if (entry?.error) vscode.window.showErrorMessage(`Prereview: ${path.basename(entry.filePath)} ${describeFileError(entry.error)}, so its comments can't be copied.`);
+          if (entry?.error) vscode.window.showErrorMessage(`Prereview: ${unlinked(`${path.basename(entry.filePath)} ${describeFileError(entry.error)}`)}, so its comments can't be copied.`);
           return;
         }
         await vscode.env.clipboard.writeText(text);
@@ -443,6 +445,7 @@ export class Controller implements vscode.Disposable {
       command('prereview.copyReviewPath', async (entry?: ReviewEntry) => {
         const filePath = entry?.filePath ?? this.review?.filePath;
         if (!filePath) return;
+        checkPastable(filePath);
         if (filePath === this.review?.filePath) await this.review.handOff();
         await vscode.env.clipboard.writeText(filePath);
         vscode.window.showInformationMessage('Review path copied. Send it to your agent.');
@@ -450,16 +453,18 @@ export class Controller implements vscode.Disposable {
       command('prereview.copyPrompt', async () => {
         const review = this.review;
         if (!review) return;
+        const text = review.prompt();
         await review.handOff();
-        await vscode.env.clipboard.writeText(review.prompt());
+        await vscode.env.clipboard.writeText(text);
         vscode.window.showInformationMessage('Prompt copied. Paste it into your agent.');
       }),
       command('prereview.sendToTerminal', () => this.sendToTerminal()),
       command('prereview.copyReviewAgentPrompt', async () => {
         const review = this.review;
         if (!review) return;
+        const text = review.reviewAgentPrompt();
         await review.handOffToReviewAgent();
-        await vscode.env.clipboard.writeText(review.reviewAgentPrompt());
+        await vscode.env.clipboard.writeText(text);
         vscode.window.showInformationMessage('Prompt copied. Paste it into your review agent.');
       }),
       command('prereview.sendToReviewAgentTerminal', () => this.sendToTerminal(true)),
