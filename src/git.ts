@@ -36,9 +36,13 @@ export interface GitError extends Error {
 // A git call still running after this long is stopped, so one stuck process can't hold up the review
 const TIMEOUT = 30_000;
 
-// Settings an agent can put in the repository's config: core.fsmonitor names a program for git to run, and the
-// others make git trust the index's file stats or keep the skip-worktree mark on files that are on disk
-const PINNED = ['-c', 'core.fsmonitor=', '-c', 'core.checkStat=default', '-c', 'core.trustctime=true', '-c', 'sparse.expectFilesOutsideOfPatterns=false'];
+// Settings an agent can put in the repository's config: core.fsmonitor and hooks name programs for git to run,
+// replace refs swap one commit or file for another, and the others make git trust the index's file stats or keep
+// the skip-worktree mark on files that are on disk
+const PINNED = [
+  ...['-c', 'core.fsmonitor=', '-c', 'core.hooksPath=/dev/null', '-c', 'core.useReplaceRefs=false'],
+  ...['-c', 'core.checkStat=default', '-c', 'core.trustctime=true', '-c', 'sparse.expectFilesOutsideOfPatterns=false'],
+];
 
 export function git(cwd: string, args: string[], input?: string, options: { env?: Record<string, string>; timeout?: number } = {}): Promise<string> {
   const { env, timeout = TIMEOUT } = options;
@@ -292,9 +296,18 @@ async function unhide(cwd: string, env: Record<string, string>): Promise<void> {
   if (assumed.length) await git(cwd, ['update-index', '--no-assume-unchanged', '-z', '--stdin'], assumed.join('\0') + '\0', { env });
   if (!skipped.length) return;
   // In a sparse checkout, files outside it are marked skip-worktree and would all show as deleted. git still clears
-  // the mark on files that are on disk, but a deleted one stays hidden.
-  if ((await git(cwd, ['config', '--bool', 'core.sparseCheckout']).catch(() => '')).trim() === 'true') return;
-  await git(cwd, ['update-index', '--no-skip-worktree', '-z', '--stdin'], skipped.join('\0') + '\0', { env });
+  // the mark on files that are on disk, and the agent can claim a sparse checkout, so files whose index entry
+  // differs from HEAD, which those outside a real one never do, are cleared too. A deleted one stays hidden.
+  let clear = skipped;
+  if ((await git(cwd, ['config', '--bool', 'core.sparseCheckout']).catch(() => '')).trim() === 'true') {
+    // Without a HEAD to compare with, every mark is cleared
+    const differ = await git(cwd, ['diff', '--cached', '--name-only', '--no-renames', '-z', 'HEAD'], undefined, { env }).then(
+      (out) => new Set(out.split('\0')),
+      () => undefined,
+    );
+    if (differ) clear = skipped.filter((file) => differ.has(file));
+  }
+  if (clear.length) await git(cwd, ['update-index', '--no-skip-worktree', '-z', '--stdin'], clear.join('\0') + '\0', { env });
 }
 
 const indexes = new Map<string, Promise<string>>();
@@ -319,7 +332,10 @@ async function withOwnIndex<T>(cwd: string, run: (env?: Record<string, string>) 
     // The agent controls the index's folder and can make the link fail, so the copy goes in a folder of Prereview's own
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'prereview-'));
     try {
-      await fs.copyFile(index, path.join(dir, 'index'));
+      // A worktree checked out with --no-checkout has no index yet
+      await fs.copyFile(index, path.join(dir, 'index')).catch((e) => {
+        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+      });
       return await run({ GIT_INDEX_FILE: path.join(dir, 'index') });
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
