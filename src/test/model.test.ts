@@ -496,6 +496,7 @@ test('parseReview reads checks under the names agents use, and counts the entrie
     { name: 'No result', result: 'flaky' },
     { name: 'Again', command: 'npm test', result: 'passed' },
     { name: 'Wrong type', command: ['npm', 'test'], result: 'passed' },
+    { name: 'Tried the UI', command: null, result: 'passed' },
     'npm test',
   ];
   const data = parseReview(JSON.stringify({ base: 'main', threads: [], checks }));
@@ -507,6 +508,7 @@ test('parseReview reads checks under the names agents use, and counts the entrie
     { name: 'npm test', command: undefined, result: 'passed', note: undefined, ranAt: undefined },
     { name: 'Odd', command: 'a\nb', result: 'not run', note: undefined, ranAt: undefined },
     ...['a\u2028b', 'a\u009bb', 'echo ${HOME}'].map((command) => ({ name: command, command, result: 'passed', note: undefined, ranAt: undefined })),
+    { name: 'Tried the UI', command: undefined, result: 'passed', note: undefined, ranAt: undefined },
   ]);
   assert.strictEqual(data.unreadableChecks, 5);
   assert.strictEqual(parseReview(JSON.stringify({ base: 'main', checks: { tests: 'passed' } })).unreadableChecks, 1);

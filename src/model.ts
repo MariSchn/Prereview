@@ -642,8 +642,8 @@ function readChecks(raw: unknown): { checks: Check[]; unreadable: number } {
     const command = text('command');
     const name = text('name', 'description') ?? command;
     const result = RESULTS.get(text('result', 'status')?.trim().toLowerCase() ?? '');
-    // A command of another type isn't read as a manual check
-    if (!name || !result || (c?.command !== undefined && command === undefined)) continue;
+    // A command of another type isn't read as a manual check; null or a blank one means there is none
+    if (!name || !result || (c?.command != null && typeof c.command !== 'string')) continue;
     const check: Check = { name, command, result, note: text('note', 'reason'), ranAt: text('ranAt') };
     if (keys.has(checkKey(check))) continue;
     keys.add(checkKey(check));
