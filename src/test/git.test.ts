@@ -310,6 +310,8 @@ test("with the options for a checkout, git runs no filter the checkout's attribu
     await git(r.root, ['init', '-q', evil]);
     await git(evil, ['config', 'filter.mine.clean', `touch "${ran}"; cat`]);
     fs.writeFileSync(path.join(evil, '.git', 'info', 'attributes'), '* filter=mine\n');
+    // Removed first: Git for Windows hides .git, and a hidden file can't be overwritten there
+    fs.rmSync(path.join(wt, '.git'));
     fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${path.join(evil, '.git')}\n`);
     const global = [`--attr-source=${r.base}`, ...(await gitDirOptions(r.root, wt))];
     const files = await changedFiles(r.root, r.base, { dir: wt }, global);
