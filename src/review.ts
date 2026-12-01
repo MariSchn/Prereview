@@ -730,7 +730,8 @@ export class Review implements vscode.Disposable {
       try {
         const targetSha = target ? await revParse(this.root, target) : undefined;
         const dir = target ? (await worktrees(this.root)).get(target) : this.root;
-        targetDir = target && dir === this.root ? undefined : dir;
+        // git may spell the path differently, such as a submodule's with forward slashes on Windows
+        targetDir = target && dir !== undefined && !path.relative(dir, this.root) ? undefined : dir;
         if (targetSha !== this.targetSha) contentProvider.refreshOpen();
         this.targetSha = targetSha;
         this.baseSha = await mergeBase(this.root, base, targetSha ?? 'HEAD');
