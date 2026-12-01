@@ -28,7 +28,7 @@ npm test
 
 The unit tests use `node:test`. They cover git commands and their parsing, the review file format, the file tree, and `Review`, which runs against a small stand-in for the `vscode` module (`src/test/fakeVscode.ts`; import `./stubVscode` first in a test that needs it). Tests that need git create a throwaway repository in the temp folder.
 
-`npm run test:integration` runs a few smoke tests inside a real VS Code, which it downloads into `.vscode-test/` the first time. On Linux without a display, run it under `xvfb-run -a`. CI runs it on Ubuntu.
+`npm run test:integration` runs a few smoke tests inside a real VS Code, which it downloads into `.vscode-test/` the first time. On Linux without a display, run it under `xvfb-run -a`. CI runs it on Ubuntu, macOS and Windows.
 
 ## Layout
 
@@ -38,7 +38,7 @@ The unit tests use `node:test`. They cover git commands and their parsing, the r
 - `src/model.ts`: the review file format and the instructions for agents that are written into every review file.
 - `src/git.ts`: git commands and the parsing of their output.
 - `src/walkthrough.ts`: the walkthrough's reading order and what Prereview works out about its steps.
-- `src/checks.ts`: the checks agents report, the version of the code each one is about, and the Checks card's rows.
+- `src/checks.ts`: the checks agents report, the version of the code each one is about, the Checks card's rows, and running checks as VS Code tasks with their approvals.
 - `src/comments.ts`: the comment threads in diff editors, built on the VS Code Comments API.
 - `src/overview.ts`, `media/overview.js`, `media/overview.css`: the overview webview. The extension posts a state object and the webview renders it.
 - `src/reviewsView.ts`, `src/filesView.ts`, `src/fileTree.ts`: the **Reviews** and **Changed Files** views.

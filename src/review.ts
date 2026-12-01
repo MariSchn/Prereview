@@ -120,6 +120,16 @@ export function checkReportsKey(filePath: string): string {
   return `prereview.checkReports:${filePath}`;
 }
 
+// The reviewer's runs of checks
+export function checkRunsKey(filePath: string): string {
+  return `prereview.checkRuns:${filePath}`;
+}
+
+// The commands the reviewer approved to run, and what they were approved for
+export function checkApprovalsKey(filePath: string): string {
+  return `prereview.checkApprovals:${filePath}`;
+}
+
 // Finds the review file of a pair, in any worktree, or creates it, and returns its path. A review of a branch
 // checked out in another worktree goes in that worktree, where the agent working there may write it.
 export async function createReview(root: string, base: string, target: string | null, state: vscode.Memento): Promise<string> {
@@ -144,7 +154,7 @@ export async function deleteReview(filePath: string, state: vscode.Memento): Pro
 }
 
 async function clearState(filePath: string, state: vscode.Memento): Promise<void> {
-  const keys = [viewedKey, anchorsKey, lastReadKey, seenKey, readKey, commentedKey, handoffKey, checkReportsKey].map((key) => key(filePath));
+  const keys = [viewedKey, anchorsKey, lastReadKey, seenKey, readKey, commentedKey, handoffKey, checkReportsKey, checkRunsKey, checkApprovalsKey].map((key) => key(filePath));
   for (const key of keys) await state.update(key, undefined);
 }
 
@@ -240,6 +250,8 @@ export class Review implements vscode.Disposable {
   // Set while the review file can't be read; `data` then still holds what was last read from it
   fileError?: FileError;
   targetDir?: string;
+  // Whether the target is the branch checked out in the repository's own checkout, which reviews it as commits
+  checkedOutHere = false;
 
   private constructor(
     readonly root: string,
@@ -831,7 +843,8 @@ export class Review implements vscode.Disposable {
         const targetSha = target ? await revParse(this.root, target) : undefined;
         const dir = target ? (await worktrees(this.root)).get(target) : this.root;
         // git may spell the path differently, such as a submodule's with forward slashes on Windows
-        targetDir = target && dir !== undefined && !path.relative(dir, this.root) ? undefined : dir;
+        this.checkedOutHere = !!target && dir !== undefined && !path.relative(dir, this.root);
+        targetDir = this.checkedOutHere ? undefined : dir;
         if (targetSha !== this.targetSha) contentProvider.refreshOpen();
         this.targetSha = targetSha;
         this.baseSha = await mergeBase(this.root, base, targetSha ?? 'HEAD');

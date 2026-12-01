@@ -27,8 +27,7 @@ jobs:
       - run: npm ci
       - run: npm test
       - name: Run the smoke tests in VS Code
-        if: matrix.os == 'ubuntu-latest'
-        run: xvfb-run -a npm run test:integration
+        run: ${{ matrix.os == 'ubuntu-latest' && 'xvfb-run -a ' || '' }}npm run test:integration
       - name: Package the extension
         if: matrix.os == 'ubuntu-latest'
         run: npx vsce package

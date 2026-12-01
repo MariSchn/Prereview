@@ -177,6 +177,16 @@
         "category": "Prereview"
       },
       {
+        "command": "prereview.runChecks",
+        "title": "Run Checks",
+        "category": "Prereview"
+      },
+      {
+        "command": "prereview.stopChecks",
+        "title": "Stop Checks",
+        "category": "Prereview"
+      },
+      {
         "command": "prereview.markViewedAndNext",
         "title": "Mark as Viewed and Open Next File",
         "category": "Prereview",
@@ -342,6 +352,25 @@
         "command": "prereview.deleteComment",
         "title": "Delete",
         "icon": "$(trash)"
+      }
+    ],
+    "taskDefinitions": [
+      {
+        "type": "prereview",
+        "required": [
+          "review",
+          "command"
+        ],
+        "properties": {
+          "review": {
+            "type": "string",
+            "description": "The review file the check is reported in."
+          },
+          "command": {
+            "type": "string",
+            "description": "The command the check runs."
+          }
+        }
       }
     ],
     "keybindings": [
@@ -826,6 +855,14 @@
         {
           "command": "prereview.sendWalkthroughPromptToTerminal",
           "when": "prereview.active && !prereview.noFiles && prereview.walkthrough == none"
+        },
+        {
+          "command": "prereview.runChecks",
+          "when": "prereview.active"
+        },
+        {
+          "command": "prereview.stopChecks",
+          "when": "prereview.active"
         },
         {
           "command": "prereview.nextThread",

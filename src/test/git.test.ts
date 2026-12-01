@@ -342,12 +342,12 @@ test('checkDefinitions finds the files that define how checks run, also by an ol
   const runs = [
     ...['sub/.npmrc', 'gradlew', 'mvnw.cmd', 'gradle/wrapper/gradle-wrapper.jar', '.mvn/wrapper/maven-wrapper.jar', 'gradle/wrapper/gradle-wrapper.properties'],
     ...['gradle.properties', '.mvn/maven.config', 'rust-toolchain', '.cargo/config', '.cargo/config.toml', 'JustFile', 'sub/.vscode/settings.json'],
-    ...['scripts/ci.sh', 'sub/bin/test'],
+    ...['scripts/ci.sh', 'sub/bin/test', 'tools/check.py'],
   ].map((p) => file(p));
   const covers = ['tests/conftest.py', '.babelrc', 'src/App.csproj', 'tsconfig.build.json', '.github/workflows/ci.yml'].map((p) => file(p));
   const others = ['src/cart.ts', 'sub/.github/workflows/ci.yml', '.vscode/settings.json', 'npm.bat'].map((p) => file(p));
   const files = [...runs, ...covers, ...others, file('pytest.ini.bak', 'R', 'pytest.ini'), file('npm.cmd', 'A'), file('npm.exe', 'R', 'tools/npm.exe'), file('package.json'), file('a/package.json.bak', 'R', 'a/package.json')];
-  const found = checkDefinitions(files, ['./scripts/ci.sh', 'cd sub && bin/test', 'npm test'], 'sub/.vscode/settings.json');
+  const found = checkDefinitions(files, ['./scripts/ci.sh', 'cd sub && bin/test', 'npm test', 'python3 -u tools/check.py --all'], 'sub/.vscode/settings.json');
   assert.deepStrictEqual(
     found.map((d) => [d.file.path, d.kind]),
     [...runs.map((f) => [f.path, 'runs']), ...covers.map((f) => [f.path, 'covers']), ['pytest.ini.bak', 'covers'], ['npm.cmd', 'runs'], ['npm.exe', 'runs'], ['package.json', 'manifest'], ['a/package.json.bak', 'runs']],
@@ -357,12 +357,20 @@ test('checkDefinitions finds the files that define how checks run, also by an ol
 test('manifestChanges names the scripts, packageManager and test settings that changed', () => {
   const before = JSON.stringify({ version: '1', scripts: { test: 'vitest run', build: 'tsc' }, packageManager: 'pnpm@9.0.0', jest: {} });
   const after = JSON.stringify({ version: '2', scripts: { test: 'vitest run --exclude x', build: 'tsc', pretest: 'x' }, packageManager: 'pnpm@10.0.0', jest: { a: 1 } });
-  assert.deepStrictEqual(manifestChanges('package.json', before, after), { runs: true, keys: ['test', 'pretest', 'packageManager "pnpm@9.0.0" → "pnpm@10.0.0"', 'jest'] });
-  assert.deepStrictEqual(manifestChanges('package.json', '{"version":"1"}', '{"version":"2","eslintConfig":{}}'), { runs: false, keys: ['eslintConfig'] });
+  assert.deepStrictEqual(manifestChanges('package.json', before, after), {
+    runs: true,
+    keys: ['test', 'pretest', 'packageManager "pnpm@9.0.0" → "pnpm@10.0.0"', 'jest'],
+    values: [
+      ['test', '"vitest run"', '"vitest run --exclude x"'],
+      ['pretest', 'none', '"x"'],
+      ['packageManager', '"pnpm@9.0.0"', '"pnpm@10.0.0"'],
+    ],
+  });
+  assert.deepStrictEqual(manifestChanges('package.json', '{"version":"1"}', '{"version":"2","eslintConfig":{}}'), { runs: false, keys: ['eslintConfig'], values: [] });
   assert.strictEqual(manifestChanges('package.json', '{"version":"1"}', '{"version":"2"}'), undefined);
-  assert.deepStrictEqual(manifestChanges('sub/composer.json', '{"scripts":{"test":"phpunit"}}', ''), { runs: true, keys: ['test'] });
+  assert.deepStrictEqual(manifestChanges('sub/composer.json', '{"scripts":{"test":"phpunit"}}', ''), { runs: true, keys: ['test'], values: [['test', '"phpunit"', 'none']] });
   assert.strictEqual(manifestChanges('composer.json', '{"jest":1}', '{"jest":2}'), undefined);
-  assert.deepStrictEqual(manifestChanges('package.json', '{', '{}'), { runs: true, keys: [] });
+  assert.deepStrictEqual(manifestChanges('package.json', '{', '{}'), { runs: true, keys: [], values: [] });
 });
 
 test('hashObjects gives every file an id, even when some of them git cannot hash', async (t) => {

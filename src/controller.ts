@@ -56,7 +56,12 @@ export class Controller implements vscode.Disposable {
       showCollapseAll: true,
     });
     this.checks = new Checks(context.workspaceState, gitVersion());
-    this.overview = new Overview(context.extensionUri, (thread) => (this.review ? openThread(this.review, thread) : Promise.resolve()), this.checks);
+    this.overview = new Overview(
+      context.extensionUri,
+      (thread) => (this.review ? openThread(this.review, thread) : Promise.resolve()),
+      this.checks,
+      (filePath) => this.stopChecks(filePath),
+    );
     this.statusItem.command = 'prereview.openOverview';
     this.disposables = [
       this.reviews,
@@ -113,6 +118,12 @@ export class Controller implements vscode.Disposable {
     clearTimeout(this.arrival);
     for (const disposable of this.disposables) disposable.dispose();
     this.repositoryWatcher?.dispose();
+  }
+
+  // Stops a review's checks, before it goes to the agent that made the change, which may change the code or run the
+  // same checks meanwhile
+  private stopChecks(filePath: string): Promise<void> {
+    return this.checks.handOff(filePath);
   }
 
   // Opens a review file, unless another review was asked for while it loaded
@@ -299,7 +310,8 @@ export class Controller implements vscode.Disposable {
     const reviewAgent = prompt === 'reviewAgent';
     const agent = reviewAgent ? 'review agent' : 'agent';
     const key = reviewAgent ? REVIEW_AGENT_TERMINAL_KEY : TERMINAL_KEY;
-    const terminals = [...vscode.window.terminals];
+    // A check's terminal runs its command again, not an agent
+    const terminals = (await Promise.all(vscode.window.terminals.map(async (t) => ((await this.checks.isCheckTerminal(t)) ? [] : [t])))).flat();
     if (!terminals.length) throw new Error(`Open a terminal with your ${agent} in it first.`);
     const last = this.context.workspaceState.get<string>(key);
     terminals.sort((a, b) => Number(b.name === last) - Number(a.name === last));
@@ -311,6 +323,7 @@ export class Controller implements vscode.Disposable {
     const text = reviewAgent ? review.reviewAgentPrompt() : prompt === 'walkthrough' ? review.walkthroughPrompt() : review.prompt();
     if (hasControlCharacter(text)) throw new Error('The prompt contains a control character, which the terminal would act on. Copy the prompt instead.');
     void this.context.workspaceState.update(key, terminal.name);
+    if (!reviewAgent) await this.stopChecks(review.filePath);
     await (reviewAgent ? review.handOffToReviewAgent() : prompt === 'walkthrough' ? review.handOffForWalkthrough() : review.handOff());
     terminal.show();
     terminal.sendText(text, false);
@@ -495,6 +508,7 @@ export class Controller implements vscode.Disposable {
         const filePath = entry?.filePath ?? this.review?.filePath;
         if (!filePath) return;
         checkPastable(filePath);
+        await this.stopChecks(filePath);
         if (filePath === this.review?.filePath) await this.review.handOff();
         await vscode.env.clipboard.writeText(filePath);
         vscode.window.showInformationMessage('Review path copied. Send it to your agent.');
@@ -503,6 +517,7 @@ export class Controller implements vscode.Disposable {
         const review = this.review;
         if (!review) return;
         const text = review.prompt();
+        await this.stopChecks(review.filePath);
         await review.handOff();
         await vscode.env.clipboard.writeText(text);
         vscode.window.showInformationMessage('Prompt copied. Paste it into your agent.');
@@ -521,11 +536,14 @@ export class Controller implements vscode.Disposable {
         const review = this.review;
         if (!review) return;
         const text = review.walkthroughPrompt();
+        await this.stopChecks(review.filePath);
         await review.handOffForWalkthrough();
         await vscode.env.clipboard.writeText(text);
         vscode.window.showInformationMessage('Prompt copied. Paste it into the agent that made the change.');
       }),
       command('prereview.sendWalkthroughPromptToTerminal', () => this.sendToTerminal('walkthrough')),
+      command('prereview.runChecks', () => this.review && this.checks.run(this.review)),
+      command('prereview.stopChecks', () => this.review && this.checks.stop(this.review.filePath)),
       command('prereview.markViewedAndNext', (arg?: FileItem | ChangedFile | vscode.Uri) => this.markViewedAndNext(arg)),
       command('prereview.nextThread', () => this.goToThread(1)),
       command('prereview.previousThread', () => this.goToThread(-1)),
@@ -586,6 +604,7 @@ export class Controller implements vscode.Disposable {
         );
         if (!choice) return;
         if (choice === copy) await vscode.env.clipboard.writeText(this.markdown(entry) ?? '');
+        await this.checks.finish(filePath);
         if (filePath === this.review?.filePath) this.setReview(undefined);
         await deleteReview(filePath, this.context.workspaceState);
         await this.reviews.refresh();

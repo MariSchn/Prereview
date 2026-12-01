@@ -28,6 +28,8 @@ const COVERS =
   /(^|\/)(tsconfig[^/]*\.json|\.eslintrc[^/]*|eslint\.config\.[^/]+|biome\.jsonc?|\.prettierrc[^/]*|prettier\.config\.[^/]+|(jest|vitest|playwright|vite)\.config\.[^/]+|\.mocharc\.[^/]+|babel\.config\.[^/]+|\.babelrc[^/]*|setup\.cfg|pytest\.ini|conftest\.py|\.?ruff\.toml|\.?mypy\.ini|\.coveragerc|\.flake8|Cargo\.toml|\.golangci\.yml|build\.gradle(\.kts)?|pom\.xml|[^/]+\.csproj|Directory\.Build\.props|[^/]+\.runsettings|phpunit\.xml(\.dist)?|\.rspec)$|^(\.github\/workflows\/[^/]+|\.gitlab-ci\.yml)$/;
 const MANIFESTS = /(^|\/)(package|composer)\.json$/;
 
+const INTERPRETERS = /^(bash|sh|zsh|dash|node|deno|bun|python[0-9.]*|ruby|perl|php|pwsh|powershell)(\.exe)?$/;
+
 // How a file takes part in running checks: it decides what they run, what they cover, or, for package.json and
 // composer.json, whichever its changed keys do
 export type CheckFileKind = 'runs' | 'covers' | 'manifest';
@@ -41,11 +43,14 @@ export function checkDefinitions(files: ChangedFile[], commands: string[], setti
   const shadows = new Set<string>();
   const unquote = (word: string) => word.replace(/^["']|["']$/g, '').replace(/\\/g, '/');
   for (const command of commands) {
-    const m = /^\s*(?:cd\s+(\S+)\s*&&\s*)?(\S+)/.exec(command);
+    const m = /^\s*(?:cd\s+(\S+)\s*&&\s*)?(\S+)((?:\s+\S+)*)/.exec(command);
     if (!m) continue;
     const at = (file: string) => path.posix.normalize(path.posix.join(unquote(m[1] ?? '.'), file));
     const program = unquote(m[2]);
     if (program.includes('/')) programs.add(at(program));
+    // A script an interpreter runs, such as bash scripts/ci.sh: its first argument that isn't an option
+    const script = INTERPRETERS.test(path.posix.basename(program)) ? m[3].trim().split(/\s+/).find((w) => w && !w.startsWith('-')) : undefined;
+    if (script) programs.add(at(unquote(script)));
     for (const ext of ['.cmd', '.bat', '.exe', '.com']) shadows.add(at(program + ext));
   }
   const kind = (file: string): CheckFileKind | undefined =>
@@ -62,9 +67,9 @@ export function checkDefinitions(files: ChangedFile[], commands: string[], setti
 }
 
 // What changed between two versions of a package.json or composer.json in the keys that decide what checks run (each
-// script, and packageManager, old → new) or what they cover, or undefined if none did. A version that isn't valid
-// JSON counts as a change to what runs.
-export function manifestChanges(file: string, before: string, after: string): { runs: boolean; keys: string[] } | undefined {
+// script, and packageManager, old → new) or what they cover, or undefined if none did, with the old and new value of
+// each key that decides what runs, as JSON. A version that isn't valid JSON counts as a change to what runs.
+export function manifestChanges(file: string, before: string, after: string): { runs: boolean; keys: string[]; values: [string, string, string][] } | undefined {
   const read = (text: string) => {
     try {
       const value = JSON.parse(text || '{}');
@@ -74,16 +79,19 @@ export function manifestChanges(file: string, before: string, after: string): { 
     }
   };
   const [a, b] = [read(before), read(after)];
-  if (!a || !b) return { runs: true, keys: [] };
+  if (!a || !b) return { runs: true, keys: [], values: [] };
   const differs = (x: unknown, y: unknown) => JSON.stringify(x) !== JSON.stringify(y);
+  const json = (v: unknown) => JSON.stringify(v) ?? 'none';
   const scripts = (v: any) => (v.scripts && typeof v.scripts === 'object' ? v.scripts : {});
   const runs = [...new Set([...Object.keys(scripts(a)), ...Object.keys(scripts(b))])].filter((name) => differs(scripts(a)[name], scripts(b)[name]));
+  const values = runs.map((name): [string, string, string] => [name, json(scripts(a)[name]), json(scripts(b)[name])]);
   const npm = path.posix.basename(file) === 'package.json';
   if (npm && differs(a.packageManager, b.packageManager)) {
-    runs.push(`packageManager ${JSON.stringify(a.packageManager) ?? 'none'} → ${JSON.stringify(b.packageManager) ?? 'none'}`);
+    runs.push(`packageManager ${json(a.packageManager)} → ${json(b.packageManager)}`);
+    values.push(['packageManager', json(a.packageManager), json(b.packageManager)]);
   }
   const covers = npm ? ['jest', 'eslintConfig', 'prettier', 'mocha'].filter((key) => differs(a[key], b[key])) : [];
-  return runs.length || covers.length ? { runs: runs.length > 0, keys: [...runs, ...covers] } : undefined;
+  return runs.length || covers.length ? { runs: runs.length > 0, keys: [...runs, ...covers], values } : undefined;
 }
 
 // Which of these paths are lock files or generated, so they can be kept out of the way

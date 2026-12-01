@@ -71,6 +71,8 @@ export interface Check {
   result: CheckResult;
   note?: string;
   ranAt?: string;
+  // Keys the agent set that Prereview doesn't apply when it runs the command, such as `cwd`
+  unapplied?: string[];
 }
 
 export interface ReviewData {
@@ -637,6 +639,8 @@ const RESULTS = new Map<string, CheckResult>([
   ...['not run', 'not-run', 'not_run', 'skip', 'skipped'].map((r): [string, CheckResult] => [r, 'not run']),
 ]);
 
+const UNAPPLIED = ['cwd', 'workdir', 'dir', 'env', 'shell'];
+
 // The entries of `checks`, read under the names agents also use. An entry with neither command nor name, without a
 // result Prereview knows, or repeating an earlier entry's command, or name without one, can't be read.
 function readChecks(raw: unknown): { checks: Check[]; unreadable: number } {
@@ -650,7 +654,8 @@ function readChecks(raw: unknown): { checks: Check[]; unreadable: number } {
     const result = RESULTS.get(text('result', 'status')?.trim().toLowerCase() ?? '');
     // A command of another type isn't read as a manual check; null or a blank one means there is none
     if (!name || !result || (c?.command != null && typeof c.command !== 'string')) continue;
-    const check: Check = { name, command, result, note: text('note', 'reason'), ranAt: text('ranAt') };
+    const unapplied = UNAPPLIED.filter((key) => c[key] !== undefined);
+    const check: Check = { name, command, result, note: text('note', 'reason'), ranAt: text('ranAt'), ...(unapplied.length ? { unapplied } : {}) };
     if (keys.has(checkKey(check))) continue;
     keys.add(checkKey(check));
     checks.push(check);
