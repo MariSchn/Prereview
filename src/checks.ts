@@ -881,8 +881,10 @@ export class Checks implements vscode.Disposable {
     this.live.delete(execution);
     const job = this.jobOf(execution);
     if (job?.stopped) this.jobs.splice(this.jobs.indexOf(job), 1);
-    // Only an end after its own start is this run's, not one of a run from before
-    if (!job?.started || job.stopped) {
+    // Only an end after its own start is this run's, not one of a run from before, except an end without an exit code
+    // of the execution VS Code gave back, which is how a task it couldn't launch ends (its checkout gone, say)
+    const unlaunched = !!job && !job.started && job.execution === execution && exitCode === undefined;
+    if ((!job?.started && !unlaunched) || !job || job.stopped) {
       if (execution.task.definition.type === TASK_TYPE) this.changed.fire();
       return;
     }

@@ -34,7 +34,8 @@ const GIT = [2, 54];
 
 // A repository with `base` committed on main and the review folder ignored, as Prereview leaves it
 async function repo(base: Record<string, string>) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-')));
+  // The native realpath expands Windows' short names (RUNNER~1), as git does
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-')));
   const write = (file: string, text: string) => fs.writeFileSync(path.join(root, file), text);
   await git(root, ['init', '-q', '-b', 'main']);
   await git(root, ['config', 'user.email', 't@t']);
@@ -466,12 +467,19 @@ test('Stop ends a run before and after its process starts, and only an end after
     await until(() => !t.checks['jobs'].length);
     assert.deepStrictEqual((await t.rows())[0].slice(2), ['neutral', 'No result · it ended without an exit code']);
 
+    // A task VS Code couldn't launch ends without a start or an exit code
+    await t.checks.run(t.review, ['command:npm test']);
+    await t.executed(3);
+    fake.endTask(fake.tasks.executed[2], undefined);
+    await until(() => !t.checks['jobs'].length);
+    assert.deepStrictEqual((await t.rows())[0].slice(2), ['neutral', 'No result · it ended without an exit code']);
+
     // A live run of the same check, which Prereview didn't start, isn't started again
     fake.tasks.taskExecutions.push(new fake.TaskExecution(new fake.Task({ type: 'prereview', review: t.review.filePath, command: 'npm test' }, undefined, 'Tests', 'Prereview', new fake.ShellExecution('npm test', {}))));
     await t.checks.run(t.review);
     assert.deepStrictEqual((await t.rows())[0].slice(2), ['running', 'Already running in VS Code']);
     assert.strictEqual((await t.checks.view(t.review)).runnable, false);
-    assert.strictEqual(fake.tasks.executed.length, 2);
+    assert.strictEqual(fake.tasks.executed.length, 3);
   } finally {
     t.done();
   }
