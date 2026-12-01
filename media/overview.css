@@ -1306,6 +1306,116 @@ button.verification:hover .verification-link {
   color: var(--vscode-textLink-foreground);
 }
 
+.step-state {
+  display: inline-flex;
+  flex: none;
+  width: 14px;
+  color: var(--muted);
+}
+
+.step-state .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.step.reviewed .step-state {
+  color: var(--resolved);
+}
+
+.step-size,
+.step-open {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.9em;
+  font-variant-numeric: tabular-nums;
+}
+
+.step-open {
+  gap: 3px;
+  color: var(--muted);
+}
+
+.step-open .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.entry-claims {
+  color: var(--muted);
+  font-size: 0.9em;
+}
+
+.walkthrough-section.budget {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+}
+
+.uncovered .fix {
+  margin-top: 8px;
+}
+
+.step-threads {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+button.step-thread {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 2px 0;
+  color: var(--fg);
+  text-align: left;
+}
+
+button.step-thread .icon {
+  flex: none;
+  width: 13px;
+  height: 13px;
+}
+
+.step-thread-text {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+button.step-thread:hover .step-thread-text {
+  color: var(--fg);
+}
+
+.step-comment {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.step-comment textarea {
+  flex: 1;
+  min-width: 0;
+}
+
+.step-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.file-steps {
+  flex: none;
+  color: var(--muted);
+  font-size: 0.85em;
+  font-variant-numeric: tabular-nums;
+}
+
 /* Prereview's mark, on what it worked out itself rather than read from the agent */
 .icon.mark {
   width: 12px;

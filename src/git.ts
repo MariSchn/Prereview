@@ -375,11 +375,7 @@ export async function changedFiles(root: string, base: string, target: { ref?: s
   const run: Git = (args, input, options) => git(cwd, [...global, ...args], input, options);
   const range = target.ref ? [rev(base), rev(target.ref)] : [rev(base)];
   const args = ['diff', '--raw', '--numstat', '-z', '-M', '--no-abbrev', '--ignore-submodules=none', ...range];
-  const diff = async (env?: Record<string, string>) => {
-    if (env) await unhide(run, env);
-    return run(args, undefined, { env });
-  };
-  const parts = (target.dir ? await withOwnIndex(cwd, global, diff) : await run(args)).split('\0');
+  const parts = (target.dir ? await worktreeDiff(run, cwd, global, args) : await run(args)).split('\0');
   const [raw, end] = readRaw(parts);
   const stats = parseNumstat(parts.slice(end).join('\0'));
   const files = raw.map((f) => ({ ...f, ...stats.get(f.path) }));
@@ -396,6 +392,114 @@ export async function changedFiles(root: string, base: string, target: { ref?: s
     else files.push({ path: file, oldPath: file, status: 'A', ...counts[k], mode: modes[k] });
   });
   return files;
+}
+
+// A change git shows as one `@@` section of a `-U0` diff: `added` lines on the new side from `start`, or with none, a
+// deletion after line `start`. A hunk without added or deleted lines is a binary, empty, mode-only or only renamed file.
+export interface Hunk {
+  start: number;
+  added: number;
+  deleted: number;
+}
+
+// The hunks of each changed file, by its path. Options and the environment override configuration that would merge,
+// move, hide or reword hunks, and the base's attributes are used, so the checkout's can't pick a filter for git to
+// run. A file the patch lacks or whose header can't be read is one hunk over all its lines.
+export async function changedHunks(root: string, base: string, target: { ref?: string; dir?: string }, files: ChangedFile[]): Promise<Map<string, Hunk[]>> {
+  const cwd = target.dir ?? root;
+  const attr = hasAttrSource(await gitVersion()) ? [`--attr-source=${rev(base)}`] : [];
+  const range = target.ref ? [rev(base), rev(target.ref)] : [rev(base)];
+  const args = [
+    ...['-c', 'core.quotePath=false', ...attr, 'diff', '-U0', '--inter-hunk-context=0', '--no-color', '--no-ext-diff', '--no-textconv'],
+    ...['--submodule=short', '--ignore-submodules=none', '--src-prefix=a/', '--dst-prefix=b/', '-M', ...range],
+  ];
+  const run: Git = (args, input, options) => git(cwd, args, input, options);
+  const env = { GIT_DIFF_OPTS: '' };
+  const patch = parsePatch(target.dir ? await worktreeDiff(run, cwd, [], args, env) : await run(args, undefined, { env }));
+  return new Map(
+    files.map((f) => {
+      const p = patch.get(f.path);
+      // A file removed from the index and written again is only a deletion in the patch
+      if (!p?.hunks || p.deleted !== (f.status === 'D')) return [f.path, [{ start: f.added ? 1 : 0, added: f.added ?? 0, deleted: f.deleted ?? 0 }]];
+      return [f.path, p.hunks.length ? p.hunks : [{ start: 0, added: 0, deleted: 0 }]];
+    }),
+  );
+}
+
+const HUNK = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+
+// The hunks of each file in a patch, by its new path or, if it was deleted, its old one; no hunks for a file with a
+// header that can't be read
+function parsePatch(out: string): Map<string, { deleted: boolean; hunks?: Hunk[] }> {
+  const found = new Map<string, { deleted: boolean; hunks?: Hunk[] }>();
+  let file: { line: string; from?: string; to?: string; deleted: boolean; header: boolean; hunks?: Hunk[] } | undefined;
+  const finish = () => {
+    const name = file && (file.to ?? file.from ?? gitLinePath(file.line));
+    if (!file || name === undefined) return;
+    const known = found.get(name);
+    // A file that changed type is a deletion and an addition of the same path
+    const hunks = known && known.hunks && file.hunks ? [...known.hunks, ...file.hunks] : known ? undefined : file.hunks;
+    found.set(name, { deleted: file.deleted && (known?.deleted ?? true), hunks });
+  };
+  for (const line of out.split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      finish();
+      file = { line: line.slice('diff --git '.length), deleted: false, header: true, hunks: [] };
+    } else if (!file) {
+      continue;
+    } else if (line.startsWith('@@')) {
+      file.header = false;
+      const m = HUNK.exec(line);
+      if (!m) file.hunks = undefined;
+      else file.hunks?.push({ start: Number(m[2]), added: Number(m[3] ?? 1), deleted: Number(m[1] ?? 1) });
+    } else if (file.header) {
+      // Lines of the hunks are only read after the first @@, so a removed line starting with -- isn't taken for a header
+      if (line.startsWith('--- ')) file.from = patchPath(line.slice(4), 'a/');
+      else if (line.startsWith('+++ ')) file.to = patchPath(line.slice(4), 'b/');
+      else if (line.startsWith('rename to ')) file.to ??= unquote(line.slice('rename to '.length));
+      else if (line.startsWith('rename from ')) file.from ??= unquote(line.slice('rename from '.length));
+      else if (line.startsWith('deleted file mode ')) file.deleted = true;
+    }
+  }
+  finish();
+  return found;
+}
+
+// The path on a ---/+++ line, without the tab git adds after one with a space, or undefined for /dev/null
+function patchPath(text: string, prefix: string): string | undefined {
+  const name = unquote(text.endsWith('\t') ? text.slice(0, -1) : text);
+  if (name === '/dev/null') return undefined;
+  return name.startsWith(prefix) ? name.slice(prefix.length) : name;
+}
+
+// The path on a `diff --git a/<path> b/<path>` line of a file that kept its name, such as a binary or mode-only change
+function gitLinePath(line: string): string | undefined {
+  const quoted = /^("(?:[^"\\]|\\.)*")/.exec(line);
+  if (quoted) return patchPath(quoted[1], 'a/');
+  const length = (line.length - 5) / 2;
+  const name = line.slice(2, 2 + length);
+  return line === `a/${name} b/${name}` ? name : undefined;
+}
+
+const ESCAPED: Record<string, number> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 };
+
+// A path as git writes it, C-quoted when it has a double quote, a backslash or a control character
+function unquote(text: string): string {
+  if (!text.startsWith('"') || !text.endsWith('"')) return text;
+  const bytes: number[] = [];
+  for (let i = 1; i < text.length - 1; i++) {
+    if (text[i] !== '\\') {
+      const char = String.fromCodePoint(text.codePointAt(i)!);
+      bytes.push(...Buffer.from(char));
+      i += char.length - 1;
+    } else if (/[0-7]/.test(text[i + 1])) {
+      bytes.push(parseInt(text.slice(i + 1, i + 4), 8));
+      i += 3;
+    } else {
+      bytes.push(ESCAPED[text[++i]] ?? text.charCodeAt(i));
+    }
+  }
+  return Buffer.from(bytes).toString('utf8');
 }
 
 // The mode `git add` would give an untracked file: a symlink, an executable by its owner's bit unless the repository
@@ -431,6 +535,14 @@ async function unhide(git: Git, env: Record<string, string>): Promise<void> {
     if (differ) clear = skipped.filter((file) => differ.has(file));
   }
   if (clear.length) await git(['update-index', '--no-skip-worktree', '-z', '--stdin'], clear.join('\0') + '\0', { env });
+}
+
+// Runs a diff of a worktree on Prereview's own index, with the files the worktree's index hides shown
+function worktreeDiff(run: Git, cwd: string, global: string[], args: string[], env: Record<string, string> = {}): Promise<string> {
+  return withOwnIndex(cwd, global, async (index) => {
+    if (index) await unhide(run, index);
+    return run(args, undefined, { env: { ...index, ...env } });
+  });
 }
 
 const indexes = new Map<string, Promise<string>>();

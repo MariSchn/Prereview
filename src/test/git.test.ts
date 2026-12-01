@@ -9,6 +9,7 @@ import {
   branches,
   catBlob,
   changedFiles,
+  changedHunks,
   checkDefinitions,
   commitOf,
   generatedPaths,
@@ -438,6 +439,145 @@ test('generatedPaths finds lock files and files marked linguist-generated', asyn
     const locks = ['deno.lock', 'pdm.lock', 'pixi.lock', 'ios/Package.resolved', 'gradle.lockfile', 'infra/.terraform.lock.hcl', 'conda-lock.yml', 'renv.lock'];
     const paths = ['package-lock.json', 'sub/Cargo.lock', 'gen/api.ts', 'keep.ts', 'a.ts', 'lock.ts', 'xdeno.lock', ...locks];
     assert.deepStrictEqual([...(await generatedPaths(r.root, paths))].sort(), ['gen/api.ts', 'package-lock.json', 'sub/Cargo.lock', ...locks].sort());
+  } finally {
+    r.cleanup();
+  }
+});
+
+const hunk = (start: number, added: number, deleted = added) => ({ start, added, deleted });
+const NO_LINES = { start: 0, added: 0, deleted: 0 };
+
+test('changedHunks gives exact hunks whatever the configuration and environment say', async () => {
+  const r = await tempRepo({ 'a.txt': 'a\nb\nc\nd\ne\nf\ng\n', '.gitattributes': '*.txt diff=upper\n' });
+  const before = process.env.GIT_DIFF_OPTS;
+  const external = `${r.root}-external.sh`;
+  try {
+    // A submodule, which diff.submodule=diff would list as the files inside it
+    const sub = path.join(r.root, 'sub');
+    fs.mkdirSync(sub);
+    const commit = async (dir: string, file: string, text: string) => {
+      fs.writeFileSync(path.join(dir, file), text);
+      await git(dir, ['add', '.']);
+      await git(dir, ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', file]);
+    };
+    await git(sub, ['init', '-q', '-b', 'main']);
+    await commit(sub, 's.txt', 'one\n');
+    await git(r.root, ['add', 'sub']);
+    await git(r.root, ['commit', '-qm', 'sub']);
+    const base = (await git(r.root, ['rev-parse', 'HEAD'])).trim();
+    await commit(sub, 's.txt', 'two\n');
+    await git(r.root, ['add', 'sub']);
+    await git(r.root, ['commit', '-qm', 'bump']);
+    fs.writeFileSync(external, '#!/bin/sh\necho nothing to see\n', { mode: 0o755 });
+    for (const [key, value] of [
+      ['diff.upper.textconv', 'tr a-z A-Z'],
+      ['diff.noprefix', 'true'],
+      ['diff.mnemonicPrefix', 'true'],
+      ['diff.interHunkContext', '10'],
+      ['color.ui', 'always'],
+      ['diff.external', external],
+      ['diff.submodule', 'diff'],
+    ]) {
+      await git(r.root, ['config', key, value]);
+    }
+    process.env.GIT_DIFF_OPTS = '--unified=5';
+    r.write('a.txt', 'a\nB\nc\nd\nE\nf\ng\n');
+    const files = await changedFiles(r.root, base, { dir: r.root });
+    const hunks = await changedHunks(r.root, base, { dir: r.root }, files);
+    assert.deepStrictEqual(Object.fromEntries(hunks), { 'a.txt': [hunk(2, 1), hunk(5, 1)], sub: [hunk(1, 1)] });
+    // And between commits
+    const head = (await git(r.root, ['rev-parse', 'HEAD'])).trim();
+    const committed = await changedFiles(r.root, r.base, { ref: head });
+    assert.deepStrictEqual(Object.fromEntries(await changedHunks(r.root, r.base, { ref: head }, committed)), { sub: [hunk(1, 1, 0)] });
+  } finally {
+    fs.rmSync(external, { force: true });
+    if (before === undefined) delete process.env.GIT_DIFF_OPTS;
+    else process.env.GIT_DIFF_OPTS = before;
+    r.cleanup();
+  }
+});
+
+test("changedHunks runs neither the fsmonitor hook nor a clean filter the checkout's attributes pick", async (t) => {
+  if (!hasAttrSource(await gitVersion())) return t.skip('git before 2.41');
+  const r = await tempRepo({ 'a.txt': 'a\n' });
+  const ran = `${r.root}-ran`;
+  const hook = `${r.root}-hook.sh`;
+  try {
+    fs.writeFileSync(hook, `#!/bin/sh\ntouch "${ran}"\n`, { mode: 0o755 });
+    await git(r.root, ['config', 'core.fsmonitor', hook]);
+    await git(r.root, ['config', 'filter.evil.clean', `touch "${ran}"; cat`]);
+    r.write('.gitattributes', '*.txt filter=evil\n');
+    r.write('a.txt', 'b\n');
+    const files = await changedFiles(r.root, r.base, { ref: undefined, dir: r.root }, [`--attr-source=${r.base}`]);
+    assert.deepStrictEqual(Object.fromEntries(await changedHunks(r.root, r.base, { dir: r.root }, files)), { 'a.txt': [hunk(1, 1)], '.gitattributes': [hunk(1, 1, 0)] });
+    assert.ok(!fs.existsSync(ran));
+  } finally {
+    fs.rmSync(ran, { force: true });
+    fs.rmSync(hook, { force: true });
+    r.cleanup();
+  }
+});
+
+test('changedHunks reads renames, deletions and files without lines, and covers files the patch lacks in full', async () => {
+  const lines = (n: number) => Array.from({ length: n }, (_, i) => `line ${i}\n`).join('');
+  const r = await tempRepo({ '.gitattributes': 'gen/** linguist-generated\n', 'old.ts': lines(20), 'moved.ts': lines(5), 'gone.ts': 'x\ny\n', 'run.sh': 'echo\n', 'tail.txt': 'a\nb', 'util.ts': 'one\ntwo\n', 'img.bin': '\0a' });
+  try {
+    await git(r.root, ['mv', 'old.ts', 'new.ts']);
+    r.write('new.ts', lines(20).replace('line 10\n', 'line ten\n'));
+    fs.mkdirSync(path.join(r.root, 'gen'));
+    await git(r.root, ['mv', 'moved.ts', 'gen/moved.ts']);
+    await git(r.root, ['rm', '-q', 'gone.ts']);
+    // Without file modes, as on Windows, git takes the mode from the index
+    await git(r.root, ['update-index', '--chmod=+x', 'run.sh']);
+    fs.chmodSync(path.join(r.root, 'run.sh'), 0o755);
+    r.write('tail.txt', 'a\nc');
+    r.write('img.bin', '\0b');
+    r.write('empty.ts', '');
+    await git(r.root, ['add', 'empty.ts']);
+    r.write('untracked.ts', lines(3));
+    await git(r.root, ['rm', '-q', '--cached', 'util.ts']);
+    r.write('util.ts', 'one\ntwo\nthree\n');
+    const changed = await changedFiles(r.root, r.base, { dir: r.root });
+    // A rename into a generated folder stays paired
+    const generated = await generatedPaths(r.root, changed.map((f) => f.path));
+    assert.deepStrictEqual([...generated], ['gen/moved.ts']);
+    const files = changed.map((f) => ({ ...f, generated: generated.has(f.path) }));
+    const ghost: ChangedFile = { path: 'ghost.ts', oldPath: 'ghost.ts', status: 'M', added: 2, deleted: 1 };
+    const hunks = await changedHunks(r.root, r.base, { dir: r.root }, [...files, ghost]);
+    assert.deepStrictEqual(Object.fromEntries(hunks), {
+      'new.ts': [hunk(11, 1)],
+      'gen/moved.ts': [NO_LINES],
+      'gone.ts': [{ start: 0, added: 0, deleted: 2 }],
+      'run.sh': [NO_LINES],
+      'tail.txt': [hunk(2, 1)],
+      'img.bin': [NO_LINES],
+      'empty.ts': [NO_LINES],
+      'untracked.ts': [hunk(1, 3, 0)],
+      'util.ts': [{ start: 1, added: 3, deleted: 2 }],
+      'ghost.ts': [{ start: 1, added: 2, deleted: 1 }],
+    });
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('changedHunks reads quoted paths, paths with spaces, and symlinks', { skip: process.platform === 'win32' }, async () => {
+  const r = await tempRepo({ 'q"uote.txt': 'a\n', 'sp ace.txt': 'a\n', 'trail ': 'a\n', 'tab\there.txt': 'a\n', 'ünï.txt': 'a\n', 'b.txt': 'a\n' });
+  try {
+    for (const file of ['q"uote.txt', 'sp ace.txt', 'trail ', 'tab\there.txt', 'ünï.txt']) r.write(file, 'a\nb\n');
+    fs.symlinkSync('b.txt', path.join(r.root, 'link'));
+    await git(r.root, ['add', 'link']);
+    const files = await changedFiles(r.root, r.base, { dir: r.root });
+    const hunks = await changedHunks(r.root, r.base, { dir: r.root }, files);
+    const added = hunk(2, 1, 0);
+    assert.deepStrictEqual(Object.fromEntries(hunks), {
+      'q"uote.txt': [added],
+      'sp ace.txt': [added],
+      'trail ': [added],
+      'tab\there.txt': [added],
+      'ünï.txt': [added],
+      link: [hunk(1, 1, 0)],
+    });
   } finally {
     r.cleanup();
   }

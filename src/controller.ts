@@ -10,7 +10,7 @@ import { FileError, Thread, ThreadStatus, checkPastable, countStatuses, describe
 import { Overview, VIEW_TYPE, confirmDelete } from './overview';
 import { Review, ReviewChange, SCHEME, contentProvider, createReview, deleteReview } from './review';
 import { ReviewEntry, ReviewsView, Suggestion, allReviews, countsLabel, entryLabel, reviewRoot } from './reviewsView';
-import { walkthroughState } from './walkthrough';
+import { steps, walkthroughState } from './walkthrough';
 
 const ACTIVE_KEY = 'prereview.activeReview';
 const TERMINAL_KEY = 'prereview.agentTerminal';
@@ -40,6 +40,11 @@ export class Controller implements vscode.Disposable {
   private opening = 0;
   // The thread Next or Previous Open Thread last went to, and where that left the cursor
   private lastThread?: { id: string; cursor: string };
+  // How many steps the walkthrough had at the last update, and the notice of one that arrived, waiting for the agent
+  // to finish writing it
+  private stepCount = 0;
+  private arrival?: NodeJS.Timeout;
+  private announced = new Set<string>();
   readonly restored: Promise<void>;
 
   constructor(private readonly context: vscode.ExtensionContext) {
@@ -105,6 +110,7 @@ export class Controller implements vscode.Disposable {
   }
 
   dispose(): void {
+    clearTimeout(this.arrival);
     for (const disposable of this.disposables) disposable.dispose();
     this.repositoryWatcher?.dispose();
   }
@@ -163,6 +169,11 @@ export class Controller implements vscode.Disposable {
     this.overview.setReview(next);
     this.reviews.setActive(next?.filePath);
     this.counts = countStatuses(next?.data.threads ?? []);
+    this.stepCount = next ? steps(next.data).length : 0;
+    // A review started anew in the same file, after Finish, may announce its walkthrough again
+    if (next && !this.stepCount) this.announced.delete(next.filePath);
+    clearTimeout(this.arrival);
+    this.arrival = undefined;
     this.listener = next?.onDidChange((change) => this.updateUi(change));
     next?.onDidRefresh(() => void this.checks.update(next));
     void this.checks.update(next);
@@ -181,13 +192,15 @@ export class Controller implements vscode.Disposable {
     if (review) {
       const viewed = review.files.filter((f) => review.viewState(f) === 'viewed').length;
       const updated = review.files.filter((f) => review.viewState(f) === 'updated').length;
+      const reviewed = steps(review.data).map((s) => review.stepReviewed(s)).filter((r) => r !== undefined);
+      const progress = reviewed.length ? ` · ${reviewed.filter((r) => r).length} of ${reviewed.length} steps` : '';
       this.tree.description = review.title;
       this.tree.message = review.fileError
         ? `The review file ${describeFileError(review.fileError)}. Comments can't be saved until it is fixed.`
         : review.changesError
           ? review.changesError
           : review.files.length
-            ? `${viewed} of ${review.files.length} files viewed${updated ? ` · ${updated} changed since viewed` : ''}`
+            ? `${viewed} of ${review.files.length} files viewed${updated ? ` · ${updated} changed since viewed` : ''}${progress}`
             : undefined;
       this.statusItem.text = review.fileError ? '$(warning) Review file has an error' : statusText(next);
       this.statusItem.tooltip = review.fileError
@@ -199,6 +212,7 @@ export class Controller implements vscode.Disposable {
           if (choice) this.overview.show();
         });
       }
+      this.noticeWalkthrough(review, change);
     } else {
       this.tree.description = undefined;
       this.tree.message = undefined;
@@ -217,6 +231,27 @@ export class Controller implements vscode.Disposable {
     setContext('prereview.changedSinceHandoff', !!review?.changedSinceHandoff().length);
     setContext('prereview.canUndo', !!review?.canUndo);
     setContext('prereview.walkthrough', review && walkthroughState(review.data));
+  }
+
+  // Tells about a walkthrough that arrived while the overview is hidden, once per review. Agents may write it in several
+  // edits, so the notice waits until the review file has been quiet for a few seconds.
+  private noticeWalkthrough(review: Review, change: ReviewChange): void {
+    const count = steps(review.data).length;
+    const arrived = !this.stepCount && count > 0 && !this.announced.has(review.filePath);
+    this.stepCount = count;
+    // Prereview's own writes never add steps, but may be the first to read the agent's
+    if (!arrived && !(change.external && this.arrival)) return;
+    clearTimeout(this.arrival);
+    this.arrival = setTimeout(() => {
+      this.arrival = undefined;
+      const now = steps(review.data).length;
+      if (review !== this.review || !now || this.announced.has(review.filePath)) return;
+      this.announced.add(review.filePath);
+      if (this.overview.visible) return;
+      vscode.window.showInformationMessage(`The agent wrote a walkthrough (${now} step${now === 1 ? '' : 's'}).`, 'Open Overview').then((choice) => {
+        if (choice) this.overview.show();
+      });
+    }, 3000);
   }
 
   // Each diff's title bar shows the viewed buttons for its own file, so the states are published per document

@@ -3,6 +3,7 @@ import * as vscode from 'vscode';
 import { FileNode, TreeNode, buildTree, flatten } from './fileTree';
 import { ChangedFile, Status } from './git';
 import { Review } from './review';
+import { FileInSteps, filesInSteps, steps } from './walkthrough';
 
 export const DECORATION_SCHEME = 'prereview-file';
 
@@ -23,6 +24,7 @@ export class FilesView implements vscode.TreeDataProvider<TreeNode<ChangedFile>>
   private roots: TreeNode<ChangedFile>[] = [];
   private parents = new Map<TreeNode<ChangedFile>, TreeNode<ChangedFile>>();
   private nodes = new Map<string, FileItem>();
+  private inSteps = new Map<string, FileInSteps>();
   review?: Review;
   hideViewed = false;
 
@@ -30,6 +32,8 @@ export class FilesView implements vscode.TreeDataProvider<TreeNode<ChangedFile>>
     const review = this.review;
     const files = review ? review.files.filter((f) => !this.hideViewed || review.viewState(f) !== 'viewed') : [];
     const generated = files.filter((f) => f.generated);
+    const covered = review?.coverage();
+    this.inSteps = review ? filesInSteps(steps(review.data), review.files, covered && new Set(covered.uncovered.map((u) => u.file.path))) : new Map();
     this.roots = buildTree(files.filter((f) => !f.generated));
     // Lock files and generated files go in one group at the end, closed, so they don't get in the way
     if (generated.length) {
@@ -89,14 +93,25 @@ export class FilesView implements vscode.TreeDataProvider<TreeNode<ChangedFile>>
     const item = new vscode.TreeItem(path.posix.basename(file.path));
     item.id = `file:${file.path}`;
     item.resourceUri = vscode.Uri.from({ scheme: DECORATION_SCHEME, path: '/' + file.path, query: file.status });
-    item.description = [state === 'updated' ? 'changed since viewed' : '', stats, open ? `${open} open` : ''].filter(Boolean).join(' · ');
-    item.tooltip = [
+    const inSteps = this.inSteps.get(file.path);
+    // Step numbers first and the agent's note last, so a narrow view cuts the note first
+    item.description = [inSteps?.steps.join(', '), inSteps?.label, state === 'updated' ? 'changed since viewed' : '', stats, open ? `${open} open` : '', inSteps?.note]
+      .filter(Boolean)
+      .join(' · ');
+    const tooltip = [
       `${file.path} (${STATUS[file.status][0]}${file.status === 'R' ? ` from ${file.oldPath}` : ''})`,
       open ? `${open} open thread${open === 1 ? '' : 's'}` : '',
       state === 'updated' ? 'Changed since you marked it as viewed' : '',
-    ]
-      .filter(Boolean)
-      .join('\n');
+      ...(inSteps?.entries ?? []),
+    ].filter(Boolean);
+    if (inSteps?.entries.length) {
+      // Step titles and notes are the agent's, so they are added as text, not Markdown
+      const markdown = new vscode.MarkdownString();
+      for (const line of tooltip) markdown.appendText(line).appendMarkdown('\n\n');
+      item.tooltip = markdown;
+    } else {
+      item.tooltip = tooltip.join('\n');
+    }
     item.checkboxState = state === 'viewed' ? vscode.TreeItemCheckboxState.Checked : vscode.TreeItemCheckboxState.Unchecked;
     item.contextValue = file.status === 'D' ? 'file-deleted' : state === 'updated' ? 'file-updated' : 'file';
     item.command = { command: 'prereview.openDiff', title: 'Open Diff', arguments: [node] };
