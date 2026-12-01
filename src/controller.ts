@@ -604,7 +604,7 @@ async function pickReview(root: string, suggestions: Suggestion[]): Promise<stri
   if (!base) return undefined;
   const head = (await git(repo, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim();
   const trees = await worktrees(repo);
-  const elsewhere = (r: string) => trees.has(r) && trees.get(r) !== repo;
+  const elsewhere = (r: string) => trees.has(r) && !!path.relative(trees.get(r)!, repo);
   const candidates = refs.filter((r) => r !== base).sort((a, b) => Number(elsewhere(b)) - Number(elsewhere(a)));
   const targets: (vscode.QuickPickItem & { target: string | null })[] = [
     { label: '$(edit) Working tree', description: `${head} + uncommitted changes`, target: null },
