@@ -50,7 +50,7 @@ export async function reviewRoot(root: string, filePath: string): Promise<string
 }
 
 function reviewDirs(root: string, trees: Worktree[]): string[] {
-  return [root, ...trees.map((w) => w.dir).filter((dir) => dir !== root)];
+  return [root, ...trees.map((w) => w.dir).filter((dir) => !!path.relative(dir, root))];
 }
 
 async function readReviews(worktree: string): Promise<ReviewEntry[]> {
