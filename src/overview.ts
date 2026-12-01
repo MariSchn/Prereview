@@ -1,12 +1,13 @@
 import { randomBytes } from 'crypto';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { orderFiles } from './fileTree';
 import {
   CommentKind,
   REVIEWER,
+  Step,
   Thread,
   ThreadStatus,
+  Walkthrough,
   authorName,
   commentKind,
   checkPastable,
@@ -18,6 +19,7 @@ import {
   withoutSuggestion,
 } from './model';
 import { Position, Review } from './review';
+import { entryFlag, notInWalkthrough, steps, walkthroughState } from './walkthrough';
 
 interface CommentView {
   id: string;
@@ -46,10 +48,12 @@ interface ThreadView {
   unread: number;
   canApply: boolean;
   sinceComment: boolean;
+  // The step a thread without a file is about
+  step?: { id: string; label: string };
 }
 
 export const VIEW_TYPE = 'prereview.overview';
-const COMMANDS = ['openAllChanges', 'openAllSinceViewed', 'openSinceHandoff', 'openUnviewedChanges', 'finishReview', 'refresh'];
+const COMMANDS = ['openAllChanges', 'openAllSinceViewed', 'openSinceHandoff', 'openUnviewedChanges', 'finishReview', 'refresh', 'sendWalkthroughPromptToTerminal'];
 const CONTEXT = 2;
 
 export async function confirmDelete(): Promise<boolean> {
@@ -181,6 +185,11 @@ export class Overview implements vscode.Disposable {
       }
       case 'sendToReviewAgentTerminal':
         return vscode.commands.executeCommand('prereview.sendToReviewAgentTerminal');
+      case 'copyWalkthroughPrompt': {
+        const text = review.walkthroughPrompt();
+        await review.handOffForWalkthrough();
+        return vscode.env.clipboard.writeText(text);
+      }
       case 'applySuggestion':
         return review.applySuggestion(message.id, message.commentId);
       case 'openPath':
@@ -241,6 +250,7 @@ export class Overview implements vscode.Disposable {
     const threads: ThreadView[] = [];
     this.stale = this.rendered;
     this.rendered = new Map();
+    const stepList = steps(review.data);
     for (const t of review.data.threads) {
       const status = threadStatus(t);
       const pos = review.position(t);
@@ -288,6 +298,7 @@ export class Overview implements vscode.Disposable {
         unread: review.unread(t),
         canApply: review.canApply(t),
         sinceComment: !!review.sinceCommentUris(t),
+        step: stepLabel(stepList, t),
       });
     }
     const { data } = review;
@@ -298,7 +309,7 @@ export class Overview implements vscode.Disposable {
       base: data.base,
       target: review.targetLabel,
       worktree: data.target && review.targetDir ? review.targetDir : undefined,
-      files: orderFiles(review.files).map((f) => ({
+      files: review.ordered(review.files).map((f) => ({
         path: f.path,
         oldPath: f.oldPath,
         status: f.status,
@@ -314,8 +325,42 @@ export class Overview implements vscode.Disposable {
       fileError: review.fileError && `${path.basename(review.filePath)} ${describeFileError(review.fileError)}.`,
       unreadable: data.unreadable,
       description: data.description ? await this.markdown(data.description) : undefined,
+      walkthrough: await this.walkthrough(review),
       handoff: review.handedOff && { at: review.handedOff, changed: review.changedSinceHandoff().length },
       threads,
+    };
+  }
+
+  private async walkthrough(review: Review) {
+    const state = walkthroughState(review.data);
+    const list = steps(review.data);
+    if (state !== 'steps') return { state, asked: !!review.data.walkthrough };
+    const { files } = review;
+    const present = await review.filesAt(list.flatMap((s) => s.code.map((c) => c.file)).filter((file) => !files.some((f) => f.path === file)));
+    return {
+      state,
+      unreadable: (review.data.walkthrough as Walkthrough).unreadable,
+      steps: await Promise.all(
+        list.map(async (s, i) => ({
+          id: s.id,
+          number: i + 1,
+          title: s.title,
+          body: s.body ? await this.markdown(s.body) : undefined,
+          attention: s.attention ? await this.markdown(s.attention) : undefined,
+          mechanical: !!s.mechanical,
+          files: new Set(s.code.map((c) => c.file)).size,
+          unreadable: s.unreadable,
+          code: s.code.map((c) => ({
+            // A renamed file named by its old path shows and opens at its new one
+            file: files.find((f) => f.oldPath === c.file && f.path !== c.file && !files.some((g) => g.path === c.file))?.path ?? c.file,
+            line: c.startLine,
+            lines: c.startLine === undefined ? undefined : c.startLine === c.endLine ? `${c.startLine}` : `${c.startLine}–${c.endLine}`,
+            note: c.note,
+            flag: entryFlag(c, files, present),
+          })),
+        })),
+      ),
+      uncovered: review.ordered(notInWalkthrough(list, files)).map((f) => ({ path: f.path, added: f.added, deleted: f.deleted })),
     };
   }
 
@@ -365,6 +410,11 @@ function splitLines(html: string): string[] {
 function replaced(review: Review, thread: Thread, pos: Position | undefined): string[] {
   const lines = pos && !pos.outdated ? review.source(thread)?.slice(pos.start - 1, pos.end) : undefined;
   return lines ?? thread.snippet?.split('\n') ?? [];
+}
+
+function stepLabel(list: Step[], thread: Thread): ThreadView['step'] {
+  const i = thread.file ? -1 : list.findIndex((s) => s.id === thread.step);
+  return i < 0 ? undefined : { id: list[i].id, label: `Step ${i + 1} · ${list[i].title}` };
 }
 
 function where(thread: Thread, pos: Position | undefined): string {

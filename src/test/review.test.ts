@@ -6,7 +6,7 @@ import * as path from 'path';
 import { test } from 'node:test';
 import * as fake from './fakeVscode';
 import { git, repoRoot } from '../git';
-import { AGENT_INSTRUCTIONS, REVIEWER } from '../model';
+import { AGENT_INSTRUCTIONS, REVIEWER, WALKTHROUGH_AGENT_INSTRUCTIONS } from '../model';
 import { Review, contentProvider, createReview } from '../review';
 import { ReviewsView, allReviews, listReviews, reviewRoot } from '../reviewsView';
 
@@ -717,6 +717,59 @@ test("a review agent gets this version's instructions and where threads are now,
     const after = onDisk(review);
     assert.deepStrictEqual([after.agentInstructions, after.threads[0].startLine, review.handedOff], [AGENT_INSTRUCTIONS, 5, undefined]);
     review.dispose();
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('a hand-off writes a file with out-of-date instructions or missing step ids, and leaves one it cannot read', async () => {
+  const r = await repo({ 'a.ts': lines('old') });
+  try {
+    r.write('a.ts', lines('new'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    const before = fs.readFileSync(review.filePath, 'utf8');
+    await review.handOff();
+    assert.strictEqual(fs.readFileSync(review.filePath, 'utf8'), before);
+    fs.writeFileSync(review.filePath, JSON.stringify({ ...onDisk(review), agentInstructions: 'old' }));
+    await review.refresh();
+    await review.handOff();
+    assert.strictEqual(onDisk(review).agentInstructions, AGENT_INSTRUCTIONS);
+    // An agent that added the key itself gets the walkthrough instructions, and its step an id
+    fs.writeFileSync(review.filePath, JSON.stringify({ ...onDisk(review), walkthrough: { steps: [{ title: 'A', code: ['a.ts'] }] } }));
+    await review.refresh();
+    await review.handOff();
+    const after = onDisk(review);
+    assert.deepStrictEqual([after.agentInstructions, after.walkthrough.steps[0].id], [WALKTHROUGH_AGENT_INSTRUCTIONS, review.data.walkthrough !== 'unreadable' && review.data.walkthrough?.steps[0].id]);
+    const broken = JSON.stringify({ ...after, agentInstructions: 'old' }).slice(0, -1);
+    fs.writeFileSync(review.filePath, broken);
+    await review.refresh();
+    await review.handOff();
+    assert.strictEqual(fs.readFileSync(review.filePath, 'utf8'), broken);
+    review.dispose();
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('asking for a walkthrough adds the empty one and its instructions, notes no hand-off, and is refused for unsafe branch names', async () => {
+  const r = await repo({ 'a.ts': lines('old') });
+  try {
+    r.write('a.ts', lines('new'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    assert.match(review.walkthroughPrompt(), /^Write the walkthrough for the code review in .*main\.\.\.worktree\.json, /);
+    await review.handOffForWalkthrough();
+    const written = onDisk(review);
+    assert.deepStrictEqual([written.walkthrough, written.agentInstructions, review.handedOff], [{ steps: [] }, WALKTHROUGH_AGENT_INSTRUCTIONS, undefined]);
+    // Asking again keeps what the agent wrote, and with steps the prompt isn't offered
+    fs.writeFileSync(review.filePath, JSON.stringify({ ...written, walkthrough: { steps: [{ id: 'a', title: 'A' }] } }));
+    await review.refresh();
+    await review.handOffForWalkthrough();
+    assert.deepStrictEqual(onDisk(review).walkthrough, { steps: [{ id: 'a', title: 'A' }] });
+    assert.throws(() => review.walkthroughPrompt(), /already has a walkthrough/);
+    review.dispose();
+    const unsafe = await Review.open(r.root, 'main', 'x$(touch pwned)', new fake.Memento());
+    assert.throws(() => unsafe.walkthroughPrompt(), /branch names/);
+    unsafe.dispose();
   } finally {
     r.cleanup();
   }

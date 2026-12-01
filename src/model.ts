@@ -29,6 +29,33 @@ export interface Thread {
   comments: Comment[];
   // Comments in the file that could not be read, for example without a `body`
   unreadable?: number;
+  // The walkthrough step the thread is about
+  step?: string;
+}
+
+// Code a walkthrough step explains: a whole file's changes, or lines of the file as it is now
+export interface CodeRef {
+  file: string;
+  startLine?: number;
+  endLine?: number;
+  note?: string;
+}
+
+export interface Step {
+  id: string;
+  title: string;
+  body?: string;
+  attention?: string;
+  mechanical?: boolean;
+  code: CodeRef[];
+  // Entries in `code` that could not be read
+  unreadable?: number;
+}
+
+export interface Walkthrough {
+  steps: Step[];
+  // Steps that could not be read
+  unreadable?: number;
 }
 
 export interface ReviewData {
@@ -39,6 +66,10 @@ export interface ReviewData {
   threads: Thread[];
   // Entries in `threads` that could not be read
   unreadable?: number;
+  // The file's `walkthrough`, or 'unreadable' when it has one that can't be read
+  walkthrough?: Walkthrough | 'unreadable';
+  // Prereview's next write changes what the agent reads: instructions from another version, or step ids it filled in
+  rewrite?: boolean;
 }
 
 export type ThreadStatus = 'awaitingYou' | 'awaitingAgent' | 'resolved';
@@ -49,15 +80,17 @@ export const STATUS_LABELS: Record<ThreadStatus, string> = {
   resolved: 'Resolved',
 };
 
-export const AGENT_INSTRUCTIONS =
+const ABOUT =
   'This file is a local code review left with Prereview, the local equivalent of a GitHub pull request. ' +
   '`base` is the branch the changes are compared against; `target` is the branch under review, or null for the uncommitted working tree. ' +
-  'If `title` or `description` is empty, fill it in like a pull request: a short title and a markdown description of what changed and why. ' +
+  'If `title` or `description` is empty, fill it in like a pull request: a short title and a markdown description of what changed and why. ';
+const THREADS =
   'Each entry in `threads` is a conversation. A thread with `file` (relative to the repository root, with forward slashes) and `startLine`/`endLine` (1-based) is about those lines and `snippet` is the code it was left on; ' +
-  'without lines it is about the whole file, and without `file` it is about the change as a whole. `"side": "base"` means the lines are in the old version of the file. ' +
-  'Prereview keeps `startLine`/`endLine` up to date as the code moves. ' +
+  'without lines it is about the whole file, and without `file` it is about the change as a whole. `"side": "base"` means the lines are in the old version of the file. ';
+const REPLY =
   'For every thread with `resolved: false` whose last comment is the reviewer\'s, address the feedback in the code (or decide not to), then append a reply to its `comments`: ' +
-  '{"author": "agent", "body": "<what you changed, or why not>"}. If something is unclear, ask in a reply instead. ' +
+  '{"author": "agent", "body": "<what you changed, or why not>"}. If something is unclear, ask in a reply instead. ';
+const RULES =
   'You may also open a thread to point the reviewer to something or ask a question by appending ' +
   '{"id": "<unique id>", "file": "<path>", "startLine": <n>, "endLine": <n>, "resolved": false, "comments": [{"author": "agent", "body": "..."}]} to `threads` ' +
   '(leave out the lines for a whole-file comment, or `file` for a general one). ' +
@@ -67,11 +100,44 @@ export const AGENT_INSTRUCTIONS =
   'Do not resolve threads or edit or delete existing comments; the reviewer does that. ' +
   'Make your changes where `target` is checked out, or commit them to it. ' +
   'If you were asked to review the changes instead, review what `target` (or the working tree, if it is null) changes since it branched off `base`, uncommitted changes included. ' +
-  'For each problem no thread mentions yet, open a thread as above with `"author": "review agent"`, starting a comment with `nit:`, `question:` or `blocking:` to say how much it matters, ' +
-  'and change nothing else: not the code, `title`, `description` or other threads. ' +
+  'For each problem no thread mentions yet, open a thread as above with `"author": "review agent"`, starting a comment with `nit:`, `question:` or `blocking:` to say how much it matters, ';
+const END =
   'The reviewer replies to the review agent\'s comments they want addressed; leave a thread whose last comment is the review agent\'s alone. ' +
   'Read this file again right before you edit it, since the reviewer may have added comments in the meantime, and keep it valid JSON; ' +
   'the reviewer\'s editor picks up changes automatically.';
+
+export const AGENT_INSTRUCTIONS =
+  ABOUT +
+  THREADS +
+  'Prereview keeps `startLine`/`endLine` up to date as the code moves. ' +
+  REPLY +
+  RULES +
+  'and change nothing else: not the code, `title`, `description` or other threads. ' +
+  END;
+
+// How to write a walkthrough, for files that have one or were asked for one
+export const WALKTHROUGH_INSTRUCTIONS =
+  'If `walkthrough.steps` is empty, write it: the steps to read the change in, one per part of it (grouped by purpose, each building on the ones before, with its tests, at most about 400 changed lines): ' +
+  '{"id": "<short slug, such as cart-total>", "title", "body": "<markdown on how and why, not the description again>", "code": ["<path>:<start>-<end>", or "<path>" for all its changes, or {"file", "startLine", "endLine", "note": "<one line>"}]}. ' +
+  'Take the line numbers from the + side of the `@@` lines, under the `diff --git` line naming each file, of `git --no-pager diff -U0 --inter-hunk-context=0 --no-color --no-ext-diff --no-textconv <commit>`, ' +
+  'with `<commit>` from `git merge-base <base> HEAD`, both run where `target` is checked out (in the working tree if it is null; if it is checked out nowhere, use `<target>` for HEAD and append it, and neither check it out nor run checks). ' +
+  'For lines you only removed, give the line above or below them; name deleted, binary, empty, untracked, mode-only and only renamed files by path. ' +
+  'Every changed line belongs in a step, except in lock files and files .gitattributes marks linguist-generated; put other regenerated files in a mechanical step. ' +
+  'Give a step that only renames, moves, reformats or regenerates code "mechanical": true, and "renames": {"<old name>": "<new name>"} for the identifiers it renames. ' +
+  'Add "attention" only for what needs a careful look or what you are unsure of. A thread with `step` is about that step.';
+
+export const WALKTHROUGH_AGENT_INSTRUCTIONS =
+  ABOUT +
+  WALKTHROUGH_INSTRUCTIONS +
+  ' ' +
+  THREADS +
+  'Prereview keeps the `startLine`/`endLine` of threads up to date as the code moves. ' +
+  REPLY +
+  'Whenever you change the code, update the walkthrough steps the change affects and put new changes in a step, before you reply, their line numbers included (Prereview does not move them), and keep their ids. ' +
+  RULES +
+  'and change nothing else: not the code, `title`, `description`, `walkthrough` or other threads. ' +
+  'As a review agent, do not edit `walkthrough`; use it to find your way, but review every change, also in mechanical steps and in code no step covers, and where a step misdescribes the code, open a thread as above with "step": "<id>". ' +
+  END;
 
 export type CommentKind = 'nit' | 'question' | 'blocking';
 
@@ -99,6 +165,10 @@ export const AGENT_PROMPT = 'Address the code review in ${path}. The file explai
 
 // What to send an agent so it reviews the changes before the reviewer does
 export const REVIEW_AGENT_PROMPT = 'Review the changes for the code review in ${path}, and leave your comments in that file. It explains how.';
+
+// What to send the agent that made the change so it writes a walkthrough of it
+export const WALKTHROUGH_PROMPT =
+  'Write the walkthrough for the code review in ${path}, and fill in its title and description if they are empty. The file explains how. Do not change the code. Leave the existing threads as they are.';
 
 export function agentPrompt(template: string, filePath: string): string {
   checkPastable(filePath);
@@ -299,6 +369,7 @@ export class ReviewDocument {
   private readonly comments = new Map<string, any>();
   // The id and repository-relative path Prereview read from each entry, written back so they stay stable
   private readonly read = new Map<object, { id: string; file?: string }>();
+  private filledIds = false;
 
   constructor(text: string, options: ReadOptions = {}) {
     const raw = JSON.parse(text.replace(/^\uFEFF/, ''));
@@ -335,6 +406,7 @@ export class ReviewDocument {
           createdAt: typeof c.createdAt === 'string' ? c.createdAt : undefined,
         });
       });
+      const step = typeof t.step === 'string' && t.step ? t.step : typeof t.step === 'number' ? String(t.step) : undefined;
       threads.push({
         id,
         file,
@@ -345,8 +417,11 @@ export class ReviewDocument {
         resolved: t.resolved === true,
         comments,
         ...(comments.length < entries.length ? { unreadable: entries.length - comments.length } : {}),
+        ...(step !== undefined ? { step } : {}),
       });
     }
+    const walkthrough = 'walkthrough' in raw ? this.readWalkthrough(raw.walkthrough, options.roots) : undefined;
+    const rewrite = this.filledIds || raw.agentInstructions !== instructionsFor(raw);
     this.data = {
       title: typeof raw.title === 'string' ? raw.title : '',
       description: typeof raw.description === 'string' ? raw.description : '',
@@ -354,7 +429,53 @@ export class ReviewDocument {
       target: typeof raw.target === 'string' ? raw.target : null,
       threads,
       ...(unreadable ? { unreadable } : {}),
+      ...(walkthrough ? { walkthrough } : {}),
+      ...(rewrite ? { rewrite } : {}),
     };
+  }
+
+  // Steps that aren't objects and entries in another form are skipped and counted, and a malformed field of a step is
+  // dropped, all left in the file as they are
+  private readWalkthrough(w: any, roots?: string[]): Walkthrough | 'unreadable' {
+    if (!w || typeof w !== 'object' || Array.isArray(w) || (w.steps !== undefined && !Array.isArray(w.steps))) return 'unreadable';
+    const steps: Step[] = [];
+    const ids = new Set<string>();
+    // Ids the agent wrote stay with their steps, so a suffix for a duplicate never takes one
+    const given = new Set((w.steps ?? []).map((s: any) => (typeof s?.id === 'string' || typeof s?.id === 'number' ? String(s.id) : '')));
+    let unreadable = 0;
+    for (const s of w.steps ?? []) {
+      if (!s || typeof s !== 'object' || Array.isArray(s)) {
+        unreadable++;
+        continue;
+      }
+      const title = typeof s.title === 'string' && s.title ? s.title : `Step ${steps.length + 1}`;
+      let id = typeof s.id === 'string' && s.id ? s.id : typeof s.id === 'number' ? String(s.id) : hashId(title);
+      if (ids.has(id)) {
+        let n = steps.length;
+        while (ids.has(`${id}-${n}`) || given.has(`${id}-${n}`)) n++;
+        id = `${id}-${n}`;
+      }
+      if (id !== String(s.id)) this.filledIds = true;
+      ids.add(id);
+      this.read.set(s, { id });
+      const entries: unknown[] = Array.isArray(s.code) ? s.code : [];
+      const code = entries.map((e) => codeRef(e, roots)).filter((c): c is CodeRef => !!c);
+      steps.push({
+        id,
+        title,
+        body: typeof s.body === 'string' ? s.body : undefined,
+        attention: typeof s.attention === 'string' ? s.attention : undefined,
+        mechanical: s.mechanical === true || undefined,
+        code,
+        ...(code.length < entries.length ? { unreadable: entries.length - code.length } : {}),
+      });
+    }
+    return { steps, ...(unreadable ? { unreadable } : {}) };
+  }
+
+  // Adds the empty walkthrough the walkthrough prompt asks the agent to fill in, unless the file has one
+  addWalkthrough(): void {
+    if (!('walkthrough' in this.raw)) this.raw.walkthrough = { steps: [] };
   }
 
   addThread(location: Pick<Thread, 'file' | 'side' | 'startLine' | 'endLine' | 'snippet'>, comment: Comment): string {
@@ -401,17 +522,25 @@ export class ReviewDocument {
   }
 
   toString(): string {
-    const { agentInstructions, title, description, base, target, threads, ...rest } = this.raw;
+    const { agentInstructions, title, description, base, target, threads, walkthrough, ...rest } = this.raw;
     const out = {
-      agentInstructions: AGENT_INSTRUCTIONS,
+      agentInstructions: instructionsFor(this.raw),
       title: typeof title === 'string' ? title : '',
       description: typeof description === 'string' ? description : '',
       base,
       target: typeof target === 'string' ? target : null,
       threads: Array.isArray(threads) ? threads.map((t: any) => this.written(t)) : (threads ?? []),
+      ...('walkthrough' in this.raw ? { walkthrough: Array.isArray(walkthrough?.steps) ? { ...walkthrough, steps: walkthrough.steps.map((s: any) => this.writtenStep(s)) } : walkthrough } : {}),
       ...rest,
     };
     return JSON.stringify(out, null, 2) + '\n';
+  }
+
+  private writtenStep(s: any): any {
+    const read = this.read.get(s);
+    if (!read) return s;
+    const { id, ...rest } = s;
+    return { id: read.id, ...rest };
   }
 
   private written(t: any): any {
@@ -451,6 +580,49 @@ export class ReviewDocument {
 
 function commentKey(threadId: string, commentId: string): string {
   return `${threadId}\n${commentId}`;
+}
+
+// The instructions Prereview writes into a file: with a `walkthrough` key, also how to write and keep it
+function instructionsFor(raw: any): string {
+  return 'walkthrough' in raw ? WALKTHROUGH_AGENT_INSTRUCTIONS : AGENT_INSTRUCTIONS;
+}
+
+// An entry of a step's `code`: "path", "path:n", "path:start-end" or {file, startLine?, endLine?, note?}. Anything else
+// can't be read, also an entry that would otherwise claim the whole file by accident, such as one with `lines`.
+function codeRef(entry: unknown, roots?: string[]): CodeRef | undefined {
+  let file: unknown;
+  let start: unknown;
+  let end: unknown;
+  let note: unknown;
+  if (typeof entry === 'string') {
+    const m = /^(.+?)(?::(\d+)(?:-(\d+))?)?$/.exec(entry);
+    if (!m) return undefined;
+    [file, start, end] = [m[1], m[2], m[3]];
+  } else if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+    const e = entry as Record<string, unknown>;
+    [file, start, end, note] = [e.file, e.startLine, e.endLine, e.note];
+    if (start === undefined && Object.keys(e).some((k) => !['file', 'startLine', 'endLine', 'note'].includes(k))) return undefined;
+  } else {
+    return undefined;
+  }
+  // A colon left in the path, past a drive letter, is a line in another form, such as path:L12
+  if (typeof file !== 'string' || !file || file.replace(/^[A-Za-z]:[\\/]/, '').includes(':')) return undefined;
+  const rawStart = entryLine(start);
+  const rawEnd = end === undefined ? rawStart : entryLine(end);
+  if ((start !== undefined && rawStart === undefined) || (end !== undefined && (start === undefined || rawEnd === undefined))) return undefined;
+  if (rawStart !== undefined && rawEnd! < rawStart) return undefined;
+  // Line 0, copied from a hunk header like +0,0, is read as 1
+  const startLine = rawStart === undefined ? undefined : Math.max(rawStart, 1);
+  const endLine = rawEnd === undefined ? undefined : Math.max(rawEnd, 1);
+  const repoFile = repoPath(file, roots);
+  if (!repoFile) return undefined;
+  return { file: repoFile, startLine, endLine, note: typeof note === 'string' && note ? note : undefined };
+}
+
+// A line number as an agent writes it
+function entryLine(value: unknown): number | undefined {
+  const n = typeof value === 'number' ? value : typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN;
+  return Number.isInteger(n) && n >= 0 ? n : undefined;
 }
 
 function commentBody(c: any): string | undefined {

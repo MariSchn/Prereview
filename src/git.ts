@@ -16,7 +16,7 @@ export interface ChangedFile {
   generated?: boolean;
 }
 
-const LOCK_FILES = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|Cargo\.lock|poetry\.lock|uv\.lock|Pipfile\.lock|Gemfile\.lock|composer\.lock|go\.sum|flake\.lock|pubspec\.lock|mix\.lock|Podfile\.lock|packages\.lock\.json)$/;
+const LOCK_FILES = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|Cargo\.lock|poetry\.lock|uv\.lock|Pipfile\.lock|Gemfile\.lock|composer\.lock|go\.sum|flake\.lock|pubspec\.lock|mix\.lock|Podfile\.lock|packages\.lock\.json|deno\.lock|pdm\.lock|pixi\.lock|Package\.resolved|gradle\.lockfile|\.terraform\.lock\.hcl|conda-lock\.yml|renv\.lock)$/;
 
 // Which of these paths are lock files or generated, so they can be kept out of the way
 export async function generatedPaths(cwd: string, paths: string[]): Promise<Set<string>> {

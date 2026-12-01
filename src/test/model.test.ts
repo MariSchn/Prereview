@@ -4,8 +4,11 @@ import * as os from 'os';
 import * as path from 'path';
 import { test } from 'node:test';
 import {
+  AGENT_INSTRUCTIONS,
   REVIEWER,
   ReviewDocument,
+  WALKTHROUGH_AGENT_INSTRUCTIONS,
+  Walkthrough,
   agentPrompt,
   commentKind,
   suggestions,
@@ -126,7 +129,7 @@ test('threadStatus follows who spoke last', () => {
 });
 
 test('serializeReview round-trips with instructions first and threads in a fixed key order', () => {
-  const data = parseReview(JSON.stringify({ base: 'main', target: 'feat/x', threads: [{ comments: [{ body: 'b' }], resolved: true, id: 'i' }] }));
+  const data = parseReview(JSON.stringify({ agentInstructions: AGENT_INSTRUCTIONS, base: 'main', target: 'feat/x', threads: [{ comments: [{ body: 'b' }], resolved: true, id: 'i' }] }));
   const text = serializeReview(data);
   const parsed = JSON.parse(text);
   assert.deepStrictEqual(Object.keys(parsed), ['agentInstructions', 'title', 'description', 'base', 'target', 'threads']);
@@ -342,4 +345,137 @@ test('unlinked breaks command links in text shown in a notification', () => {
   const text = unlinked('bad revision x[Open](command:workbench.action.reloadWindow)');
   assert.ok(!/\]\(command:/.test(text));
   assert.strictEqual(text.replace(/\u200b/g, ''), 'bad revision x[Open](command:workbench.action.reloadWindow)');
+});
+
+const walkthroughOf = (steps: unknown[], extra: object = {}) =>
+  parseReview(JSON.stringify({ base: 'main', threads: [], walkthrough: { steps }, ...extra }), { roots: ['/repo'] }).walkthrough as Walkthrough;
+
+test('parseReview reads a walkthrough in the documented forms, with line 0 as 1', () => {
+  const [step] = walkthroughOf([
+    {
+      id: 'cart',
+      title: 'The cart applies one code',
+      body: 'How and why',
+      attention: 'Rounding',
+      mechanical: true,
+      code: [
+        'src/cart.ts',
+        'src/pricing.ts:12',
+        'src/pricing.ts:20-41',
+        '/repo/src/abs.ts:3-4',
+        'src/top.ts:0',
+        { file: 'package.json', startLine: '24', note: 'Adds decimal.js' },
+        { file: 'src/cart.ts', startLine: 40, endLine: 96, side: 'new' },
+        { file: 'test/cart.test.ts' },
+      ],
+    },
+  ]).steps;
+  assert.deepStrictEqual([step.id, step.title, step.body, step.attention, step.mechanical, step.unreadable], ['cart', 'The cart applies one code', 'How and why', 'Rounding', true, undefined]);
+  assert.deepStrictEqual(
+    step.code.map((c) => [c.file, c.startLine, c.endLine, c.note]),
+    [
+      ['src/cart.ts', undefined, undefined, undefined],
+      ['src/pricing.ts', 12, 12, undefined],
+      ['src/pricing.ts', 20, 41, undefined],
+      ['src/abs.ts', 3, 4, undefined],
+      ['src/top.ts', 1, 1, undefined],
+      ['package.json', 24, 24, 'Adds decimal.js'],
+      ['src/cart.ts', 40, 96, undefined],
+      ['test/cart.test.ts', undefined, undefined, undefined],
+    ],
+  );
+});
+
+test('walkthrough entries in another form are counted and never read as the whole file', () => {
+  const walkthrough = walkthroughOf([
+    {
+      id: 'a',
+      title: 'A',
+      code: [
+        { file: 'src/x.ts', startLine: '40-96' },
+        { file: 'src/x.ts', lines: '40-96' },
+        { file: 'src/x.ts', endLine: 9 },
+        { file: 'src/x.ts', startLine: 9, endLine: 3 },
+        { file: 'src/x.ts', startLine: 1, endLine: 0 },
+        { file: 'src/x.ts', startLine: null },
+        { file: 'src/x.ts:40-96' },
+        'src/x.ts:6-0',
+        'src/x.ts:L12',
+        '../outside.ts',
+        42,
+        'src/ok.ts:1-2',
+      ],
+    },
+    'not a step',
+    { id: 'b', title: 7, body: ['x'], mechanical: 'yes', code: 'src/y.ts' },
+  ]);
+  const [a, b] = walkthrough.steps;
+  assert.deepStrictEqual([walkthrough.unreadable, a.unreadable, a.code.map((c) => c.file)], [1, 11, ['src/ok.ts']]);
+  // A malformed field drops only that field
+  assert.deepStrictEqual([b.id, b.title, b.body, b.mechanical, b.code], ['b', 'Step 2', undefined, undefined, []]);
+});
+
+test('parseReview reads numeric and duplicate step ids, fills in missing ones, and reads `step` on threads', () => {
+  const data = parseReview(
+    JSON.stringify({
+      base: 'main',
+      threads: [
+        { id: 't1', step: 'cart', comments: [{ body: 'x' }] },
+        { id: 't2', step: 2, comments: [{ body: 'y' }] },
+        { id: 't3', comments: [{ body: 'z' }] },
+      ],
+      walkthrough: { steps: [{ id: 1, title: 'One' }, { id: 1, title: 'Again' }, { title: 'No id' }, { title: 'No id' }, { id: 'a' }, { id: 'a-5' }, { id: 'a' }, { id: 'x' }, { id: 'x' }, { id: 'x-9' }] },
+    }),
+  );
+  const ids = (data.walkthrough as Walkthrough).steps.map((s) => s.id);
+  assert.deepStrictEqual(ids.slice(0, 2), ['1', '1-1']);
+  assert.match(ids[2], /^[0-9a-f]{8}$/);
+  // A suffix never takes an id the agent wrote for a later step
+  assert.deepStrictEqual(ids.slice(4), ['a', 'a-5', 'a-6', 'x', 'x-8', 'x-9']);
+  assert.strictEqual(new Set(ids).size, 10);
+  assert.deepStrictEqual(data.threads.map((t) => t.step), ['cart', '2', undefined]);
+});
+
+test('a walkthrough that is not an object of steps is unreadable and written back as it was', () => {
+  for (const walkthrough of [[{ id: 'a' }], { steps: 'a' }, null, 'steps']) {
+    const doc = new ReviewDocument(JSON.stringify({ agentInstructions: WALKTHROUGH_AGENT_INSTRUCTIONS, base: 'main', threads: [], walkthrough }));
+    assert.strictEqual(doc.data.walkthrough, 'unreadable');
+    assert.deepStrictEqual(JSON.parse(doc.toString()).walkthrough, walkthrough);
+  }
+});
+
+test('ReviewDocument writes the walkthrough after threads, with ids filled in, and its instructions only with the key', () => {
+  const steps = [{ title: 'One', code: ['a.ts'], extra: 1 }, { id: 'two', title: 'Two' }];
+  const doc = new ReviewDocument(JSON.stringify({ checks: [], walkthrough: { steps, kept: true }, base: 'main', threads: [] }));
+  const written = JSON.parse(doc.toString());
+  assert.deepStrictEqual(Object.keys(written), ['agentInstructions', 'title', 'description', 'base', 'target', 'threads', 'walkthrough', 'checks']);
+  assert.strictEqual(written.agentInstructions, WALKTHROUGH_AGENT_INSTRUCTIONS);
+  assert.deepStrictEqual(written.walkthrough, { steps: [{ id: (doc.data.walkthrough as Walkthrough).steps[0].id, title: 'One', code: ['a.ts'], extra: 1 }, steps[1]], kept: true });
+  assert.strictEqual(new ReviewDocument(JSON.stringify({ base: 'main', threads: [] })).toString().includes('walkthrough'), false);
+});
+
+test('the empty walkthrough is added only on request, and only to a file without one', () => {
+  assert.strictEqual('walkthrough' in JSON.parse(serializeReview(parseReview(JSON.stringify({ base: 'main' })))), false);
+  const doc = new ReviewDocument(JSON.stringify({ base: 'main', threads: [] }));
+  doc.addWalkthrough();
+  const written = JSON.parse(doc.toString());
+  assert.deepStrictEqual([written.walkthrough, written.agentInstructions], [{ steps: [] }, WALKTHROUGH_AGENT_INSTRUCTIONS]);
+  const existing = new ReviewDocument(JSON.stringify({ base: 'main', threads: [], walkthrough: { steps: [{ id: 'a', title: 'A' }] } }));
+  existing.addWalkthrough();
+  assert.deepStrictEqual(JSON.parse(existing.toString()).walkthrough, { steps: [{ id: 'a', title: 'A' }] });
+});
+
+test('a file needs writing again when its instructions are not the ones for it, or a step id was filled in', () => {
+  const rewrite = (file: object) => !!parseReview(JSON.stringify({ base: 'main', threads: [], ...file })).rewrite;
+  assert.deepStrictEqual(
+    [
+      rewrite({ agentInstructions: AGENT_INSTRUCTIONS }),
+      rewrite({ agentInstructions: 'old' }),
+      rewrite({ agentInstructions: AGENT_INSTRUCTIONS, walkthrough: { steps: [] } }),
+      rewrite({ agentInstructions: WALKTHROUGH_AGENT_INSTRUCTIONS, walkthrough: { steps: [{ id: 'a' }, { id: 3 }] } }),
+      rewrite({ agentInstructions: WALKTHROUGH_AGENT_INSTRUCTIONS, walkthrough: { steps: [{ title: 'No id' }] } }),
+      rewrite({ agentInstructions: WALKTHROUGH_AGENT_INSTRUCTIONS }),
+    ],
+    [false, true, true, false, true, true],
+  );
 });

@@ -351,8 +351,9 @@ test('branches lists the most recently committed first, and commitOf resolves an
 test('generatedPaths finds lock files and files marked linguist-generated', async () => {
   const r = await tempRepo({ '.gitattributes': 'gen/** linguist-generated\nkeep.ts -linguist-generated\n', 'a.ts': 'a\n' });
   try {
-    const paths = ['package-lock.json', 'sub/Cargo.lock', 'gen/api.ts', 'keep.ts', 'a.ts', 'lock.ts'];
-    assert.deepStrictEqual([...(await generatedPaths(r.root, paths))].sort(), ['gen/api.ts', 'package-lock.json', 'sub/Cargo.lock']);
+    const locks = ['deno.lock', 'pdm.lock', 'pixi.lock', 'ios/Package.resolved', 'gradle.lockfile', 'infra/.terraform.lock.hcl', 'conda-lock.yml', 'renv.lock'];
+    const paths = ['package-lock.json', 'sub/Cargo.lock', 'gen/api.ts', 'keep.ts', 'a.ts', 'lock.ts', 'xdeno.lock', ...locks];
+    assert.deepStrictEqual([...(await generatedPaths(r.root, paths))].sort(), ['gen/api.ts', 'package-lock.json', 'sub/Cargo.lock', ...locks].sort());
   } finally {
     r.cleanup();
   }

@@ -167,6 +167,16 @@
         "category": "Prereview"
       },
       {
+        "command": "prereview.copyWalkthroughPrompt",
+        "title": "Copy Walkthrough Prompt for Agent",
+        "category": "Prereview"
+      },
+      {
+        "command": "prereview.sendWalkthroughPromptToTerminal",
+        "title": "Send Walkthrough Prompt to Agent Terminal",
+        "category": "Prereview"
+      },
+      {
         "command": "prereview.markViewedAndNext",
         "title": "Mark as Viewed and Open Next File",
         "category": "Prereview",
@@ -808,6 +818,14 @@
         {
           "command": "prereview.sendToReviewAgentTerminal",
           "when": "prereview.active"
+        },
+        {
+          "command": "prereview.copyWalkthroughPrompt",
+          "when": "prereview.active && !prereview.noFiles && prereview.walkthrough == none"
+        },
+        {
+          "command": "prereview.sendWalkthroughPromptToTerminal",
+          "when": "prereview.active && !prereview.noFiles && prereview.walkthrough == none"
         },
         {
           "command": "prereview.nextThread",
