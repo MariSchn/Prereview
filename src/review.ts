@@ -2,10 +2,11 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { orderFiles } from './fileTree';
-import { ChangedFile, Hunk, catBlob, changedFiles, changedHunks, generatedPaths, git, hashObjects, ignoredPaths, mergeBase, revParse, show, worktreeList, worktrees } from './git';
+import { ChangedFile, Hunk, blobIds, catBlob, changedFiles, changedHunks, generatedPaths, git, hashObjects, ignoredPaths, mergeBase, revParse, show, worktreeList, worktrees } from './git';
 import { listReviews } from './reviewsView';
 import {
   AGENT_PROMPT,
+  CodeRef,
   Comment,
   FileError,
   REVIEWER,
@@ -14,11 +15,14 @@ import {
   WALKTHROUGH_PROMPT,
   agentPrompt,
   ReviewDocument,
+  Span,
   Step,
   Thread,
   describeFileError,
   fileError,
   follow,
+  hasControlCharacter,
+  lineMap,
   locate,
   matchesAt,
   newId,
@@ -27,6 +31,7 @@ import {
   readPair,
   reviewFilePath,
   serializeReview,
+  stretch,
   suggestions,
   unlinked,
 } from './model';
@@ -41,6 +46,7 @@ import {
   changedFileOf,
   completedFiles,
   coverage,
+  entryLines,
   existingFiles,
   hunkKey,
   isStopOf,
@@ -53,6 +59,7 @@ import {
   tourSteps,
   uncoveredStops,
   walkthroughState,
+  writtenEntries,
 } from './walkthrough';
 
 export const SCHEME = 'prereview';
@@ -211,6 +218,9 @@ interface Source {
   lines: string[];
 }
 
+// A version of a file and the file now, with which line of `after` each line of `before` is
+type Compared = { before: string[]; after: string[]; map: Int32Array } | undefined;
+
 export class Review implements vscode.Disposable {
   private readonly changed = new vscode.EventEmitter<ReviewChange>();
   readonly onDidChange = this.changed.event;
@@ -270,9 +280,19 @@ export class Review implements vscode.Disposable {
   // What the hunks were worked out for, and a count of the times that changed
   private hunksFor?: string;
   private hunksVersion = 0;
-  private covered?: { data: ReviewData; files: ChangedFile[]; hunks: Map<string, Hunk[]>; coverage: Coverage };
+  private covered?: { steps: Step[]; files: ChangedFile[]; hunks: Map<string, Hunk[]>; coverage: Coverage };
   // The steps the reviewer marked reviewed, by id
   private marks: Record<string, StepMark>;
+  // The steps of `data` with their entries on the lines their code is on now, and by step id, the files where code
+  // under them changed since the step's record, and since the mark it was worked out for
+  private placement?: {
+    data: ReviewData;
+    written: string;
+    key: string;
+    steps: Step[];
+    stale: Record<string, string[]>;
+    marked: Record<string, { mark: StepMark; files: string[] }>;
+  };
   private tourState: TourState;
   files: ChangedFile[] = [];
   // The hunks of each changed file, worked out while the walkthrough has steps
@@ -435,6 +455,7 @@ export class Review implements vscode.Disposable {
       this.undos.length,
       this.marks,
       this.tourState,
+      this.placement?.key,
     ]);
     if (snapshot === this.snapshot) return;
     this.snapshot = snapshot;
@@ -595,12 +616,20 @@ export class Review implements vscode.Disposable {
     const files = this.files;
     const ids = await this.blobsOf(files, true);
     files.forEach((f, i) => ids[i] && this.blobs.set(f.path, ids[i]!));
-    this.handoff = {
-      at: new Date().toISOString(),
-      ids: Object.fromEntries(files.map((f, i) => [f.path, ids[i] ?? ''])),
-      steps: Object.fromEntries(steps(this.data).map((s) => [s.id, { hash: stepHash(s), title: s.title }])),
+    const blobs = Object.fromEntries(files.map((f, i) => [f.path, ids[i] ?? '']));
+    // Placed again from the files as just noted, so a record's lines are in the version it keeps
+    await this.enqueue(() => this.reanchor());
+    const placed = this.placedSteps();
+    const versions = { ...(await this.unchangedBlobs(placed)), ...blobs };
+    // A step keeps its record while it says and points at the same; else it gets one with where its entries are now
+    const record = (s: Step, i: number): StepRecord => {
+      const kept = this.handoff?.steps?.[s.id];
+      if (kept && kept.hash === stepHash(s) && kept.written === writtenEntries(s)) return kept;
+      return { hash: stepHash(s), title: s.title, written: writtenEntries(s), lines: entryLines(placed[i]), blobs: this.namedBlobs(s, versions) };
     };
+    this.handoff = { at: new Date().toISOString(), ids: blobs, steps: Object.fromEntries(steps(this.data).map((s, i) => [s.id, record(s, i)])) };
     await this.state.update(handoffKey(this.filePath), this.handoff);
+    await this.enqueue(() => this.reanchor(new Set()));
     this.announce(false);
   }
 
@@ -623,17 +652,39 @@ export class Review implements vscode.Disposable {
 
   // Which hunks the walkthrough's steps claim, once the hunks are worked out
   coverage(): Coverage | undefined {
-    const { data, files, hunks } = this;
+    const { files, hunks } = this;
     if (!hunks) return undefined;
-    if (this.covered?.data !== data || this.covered.files !== files || this.covered.hunks !== hunks) {
-      this.covered = { data, files, hunks, coverage: coverage(steps(data), files, hunks) };
+    const list = this.placedSteps();
+    if (this.covered?.steps !== list || this.covered.files !== files || this.covered.hunks !== hunks) {
+      this.covered = { steps: list, files, hunks, coverage: coverage(list, files, hunks) };
     }
     return this.covered.coverage;
   }
 
-  // Whether the agent rewrote a step since the hand-off, or left it as it was while files it names changed
+  // The walkthrough's steps with their entries on the lines their code is on now
+  placedSteps(): Step[] {
+    const { placement } = this;
+    if (!placement) return steps(this.data);
+    // A refresh reads the review file before it places the steps again, so steps as they were keep their places meanwhile
+    if (placement.data !== this.data) {
+      if (JSON.stringify(steps(this.data)) !== placement.written) return steps(this.data);
+      placement.data = this.data;
+    }
+    return placement.steps;
+  }
+
+  // Whether the agent rewrote a step since its record, or left it as it was while code under its entries changed
   stepChange(step: Step): StepChange | undefined {
-    return stepChange(step, this.handoff?.steps, this.changedSinceHandoff());
+    return stepChange(step, this.handoff?.steps?.[step.id], this.placement?.stale[step.id] ?? []);
+  }
+
+  // A file as it was when the agent last described the step, next to the current one
+  sinceDescribedUris(step: Step, file: string): [vscode.Uri, vscode.Uri] {
+    const id = this.handoff?.steps?.[step.id]?.blobs[file] ?? this.handoff?.ids[file];
+    const left = id && /^[0-9a-f]{40,64}$/.test(id) ? this.gitUri(file, { blob: id }) : this.gitUri(file);
+    const changed = this.files.find((f) => f.path === file);
+    // A file that left the diff is as it is in the base
+    return [left, changed ? this.diffUris(changed)[1] : this.baseUri(file)];
   }
 
   // The title a step had at the hand-off, for threads about a step that is gone since
@@ -643,14 +694,22 @@ export class Review implements vscode.Disposable {
 
   // Whether every changed file a step names is viewed, or the reviewer marked it and it is as it was then
   stepState(step: Step): StepState {
-    return stepState(step, stepFiles(step, this.files), this.marks[step.id], (f) => this.blobs.get(f.path), (f) => this.viewState(f) === 'viewed');
+    return stepState(step, stepFiles(step, this.files), this.marks[step.id], this.sinceMark(step), (f) => this.viewState(f) === 'viewed');
   }
 
-  // The files of a step that changed since the reviewer marked it, while the mark no longer matches
+  // The files of a step where code under it changed since the reviewer marked it, while the mark no longer matches
   sinceReviewed(step: Step): ChangedFile[] {
+    if (!this.marks[step.id] || this.stepState(step) !== 'changed') return [];
+    return stepFiles(step, this.files).filter(this.sinceMark(step));
+  }
+
+  // Whether code under a step's entries in a file changed since its mark: as worked out for that mark, or until then,
+  // whether the file changed
+  private sinceMark(step: Step): (file: ChangedFile) => boolean {
     const mark = this.marks[step.id];
-    if (!mark || this.stepState(step) !== 'changed') return [];
-    return stepFiles(step, this.files).filter((f) => mark.blobs[f.path] !== this.blobs.get(f.path));
+    const checked = this.placement?.marked[step.id];
+    if (checked && checked.mark === mark) return (f) => checked.files.includes(f.path);
+    return (f) => mark?.blobs[f.path] !== this.blobs.get(f.path);
   }
 
   // A file as it was when the reviewer marked the step, next to the current one
@@ -665,13 +724,22 @@ export class Review implements vscode.Disposable {
   // after the mark no longer matches, or is taken back, visits each stop again. Undo takes back all at once.
   async setStepReviewed(step: Step, reviewed: boolean): Promise<void> {
     const mine = stepFiles(step, this.files);
-    const ids = reviewed ? await this.enqueue(() => this.blobsOf(mine, true)) : [];
-    mine.forEach((f, i) => ids[i] && this.blobs.set(f.path, ids[i]!));
+    const versions = reviewed
+      ? await this.enqueue(async () => {
+          const ids = await this.blobsOf(mine, true);
+          mine.forEach((f, i) => ids[i] && this.blobs.set(f.path, ids[i]!));
+          // Placed again from the files as just noted, so the mark's lines are in the versions it keeps
+          await this.reanchor();
+          return { ...(await this.unchangedBlobs([step])), ...Object.fromEntries(mine.map((f, i) => [f.path, ids[i] ?? ''])) };
+        })
+      : {};
     // Taken after the wait, so a mark set meanwhile isn't lost
     const before = this.marks[step.id];
     const marks = { ...this.marks };
-    if (reviewed) marks[step.id] = { hash: stepHash(step), blobs: Object.fromEntries(mine.map((f, i) => [f.path, ids[i] ?? ''])) };
-    else delete marks[step.id];
+    if (reviewed) {
+      const placed = this.placedSteps().find((s) => s.id === step.id) ?? step;
+      marks[step.id] = { hash: stepHash(step), blobs: this.namedBlobs(step, versions), lines: entryLines(placed) };
+    } else delete marks[step.id];
     await this.saveMarks(marks);
     const ticks = await this.applyViewed(reviewed ? this.completed(mine) : mine.filter((f) => this.viewState(f) !== 'unviewed'), reviewed);
     const visits = this.tourState.visited.filter((k) => isStopOf(step, k));
@@ -705,7 +773,7 @@ export class Review implements vscode.Disposable {
     const { hunks } = this;
     if (!hunks) return [];
     const visited = new Set(this.tourState.visited);
-    const list = steps(this.data);
+    const list = this.placedSteps();
     const done = completedFiles(list, (s) => this.stepState(s) === 'reviewed', files, hunks, (file, h) => visited.has(hunkKey(file, hunks.get(file)!, h)));
     return done.filter((f) => this.viewState(f) !== 'viewed');
   }
@@ -713,6 +781,7 @@ export class Review implements vscode.Disposable {
   private async saveMarks(marks: Record<string, StepMark>): Promise<void> {
     this.marks = marks;
     await this.state.update(stepsKey(this.filePath), marks);
+    await this.enqueue(() => this.reanchor(new Set()));
     this.announce(false);
   }
 
@@ -728,7 +797,7 @@ export class Review implements vscode.Disposable {
 
   // The tour's steps and their stops
   async tourSteps(present?: Set<string>): Promise<TourStep[]> {
-    const list = steps(this.data);
+    const list = this.placedSteps();
     present ??= await this.filesAt(list.flatMap((s) => s.code.map((c) => c.file)).filter((p) => !changedFileOf(p, this.files)));
     const visited = new Set(this.tourState.visited);
     return tourSteps(list, this.files, this.hunks, {
@@ -745,7 +814,7 @@ export class Review implements vscode.Disposable {
   // How many of the steps that count are reviewed: those with changed files, and while there are changes no step
   // claims, those, once the tour visited each
   progress(): { reviewed: number; total: number } {
-    const list = steps(this.data);
+    const list = this.placedSteps();
     if (!list.length) return { reviewed: 0, total: 0 };
     const counted = list.filter((s) => stepFiles(s, this.files).length);
     const reviewed = counted.filter((s) => this.stepState(s) === 'reviewed').length;
@@ -979,6 +1048,19 @@ export class Review implements vscode.Disposable {
     return files.map((f) => (f.status === 'D' ? DELETED : this.targetDir ? shas[present.indexOf(f)] : f.blob));
   }
 
+  // The versions of the unchanged files the steps name, which are as at the base
+  private async unchangedBlobs(list: Step[]): Promise<Record<string, string>> {
+    const paths = [...new Set(list.flatMap((s) => s.code.map((c) => c.file)))].filter((p) => !changedFileOf(p, this.files) && !hasControlCharacter(p));
+    const ids = await blobIds(this.root, this.baseSha, paths);
+    return Object.fromEntries(paths.flatMap((p, i) => (ids[i] ? [[p, ids[i]!]] : [])));
+  }
+
+  // Of these versions, those of the files a step names
+  private namedBlobs(step: Step, versions: Record<string, string>): Record<string, string> {
+    const named = step.code.map((c) => changedFileOf(c.file, this.files)?.path ?? c.file);
+    return Object.fromEntries(named.flatMap((file) => (versions[file] ? [[file, versions[file]]] : [])));
+  }
+
   private async loadChanges(): Promise<void> {
     const { base, target } = this.data;
     let targetDir = this.targetDir;
@@ -1151,8 +1233,12 @@ export class Review implements vscode.Disposable {
 
   // The agent reads the file on disk, so lines in a file with unsaved edits would point it at the wrong code
   private unsaved(t: Thread): boolean {
-    if (t.side === 'base' || !t.file || !this.targetDir) return false;
-    const uri = vscode.Uri.file(path.join(this.targetDir, t.file)).toString();
+    return t.side !== 'base' && !!t.file && this.unsavedFile(t.file);
+  }
+
+  private unsavedFile(file: string): boolean {
+    if (!this.targetDir) return false;
+    const uri = vscode.Uri.file(path.join(this.targetDir, file)).toString();
     return vscode.workspace.textDocuments.some((d) => d.isDirty && d.uri.toString() === uri);
   }
 
@@ -1251,21 +1337,32 @@ export class Review implements vscode.Disposable {
   }
 
   // Puts every thread on the lines it is about now, following it from where it was in the file's previous
-  // version. Files in `only` are read again and the others reused; without `only`, all are read.
+  // version, and the walkthrough's entries on theirs. Files in `only` are read again and the others reused; without
+  // `only`, all are read.
   private async reanchor(only?: Set<string>): Promise<boolean> {
     const sources = new Map<string, Source | undefined>();
+    const source = async (file: string, side?: 'base') => {
+      const key = sourceKey(file, side);
+      if (!sources.has(key)) {
+        const reuse = only && !only.has(key) && this.sources.has(key);
+        sources.set(key, reuse ? this.sources.get(key) : await this.readSource(file, side));
+      }
+      return sources.get(key);
+    };
     const positions = new Map<string, Position>();
     for (const t of this.data.threads) {
       if (!t.file || t.startLine === undefined) continue;
-      const key = sourceKey(t.file, t.side);
-      if (!sources.has(key)) {
-        const reuse = only && !only.has(key) && this.sources.has(key);
-        sources.set(key, reuse ? this.sources.get(key) : await this.readSource(t.file, t.side));
-      }
-      positions.set(t.id, this.anchor(t, this.sources.get(key), sources.get(key)));
+      positions.set(t.id, this.anchor(t, this.sources.get(sourceKey(t.file, t.side)), await source(t.file, t.side)));
     }
+    // Hunks come from git, which reads the disk, so entries in a file with unsaved edits are placed in it as saved
+    const saved = new Map<string, Promise<string[] | undefined>>();
+    const placed = await this.place(async (file) => {
+      if (!this.unsavedFile(file)) return (await source(file))?.lines;
+      if (!saved.has(file)) saved.set(file, this.savedLines(file));
+      return saved.get(file);
+    });
     const read = sources.size !== this.sources.size || [...sources].some(([key, source]) => source?.text !== this.sources.get(key)?.text);
-    const changed = read || !samePositions(positions, this.positions);
+    const changed = read || placed || !samePositions(positions, this.positions);
     if (read) this.sourcesVersion++;
     this.sources = sources;
     this.positions = positions;
@@ -1297,6 +1394,104 @@ export class Review implements vscode.Disposable {
     const last = after.lines.length;
     if (pos.end > last) return { start: Math.min(pos.start, last), end: last, outdated: true };
     return pos;
+  }
+
+  // Puts each step's entries on the lines their code is on now, followed from the step's record while the agent hasn't
+  // changed them since, and notes the files where code under them changed since that record and since the mark.
+  // Returns whether any of that changed.
+  // Comparisons of a recorded version of a file with its saved version, by both ids
+  private readonly comparisons = new Map<string, Promise<Compared>>();
+
+  private async place(text: (file: string) => Promise<string[] | undefined>): Promise<boolean> {
+    const placed: Step[] = [];
+    const stale: Record<string, string[]> = {};
+    const marked: Record<string, { mark: StepMark; files: string[] }> = {};
+    const sinceHandoff = new Set(this.changedSinceHandoff().map((f) => f.path));
+    // Where code at these lines of a version of a file is now, and whether it changed since; without lines, whether the
+    // file did. A version git can't show, such as one pruned since, counts as changed unless the file is that version.
+    const compared = new Map<string, Promise<Compared>>();
+    const moved = async (blob: string, file: string, span: Span | null): Promise<{ span?: Span & { lost: boolean }; changed: boolean }> => {
+      const current = this.blobs.get(file);
+      if (blob === current) return { span: span ? { ...span, lost: false } : undefined, changed: false };
+      // Kept across placements while the file's saved version is the same, so typing elsewhere doesn't diff it again
+      const cache = current === undefined ? compared : this.comparisons;
+      const key = JSON.stringify([blob, file, current]);
+      if (!cache.has(key)) {
+        if (cache.size >= 200) cache.clear();
+        cache.set(key, this.compare(blob, file, text));
+      }
+      const versions = await cache.get(key);
+      if (!versions) return { changed: true };
+      const { before, after, map } = versions;
+      if (!span) return { changed: before.length !== after.length || before.some((line, i) => line !== after[i]) };
+      const now = stretch(before, after, span, map);
+      return { span: now, changed: now.changed };
+    };
+    for (const step of steps(this.data)) {
+      const record = this.handoff?.steps?.[step.id];
+      const follows = record?.written === writtenEntries(step);
+      // While only its line numbers differ from the record's, its entries are as written, but code under it is still
+      // checked from the record's lines, until the next hand-off takes a new one
+      const checked = follows || record?.hash === stepHash(step);
+      const mark = this.marks[step.id];
+      // A mark's lines are those of the entries as they were then, which only line up while the step says the same
+      const markLines = mark?.hash === stepHash(step) ? mark.lines : undefined;
+      const named = new Set(stepFiles(step, this.files).map((f) => f.path));
+      const changed = new Set<string>();
+      const sinceMark = new Set<string>();
+      const code: CodeRef[] = [];
+      for (const [k, ref] of step.code.entries()) {
+        const file = changedFileOf(ref.file, this.files)?.path ?? ref.file;
+        let at = ref;
+        if (checked) {
+          const blob = record!.blobs[file];
+          // A file the record has no version of, as it wasn't there then, counts as changed when it changed since the hand-off
+          const now = blob === undefined ? { changed: sinceHandoff.has(file) } : await moved(blob, file, record!.lines[k]);
+          if (now.changed) changed.add(file);
+          if (follows && now.span && ref.startLine !== undefined) {
+            const { start, end, lost } = now.span;
+            at = { ...ref, startLine: start, endLine: end, written: { start: ref.startLine, end: ref.endLine ?? ref.startLine }, ...(lost ? { lost } : {}) };
+          }
+        }
+        if (mark && named.has(file)) {
+          const blob = mark.blobs[file];
+          if (blob === undefined || (await moved(blob, file, markLines?.[k] ?? null)).changed) sinceMark.add(file);
+        }
+        code.push(at);
+      }
+      placed.push({ ...step, code });
+      if (changed.size) stale[step.id] = [...changed];
+      if (mark) marked[step.id] = { mark, files: [...sinceMark] };
+    }
+    const key = JSON.stringify([placed, stale, marked]);
+    const same = key === this.placement?.key;
+    // Unchanged steps keep their identity, so what was worked out from them, such as the coverage, is reused
+    this.placement = { data: this.data, written: JSON.stringify(steps(this.data)), key, steps: same ? this.placement!.steps : placed, stale, marked };
+    return !same;
+  }
+
+  // A version of a file next to the file now
+  private async compare(blob: string, file: string, text: (file: string) => Promise<string[] | undefined>): Promise<Compared> {
+    const before = /^[0-9a-f]{40,64}$/.test(blob) ? await this.blobLines(blob) : undefined;
+    const after = before && (await text(file));
+    return after ? { before: before!, after, map: lineMap(before!, after) } : undefined;
+  }
+
+  // A blob's lines, which never change, so it is only asked from git once
+  private async blobLines(id: string): Promise<string[] | undefined> {
+    let text = this.shown.get(id);
+    if (text === undefined) {
+      text = await catBlob(this.root, id).catch(() => undefined);
+      if (text === undefined) return undefined;
+      if (this.shown.size >= 200) this.shown.clear();
+      this.shown.set(id, text);
+    }
+    return text.split(/\r?\n/);
+  }
+
+  private async savedLines(file: string): Promise<string[] | undefined> {
+    const text = await fs.readFile(path.join(this.targetDir!, file), 'utf8').catch(() => undefined);
+    return text?.split(/\r?\n/);
   }
 
   private saveHints(): void {

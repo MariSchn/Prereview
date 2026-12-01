@@ -13,6 +13,7 @@
     generated: 'A lock file or generated file, which needs no step',
     'not found': 'There is no such file in the version under review',
     'points at unchanged lines': 'None of the changes in this file is on these lines',
+    'all its lines changed': 'Every line it pointed at changed since the agent described the step; it stays where they were',
   };
   const STEP_STATES = {
     reviewed: ['resolved', 'Reviewed'],
@@ -1285,11 +1286,11 @@
         s.mechanical ? h('span', { class: 'pill', title: "The agent says this step only renames, moves, reformats or regenerates code. Prereview hasn't checked it." }, 'Mechanical') : null,
         s.large ? h('span', { class: 'pill fact', title: 'Over 400 changed lines to read' }, icon('prereview', 'mark'), 'Large step') : null,
         s.change === 'stale'
-          ? h('span', { class: 'pill fact', title: "Files this step names changed since you handed off, and the agent didn't update the step" }, icon('prereview', 'mark'), 'Changed since described')
+          ? h('span', { class: 'pill fact', title: "Code this step points at changed since the agent described it, and the agent didn't update the step" }, icon('prereview', 'mark'), 'Changed since described')
           : null,
         s.change === 'rewritten' ? h('span', { class: 'pill fact', title: 'The agent rewrote this step since you handed off' }, icon('prereview', 'mark'), 'Note updated') : null,
         s.state === 'changed'
-          ? h('span', { class: 'pill fact', title: 'The step or its files changed since you marked it reviewed' }, icon('prereview', 'mark'), 'Changed since reviewed')
+          ? h('span', { class: 'pill fact', title: 'The step or the code it points at changed since you marked it reviewed' }, icon('prereview', 'mark'), 'Changed since reviewed')
           : null,
         s.files ? h('span', { class: 'step-files' }, plural(s.files, 'file')) : null,
         s.added || s.deleted

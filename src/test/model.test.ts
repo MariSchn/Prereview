@@ -24,6 +24,7 @@ import {
   reviewMarkdown,
   reviewFilePath,
   serializeReview,
+  stretch,
   threadStatus,
   unlinked,
 } from '../model';
@@ -234,6 +235,25 @@ test('follow marks a span whose lines changed as lost, and finds them again when
   // An outdated thread follows the lines it is on now, and its own code when it reappears
   assert.deepStrictEqual(follow(['a', 'B', 'c'], ['x', 'a', 'B', 'c'], { start: 2, end: 2 }, ['b']), { start: 3, end: 3, lost: false });
   assert.deepStrictEqual(follow(['a', 'B', 'c'], ['a', 'b', 'c'], { start: 2, end: 2 }, ['b']), { start: 2, end: 2, lost: false });
+});
+
+test('stretch carries an entry past lines added around it, takes in lines added or changed inside it, and keeps its place when its lines are gone', () => {
+  const before = ['a', 'b', 'c', 'd', 'e'];
+  const span = { start: 3, end: 4 };
+  assert.deepStrictEqual(stretch(before, ['x', 'y', 'a', 'b', 'c', 'd', 'e'], span), { start: 5, end: 6, lost: false, changed: false });
+  // Lines added just outside it stay outside, the safe direction
+  assert.deepStrictEqual(stretch(before, ['a', 'b', 'x', 'c', 'd', 'y', 'e'], span), { start: 4, end: 5, lost: false, changed: false });
+  assert.deepStrictEqual(stretch(before, ['a', 'b', 'c', 'x', 'd', 'e'], span), { start: 3, end: 5, lost: false, changed: true });
+  // A changed line at its edge stays in it, a removed one doesn't
+  assert.deepStrictEqual(stretch(before, ['a', 'b', 'C', 'd', 'e'], span), { start: 3, end: 4, lost: false, changed: true });
+  assert.deepStrictEqual(stretch(before, ['a', 'b', 'c', 'D', 'e'], span), { start: 3, end: 4, lost: false, changed: true });
+  assert.deepStrictEqual(stretch(before, ['a', 'b', 'd', 'e'], span), { start: 3, end: 3, lost: false, changed: true });
+  // Without any of its lines, it goes where they were, at most as long as it was
+  assert.deepStrictEqual(stretch(before, ['a', 'b', 'X', 'Y', 'Z', 'e'], span), { start: 3, end: 4, lost: true, changed: true });
+  assert.deepStrictEqual(stretch(before, ['a', 'b', 'e'], span), { start: 3, end: 3, lost: true, changed: true });
+  assert.deepStrictEqual(stretch(before, ['x'], span), { start: 1, end: 1, lost: true, changed: true });
+  // Lines past the end held no code to change
+  assert.deepStrictEqual(stretch(before, ['x', ...before], { start: 7, end: 8 }), { start: 7, end: 8, lost: false, changed: false });
 });
 
 test('fileError points at where a review file stops being valid JSON', () => {

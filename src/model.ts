@@ -39,6 +39,10 @@ export interface CodeRef {
   startLine?: number;
   endLine?: number;
   note?: string;
+  // Set where Prereview followed the entry's code to the lines it is on now: the lines the agent wrote, and whether
+  // all of them changed since
+  written?: Span;
+  lost?: boolean;
 }
 
 export interface Step {
@@ -884,4 +888,36 @@ export function follow(before: string[], after: string[], span: Span, snippet?: 
   const start = Math.min(map[first] >= 0 ? map[first] : prior >= 0 ? map[prior] + 1 : 0, Math.max(after.length - 1, 0)) + 1;
   const end = last >= first && map[last] >= map[first] && map[first] >= 0 ? map[last] + 1 : start + span.end - span.start;
   return { start, end: Math.min(end, Math.max(after.length, 1)), lost: true };
+}
+
+// Carries a walkthrough entry's lines from one version of a file to the next: from the first to the last of its lines
+// still there, with whatever was inserted between them, but not lines added just outside it. Lines it lost at its edges
+// are taken in again, as many as there were. If none are left, it goes where they were and is `lost`. `changed` says
+// whether the code under it changed.
+export function stretch(before: string[], after: string[], span: Span, map = lineMap(before, after)): Span & { lost: boolean; changed: boolean } {
+  const first = span.start - 1;
+  // Lines past the end held no code, so none of it changed
+  if (first >= before.length) return { ...span, lost: false, changed: false };
+  const last = Math.min(span.end, before.length) - 1;
+  let above = first - 1;
+  while (above >= 0 && map[above] < 0) above--;
+  let below = last + 1;
+  while (below < before.length && map[below] < 0) below++;
+  // The lines it can be on, between the nearest lines still there outside it
+  const floor = above >= 0 ? map[above] + 1 : 0;
+  const ceiling = below < before.length ? map[below] - 1 : after.length - 1;
+  const kept: number[] = [];
+  for (let i = first; i <= last; i++) if (map[i] >= 0) kept.push(i);
+  if (kept.length) {
+    const top = kept[0];
+    const bottom = kept[kept.length - 1];
+    const changed = kept.length !== last - first + 1 || kept.some((i, k) => k > 0 && map[i] !== map[kept[k - 1]] + 1);
+    const start = Math.max(map[top] - (top - first), floor);
+    const end = Math.min(map[bottom] + (last - bottom), ceiling);
+    return { start: start + 1, end: end + 1, lost: false, changed };
+  }
+  const start = Math.min(floor + 1, Math.max(after.length, 1));
+  // Up to the line above the first one still there below it, as long as the entry was
+  const end = Math.min(start + span.end - span.start, ceiling + 1);
+  return { start, end: Math.max(start, end), lost: true, changed: true };
 }
