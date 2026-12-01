@@ -1371,6 +1371,22 @@ button.verification:hover .verification-link {
   color: var(--resolved);
 }
 
+.step.changed .step-state {
+  color: var(--you);
+}
+
+/* The tour's current stop */
+.entry.current {
+  margin: 0 -6px;
+  padding: 2px 6px;
+  border-radius: var(--radius);
+  background: var(--vscode-list-inactiveSelectionBackground);
+}
+
+body.vscode-high-contrast .entry.current {
+  outline: 1px solid var(--vscode-contrastActiveBorder);
+}
+
 .step-size,
 .step-open {
   display: inline-flex;
@@ -1401,6 +1417,13 @@ button.verification:hover .verification-link {
   align-items: center;
   gap: 8px;
   color: var(--muted);
+}
+
+.walkthrough-section.continue {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
 }
 
 .uncovered .fix {
@@ -1455,6 +1478,7 @@ button.step-thread:hover .step-thread-text {
 
 .step-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 

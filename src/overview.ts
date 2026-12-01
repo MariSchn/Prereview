@@ -20,7 +20,7 @@ import {
   withoutSuggestion,
 } from './model';
 import { Position, Review } from './review';
-import { entryFlag, filesInSteps, fixRequest, hunkSpan, notInWalkthrough, stepFiles, steps, threadInStep, walkthroughState } from './walkthrough';
+import { currentStop, entryFlag, filesInSteps, fixRequest, hunkSpan, notInWalkthrough, stepFiles, stopKeys, steps, threadInStep, walkthroughState } from './walkthrough';
 
 interface CommentView {
   id: string;
@@ -76,6 +76,8 @@ export class Overview implements vscode.Disposable {
     private readonly checks: Checks,
     // Stops the review's checks before it goes to the agent that made the change
     private readonly stopChecks: (filePath: string) => Promise<void>,
+    // Opens a stop of the walkthrough tour by its key, or the file and line if it isn't one
+    private readonly openStop: (key: string, file: string, line?: number) => Promise<void>,
   ) {}
 
   setReview(review: Review | undefined): void {
@@ -232,6 +234,19 @@ export class Overview implements vscode.Disposable {
         await vscode.commands.executeCommand('vscode.changes', `Step ${i + 1}/${list.length} · ${list[i].title}`, resources);
         return;
       }
+      case 'openStop':
+        if (typeof message.path === 'string') await this.openStop(String(message.key), message.path, typeof message.line === 'number' ? message.line : undefined);
+        return;
+      case 'continueWalkthrough':
+        return vscode.commands.executeCommand('prereview.continueWalkthrough', { beside: true });
+      case 'stepReviewed': {
+        const step = steps(review.data).find((s) => s.id === message.id);
+        if (step) await review.setStepReviewed(step, message.reviewed === true);
+        return;
+      }
+      case 'stepSinceReviewed':
+        if (typeof message.id === 'string') await vscode.commands.executeCommand('prereview.showSinceReviewed', message.id);
+        return;
       case 'stepSinceHandoff': {
         const step = steps(review.data).find((s) => s.id === message.id);
         const change = step && review.stepChange(step);
@@ -401,15 +416,31 @@ export class Overview implements vscode.Disposable {
       };
     });
     const changes = list.map((s) => review.stepChange(s));
-    const reviewed = list.map((s) => review.stepReviewed(s));
+    const states = list.map((s) => review.stepState(s));
+    // A step without changed files doesn't count toward progress
+    const counted = list.map((s) => stepFiles(s, files).length > 0);
     const stale = list.filter((_, i) => changes[i]?.kind === 'stale').map((s) => s.id);
+    const plan = await review.tourSteps(present);
+    const found = currentStop(plan, review.tour);
+    const current = found?.step.stops[found.index];
+    const at = found?.step;
+    const next = at && !at.reviewed ? at : plan.find((t) => !t.reviewed && t.stops.length);
+    const rest = plan.find((t) => !t.step);
     return {
       state,
       unreadable: (review.data.walkthrough as Walkthrough).unreadable,
       budget: covered
         ? `Read ${covered.read} line${covered.read === 1 ? '' : 's'}${covered.generated ? ` · ${covered.generated} generated` : ''}`
         : review.coverageError && `Prereview can't work out which changes the steps cover: ${review.coverageError}`,
-      progress: { reviewed: reviewed.filter((r) => r).length, total: reviewed.filter((r) => r !== undefined).length },
+      progress: review.progress(),
+      tour: {
+        // The step the tour is on, null for the changes no step claims
+        step: at ? (at.step?.id ?? null) : undefined,
+        next: next && (next.step ? `${next.number} ${next.step.title}` : 'Not in the walkthrough'),
+        started: !!review.tour.stop || review.tour.visited.length > 0,
+        // Notes don't show while comments are turned off; the card then follows the tour
+        notesOff: vscode.workspace.getConfiguration('comments').get<boolean>('visible') === false,
+      },
       fix: fixRequest(stale, uncovered.flatMap((u) => u.mentions)),
       steps: await Promise.all(
         list.map(async (s, i) => {
@@ -417,6 +448,7 @@ export class Overview implements vscode.Disposable {
           const change = changes[i];
           const threads = review.data.threads.filter((t) => threadInStep(s, t, review.position(t), files));
           const flags = s.code.map((c) => entryFlag(c, files, present));
+          const keys = stopKeys(s);
           return {
             id: s.id,
             number: i + 1,
@@ -426,7 +458,10 @@ export class Overview implements vscode.Disposable {
             mechanical: !!s.mechanical,
             files: new Set(s.code.map((c) => c.file)).size,
             unreadable: s.unreadable,
-            reviewed: reviewed[i],
+            state: states[i],
+            // Whether files changed since the step was reviewed, not only its text
+            since: review.sinceReviewed(s).length > 0,
+            counted: counted[i],
             added: sizes?.added,
             deleted: sizes?.deleted,
             large: !!sizes?.large,
@@ -439,6 +474,8 @@ export class Overview implements vscode.Disposable {
             code: s.code.map((c, k) => {
               const claims = sizes?.claims[k] ?? 0;
               return {
+                key: keys[k],
+                current: current?.key === keys[k],
                 // A renamed file named by its old path shows and opens at its new one
                 file: files.find((f) => f.oldPath === c.file && f.path !== c.file && !files.some((g) => g.path === c.file))?.path ?? c.file,
                 line: c.startLine,
@@ -451,7 +488,10 @@ export class Overview implements vscode.Disposable {
           };
         }),
       ),
-      uncovered: uncovered.map(({ mentions, ...u }) => u),
+      uncovered: uncovered.map(({ mentions, ...u }) => {
+        const stops = rest?.stops.filter((s) => s.file === u.path) ?? [];
+        return { ...u, key: stops[0]?.key, current: !!current && stops.includes(current) };
+      }),
     };
   }
 

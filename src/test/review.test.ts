@@ -10,7 +10,7 @@ import { git, repoRoot } from '../git';
 import { AGENT_INSTRUCTIONS, REVIEWER, WALKTHROUGH_AGENT_INSTRUCTIONS } from '../model';
 import { Review, contentProvider, createReview, deleteReview } from '../review';
 import { ReviewsView, allReviews, listReviews, reviewRoot } from '../reviewsView';
-import { steps } from '../walkthrough';
+import { steps, stopKeys } from '../walkthrough';
 
 // A repository with `base` committed on main and the review folder ignored, as Prereview leaves it
 async function repo(base: Record<string, string>) {
@@ -785,10 +785,15 @@ test("Finish, and a new review at the path of one that ended without it, clear w
     const review = await Review.open(r.root, 'main', null, state);
     await review.setViewed(review.files, true);
     await review.handOff();
-    for (const key of ['checkReports', 'checkRuns', 'checkApprovals']) await state.update(`prereview.${key}:${review.filePath}`, { x: 'v' });
+    for (const key of ['steps', 'tour', 'checkReports', 'checkRuns', 'checkApprovals']) await state.update(`prereview.${key}:${review.filePath}`, { x: 'v' });
+    // A review file that vanishes, as when an agent writes it anew, keeps them
+    const text = fs.readFileSync(review.filePath, 'utf8');
+    fs.rmSync(review.filePath);
+    await review.refresh();
+    fs.writeFileSync(review.filePath, text);
     review.dispose();
     const kept = state.keys().filter((key) => key.endsWith(review.filePath));
-    assert.ok(kept.length >= 6 && kept.includes(`prereview.checkApprovals:${review.filePath}`));
+    assert.ok(kept.length >= 8 && [`prereview.steps:${review.filePath}`, `prereview.tour:${review.filePath}`].every((key) => kept.includes(key)));
     await deleteReview(review.filePath, state);
     assert.deepStrictEqual(state.keys(), []);
     // A review file deleted without Finish, such as with its worktree, leaves its keys behind
@@ -966,6 +971,18 @@ test('a scripted round 2 flags the steps the per-file rule predicts, lists the n
   }
 });
 
+test('a review without a walkthrough has no steps to count', async () => {
+  const r = await repo({ 'a.ts': lines('old') });
+  try {
+    r.write('a.ts', lines('new'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    assert.deepStrictEqual(review.progress(), { reviewed: 0, total: 0 });
+    review.dispose();
+  } finally {
+    r.cleanup();
+  }
+});
+
 test('a comment on a step is a thread about it, without a file', async () => {
   const r = await repo({ 'a.ts': lines('old') });
   try {
@@ -974,6 +991,95 @@ test('a comment on a step is a thread about it, without a file', async () => {
     await review.addThread({ step: 'cart' }, 'question: why one code?');
     const [thread] = onDisk(review).threads;
     assert.deepStrictEqual([thread.step, thread.file, review.data.threads[0].step], ['cart', undefined, 'cart']);
+    review.dispose();
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('marking a step reviewed ticks the files it completes, undo takes both back, and the mark holds until its code changes', async () => {
+  const r = await repo({ 'cart.ts': lines(...numbered(30)), 'api.ts': lines(...numbered(10)) });
+  try {
+    const cart = numbered(30);
+    cart[4] = 'five';
+    cart[24] = 'twenty-five';
+    r.write('cart.ts', lines(...cart));
+    r.write('api.ts', lines('new', ...numbered(10)));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    agentWrites(review, (data) => {
+      data.walkthrough = {
+        steps: [
+          { id: 'a', title: 'A', code: ['cart.ts:5'] },
+          { id: 'b', title: 'B', code: ['cart.ts:25', 'api.ts'] },
+        ],
+      };
+    });
+    await until(() => !!review.coverage());
+    const step = (id: string) => steps(review.data).find((s) => s.id === id)!;
+    const viewed = () => review.files.filter((f) => review.viewState(f) === 'viewed').map((f) => f.path);
+    // The mark forgets the tour's visits to the step, also those from before the agent rewrote an entry, so a later
+    // tour of it visits each stop again; undo brings them back
+    const visit = (await review.tourSteps())[0].stops[0].key;
+    const rewritten = stopKeys({ ...step('a'), code: [{ file: 'cart.ts', note: 'old' }] })[0];
+    await review.setTour({ stop: visit, visited: [visit, rewritten] });
+    await review.setStepReviewed(step('a'), true);
+    assert.deepStrictEqual(review.tour.visited, []);
+    await review.undo();
+    assert.deepStrictEqual([review.stepState(step('a')), review.tour.visited], ['unreviewed', [visit, rewritten]]);
+    await review.setStepReviewed(step('a'), true);
+    // cart.ts waits for step b
+    assert.deepStrictEqual([review.stepState(step('a')), review.stepState(step('b')), viewed()], ['reviewed', 'unreviewed', []]);
+    await review.setStepReviewed(step('b'), true);
+    assert.deepStrictEqual(viewed(), ['api.ts', 'cart.ts']);
+    await review.undo();
+    assert.deepStrictEqual([review.stepState(step('a')), review.stepState(step('b')), viewed()], ['reviewed', 'unreviewed', []]);
+    // An edit to a file of a marked step leaves it changed since reviewed, showing what changed since
+    cart[5] = 'six';
+    r.write('cart.ts', lines(...cart));
+    await review.refresh();
+    assert.strictEqual(review.stepState(step('a')), 'changed');
+    const [file] = review.sinceReviewed(step('a'));
+    assert.strictEqual(await contentProvider.provideTextDocumentContent(review.sinceReviewedUris(step('a'), file)[0]), lines(...cart.slice(0, 5), 'line 6', ...cart.slice(6)));
+    // Its stops are then only in the files that changed, shown since the mark
+    const [first] = await review.tourSteps();
+    assert.deepStrictEqual(first.stops.map((s) => [s.file, s.since, review.tour.visited.includes(s.key)]), [['cart.ts', true, false]]);
+    await review.setStepReviewed(step('a'), false);
+    assert.strictEqual(review.stepState(step('a')), 'unreviewed');
+    // Marks set at the same time both hold
+    await Promise.all([review.setStepReviewed(step('a'), true), review.setStepReviewed(step('b'), true)]);
+    assert.deepStrictEqual([review.stepState(step('a')), review.stepState(step('b'))], ['reviewed', 'reviewed']);
+    review.dispose();
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('a change no step claims stays visited while it only moves, and comes back when it changes', async () => {
+  const r = await repo({ 'a.ts': lines(...numbered(20)), 'promo.ts': lines(...numbered(20)) });
+  try {
+    r.write('a.ts', lines('new', ...numbered(20)));
+    const promo = numbered(20);
+    promo[9] = 'ten';
+    r.write('promo.ts', lines(...promo));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'a', title: 'A', code: ['a.ts'] }] }));
+    await until(() => !!review.coverage());
+    const rest = async () => (await review.tourSteps()).find((t) => !t.step)!;
+    const [stop] = (await rest()).stops;
+    assert.deepStrictEqual([stop.file, stop.note, stop.line], ['promo.ts', 9, 10]);
+    // The changes no step claims count toward progress like a step
+    assert.deepStrictEqual(review.progress(), { reviewed: 0, total: 2 });
+    await review.setTour({ stop: stop.key, visited: [stop.key] });
+    assert.strictEqual((await rest()).reviewed, true);
+    assert.deepStrictEqual(review.progress(), { reviewed: 1, total: 2 });
+    const visited = async () => (await rest()).stops.map((s) => [s.line, review.tour.visited.includes(s.key)]);
+    r.write('promo.ts', lines('top', ...promo));
+    await review.refresh();
+    assert.deepStrictEqual(await visited(), [[1, false], [11, true]]);
+    promo[9] = 'TEN';
+    r.write('promo.ts', lines('top', ...promo));
+    await review.refresh();
+    assert.deepStrictEqual(await visited(), [[1, false], [11, false]]);
     review.dispose();
   } finally {
     r.cleanup();

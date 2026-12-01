@@ -1,4 +1,5 @@
 import { execFile } from 'child_process';
+import { createHash } from 'crypto';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -408,6 +409,10 @@ export interface Hunk {
   start: number;
   added: number;
   deleted: number;
+  // A hash of its removed and added lines, which stays the same when the hunk only moves
+  id?: string;
+  // Its lines differ only in leading or trailing whitespace, which VS Code's diff doesn't mark by default
+  whitespace?: true;
 }
 
 // The hunks of each changed file, by its path. Options and the environment override configuration that would merge,
@@ -441,7 +446,20 @@ const HUNK = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 function parsePatch(out: string): Map<string, { deleted: boolean; hunks?: Hunk[] }> {
   const found = new Map<string, { deleted: boolean; hunks?: Hunk[] }>();
   let file: { line: string; from?: string; to?: string; deleted: boolean; header: boolean; hunks?: Hunk[] } | undefined;
+  // The lines of the hunk being read
+  let body: { removed: string[]; added: string[] } | undefined;
+  const close = () => {
+    const hunk = file?.hunks?.[file.hunks.length - 1];
+    const lines = body;
+    // Reset even when there is no hunk to give the lines to, after a header that couldn't be read
+    body = undefined;
+    if (!lines || !hunk) return;
+    const { removed, added } = lines;
+    hunk.id = createHash('sha1').update(JSON.stringify(lines)).digest('hex');
+    if (removed.length && removed.length === added.length && removed.every((l, i) => l.trim() === added[i].trim())) hunk.whitespace = true;
+  };
   const finish = () => {
+    close();
     const name = file && (file.to ?? file.from ?? gitLinePath(file.line));
     if (!file || name === undefined) return;
     const known = found.get(name);
@@ -456,10 +474,15 @@ function parsePatch(out: string): Map<string, { deleted: boolean; hunks?: Hunk[]
     } else if (!file) {
       continue;
     } else if (line.startsWith('@@')) {
+      close();
       file.header = false;
       const m = HUNK.exec(line);
       if (!m) file.hunks = undefined;
       else file.hunks?.push({ start: Number(m[2]), added: Number(m[3] ?? 1), deleted: Number(m[1] ?? 1) });
+      body = { removed: [], added: [] };
+    } else if (body) {
+      if (line.startsWith('-')) body.removed.push(line.slice(1));
+      else if (line.startsWith('+')) body.added.push(line.slice(1));
     } else if (file.header) {
       // Lines of the hunks are only read after the first @@, so a removed line starting with -- isn't taken for a header
       if (line.startsWith('--- ')) file.from = patchPath(line.slice(4), 'a/');

@@ -5,6 +5,7 @@ import * as path from 'path';
 import { test } from 'node:test';
 import {
   ChangedFile,
+  Hunk,
   Status,
   branches,
   catBlob,
@@ -454,6 +455,8 @@ test('generatedPaths finds lock files and files marked linguist-generated', asyn
 
 const hunk = (start: number, added: number, deleted = added) => ({ start, added, deleted });
 const NO_LINES = { start: 0, added: 0, deleted: 0 };
+// The hunks of each file, without the hash of their lines
+const placed = (hunks: Map<string, Hunk[]>) => Object.fromEntries([...hunks].map(([file, list]) => [file, list.map(({ id, ...h }) => h)]));
 
 test('changedHunks gives exact hunks whatever the configuration and environment say', async () => {
   const r = await tempRepo({ 'a.txt': 'a\nb\nc\nd\ne\nf\ng\n', '.gitattributes': '*.txt diff=upper\n' });
@@ -492,11 +495,11 @@ test('changedHunks gives exact hunks whatever the configuration and environment 
     r.write('a.txt', 'a\nB\nc\nd\nE\nf\ng\n');
     const files = await changedFiles(r.root, base, { dir: r.root });
     const hunks = await changedHunks(r.root, base, { dir: r.root }, files);
-    assert.deepStrictEqual(Object.fromEntries(hunks), { 'a.txt': [hunk(2, 1), hunk(5, 1)], sub: [hunk(1, 1)] });
+    assert.deepStrictEqual(placed(hunks), { 'a.txt': [hunk(2, 1), hunk(5, 1)], sub: [hunk(1, 1)] });
     // And between commits
     const head = (await git(r.root, ['rev-parse', 'HEAD'])).trim();
     const committed = await changedFiles(r.root, r.base, { ref: head });
-    assert.deepStrictEqual(Object.fromEntries(await changedHunks(r.root, r.base, { ref: head }, committed)), { sub: [hunk(1, 1, 0)] });
+    assert.deepStrictEqual(placed(await changedHunks(r.root, r.base, { ref: head }, committed)), { sub: [hunk(1, 1, 0)] });
   } finally {
     fs.rmSync(external, { force: true });
     if (before === undefined) delete process.env.GIT_DIFF_OPTS;
@@ -517,7 +520,7 @@ test("changedHunks runs neither the fsmonitor hook nor a clean filter the checko
     r.write('.gitattributes', '*.txt filter=evil\n');
     r.write('a.txt', 'b\n');
     const files = await changedFiles(r.root, r.base, { ref: undefined, dir: r.root }, [`--attr-source=${r.base}`]);
-    assert.deepStrictEqual(Object.fromEntries(await changedHunks(r.root, r.base, { dir: r.root }, files)), { 'a.txt': [hunk(1, 1)], '.gitattributes': [hunk(1, 1, 0)] });
+    assert.deepStrictEqual(placed(await changedHunks(r.root, r.base, { dir: r.root }, files)), { 'a.txt': [hunk(1, 1)], '.gitattributes': [hunk(1, 1, 0)] });
     assert.ok(!fs.existsSync(ran));
   } finally {
     fs.rmSync(ran, { force: true });
@@ -552,7 +555,7 @@ test('changedHunks reads renames, deletions and files without lines, and covers 
     const files = changed.map((f) => ({ ...f, generated: generated.has(f.path) }));
     const ghost: ChangedFile = { path: 'ghost.ts', oldPath: 'ghost.ts', status: 'M', added: 2, deleted: 1 };
     const hunks = await changedHunks(r.root, r.base, { dir: r.root }, [...files, ghost]);
-    assert.deepStrictEqual(Object.fromEntries(hunks), {
+    assert.deepStrictEqual(placed(hunks), {
       'new.ts': [hunk(11, 1)],
       'gen/moved.ts': [NO_LINES],
       'gone.ts': [{ start: 0, added: 0, deleted: 2 }],
@@ -578,7 +581,7 @@ test('changedHunks reads quoted paths, paths with spaces, and symlinks', { skip:
     const files = await changedFiles(r.root, r.base, { dir: r.root });
     const hunks = await changedHunks(r.root, r.base, { dir: r.root }, files);
     const added = hunk(2, 1, 0);
-    assert.deepStrictEqual(Object.fromEntries(hunks), {
+    assert.deepStrictEqual(placed(hunks), {
       'q"uote.txt': [added],
       'sp ace.txt': [added],
       'trail ': [added],
@@ -586,6 +589,22 @@ test('changedHunks reads quoted paths, paths with spaces, and symlinks', { skip:
       'ünï.txt': [added],
       link: [hunk(1, 1, 0)],
     });
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('changedHunks keys a hunk by its lines, so one that only moves keeps its key, and marks whitespace-only hunks', async () => {
+  const r = await tempRepo({ 'a.py': 'one\ntwo\nif x:\n    y\n' });
+  try {
+    r.write('a.py', 'one\nTWO\nif x:\n  y\n');
+    const files = await changedFiles(r.root, r.base, { dir: r.root });
+    const [two, dedent] = (await changedHunks(r.root, r.base, { dir: r.root }, files)).get('a.py')!;
+    assert.deepStrictEqual([two.whitespace, dedent.whitespace], [undefined, true]);
+    r.write('a.py', 'zero\none\nTWO\nif x:\n  y\n');
+    const moved = (await changedHunks(r.root, r.base, { dir: r.root }, files)).get('a.py')!;
+    assert.deepStrictEqual(moved.map((h) => [h.start, h.id]), [[1, moved[0].id], [3, two.id], [5, dedent.id]]);
+    assert.notStrictEqual(moved[0].id, two.id);
   } finally {
     r.cleanup();
   }
