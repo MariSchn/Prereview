@@ -58,6 +58,17 @@ export interface Walkthrough {
   unreadable?: number;
 }
 
+export type CheckResult = 'passed' | 'failed' | 'not run';
+
+// How the agent verified the change: a check it ran, with its command, or something it tried by hand
+export interface Check {
+  name: string;
+  command?: string;
+  result: CheckResult;
+  note?: string;
+  ranAt?: string;
+}
+
 export interface ReviewData {
   title: string;
   description: string;
@@ -68,6 +79,9 @@ export interface ReviewData {
   unreadable?: number;
   // The file's `walkthrough`, or 'unreadable' when it has one that can't be read
   walkthrough?: Walkthrough | 'unreadable';
+  checks?: Check[];
+  // Entries in `checks` that could not be read
+  unreadableChecks?: number;
   // Prereview's next write changes what the agent reads: instructions from another version, or step ids it filled in
   rewrite?: boolean;
 }
@@ -98,7 +112,8 @@ const RULES =
   'A reviewer comment that starts with `nit:` is optional, one that starts with `question:` asks for an answer rather than a change, and one that starts with `blocking:` must be addressed. ' +
   'A ```suggestion block in a reviewer comment is the exact replacement for the thread\'s lines: apply it as written, or say in your reply why not. ' +
   'Do not resolve threads or edit or delete existing comments; the reviewer does that. ' +
-  'Make your changes where `target` is checked out, or commit them to it. ' +
+  'Make your changes where `target` is checked out, or commit them to it. ';
+const REVIEW_AGENT =
   'If you were asked to review the changes instead, review what `target` (or the working tree, if it is null) changes since it branched off `base`, uncommitted changes included. ' +
   'For each problem no thread mentions yet, open a thread as above with `"author": "review agent"`, starting a comment with `nit:`, `question:` or `blocking:` to say how much it matters, ';
 const END =
@@ -106,13 +121,30 @@ const END =
   'Read this file again right before you edit it, since the reviewer may have added comments in the meantime, and keep it valid JSON; ' +
   'the reviewer\'s editor picks up changes automatically.';
 
+// How to report the checks the agent ran and what it tried by hand, for every file
+export const CHECKS_INSTRUCTIONS =
+  'Before you reply, if `checks` is empty or you changed the code, set `checks` to how you verified the change, replacing earlier entries: ' +
+  '[{"name": "<short name>", "command": "<the exact command, run from the repository root>", "result": "passed" | "failed" | "not run", "note": "<one line>", "ranAt": "<the current time, ISO 8601>"}]. ' +
+  'Give each command on one line as CI runs it (bash on macOS and Linux, cmd on Windows), with cd <folder> && for a subfolder and without pipes, ;, ||, a single &, redirection or ${...}, so its exit code is the result. ' +
+  'Unless the reviewer asked you not to, run in full each check that CI runs and that works on this machine, such as tests, type checks and linters (the CI configuration, contributing docs and package scripts list them), with commands that finish on their own. ' +
+  'Run them where `target` is checked out (the working tree if it is null); if it is checked out nowhere, do not check it out, and report each check as "not run". ' +
+  'Do not run checks that deploy, publish or use credentials, remote services or shared data; add them as "not run". ' +
+  'Add each check you could not run as "not run", with what it needs (credentials, a service, another platform) in `note`. ' +
+  'Without `command`, add what you verified by hand and what still needs trying by hand, such as using the feature in a browser. ' +
+  'In `note`, say what failed, and whether it also fails without your change if you know; do not stash or switch branches to find out. ' +
+  'Never skip, exclude or weaken a test or check to make it pass; if you think one is wrong, say so in a thread. ' +
+  'The reviewer may run these commands to confirm your results.';
+
 export const AGENT_INSTRUCTIONS =
   ABOUT +
   THREADS +
   'Prereview keeps `startLine`/`endLine` up to date as the code moves. ' +
   REPLY +
   RULES +
-  'and change nothing else: not the code, `title`, `description` or other threads. ' +
+  CHECKS_INSTRUCTIONS +
+  ' ' +
+  REVIEW_AGENT +
+  'and change nothing else: not the code, `title`, `description`, `checks` or other threads. ' +
   END;
 
 // How to write a walkthrough, for files that have one or were asked for one
@@ -135,7 +167,10 @@ export const WALKTHROUGH_AGENT_INSTRUCTIONS =
   REPLY +
   'Whenever you change the code, update the walkthrough steps the change affects and put new changes in a step, before you reply, their line numbers included (Prereview does not move them), and keep their ids. ' +
   RULES +
-  'and change nothing else: not the code, `title`, `description`, `walkthrough` or other threads. ' +
+  CHECKS_INSTRUCTIONS +
+  ' ' +
+  REVIEW_AGENT +
+  'and change nothing else: not the code, `title`, `description`, `walkthrough`, `checks` or other threads. ' +
   'As a review agent, do not edit `walkthrough`; use it to find your way, but review every change, also in mechanical steps and in code no step covers, and where a step misdescribes the code, open a thread as above with "step": "<id>". ' +
   END;
 
@@ -168,7 +203,7 @@ export const REVIEW_AGENT_PROMPT = 'Review the changes for the code review in ${
 
 // What to send the agent that made the change so it writes a walkthrough of it
 export const WALKTHROUGH_PROMPT =
-  'Write the walkthrough for the code review in ${path}, and fill in its title and description if they are empty. The file explains how. Do not change the code. Leave the existing threads as they are.';
+  'Write the walkthrough for the code review in ${path}, and fill in its title, description and checks if they are empty. The file explains how. Do not change the code. Leave the existing threads as they are.';
 
 export function agentPrompt(template: string, filePath: string): string {
   checkPastable(filePath);
@@ -421,6 +456,7 @@ export class ReviewDocument {
       });
     }
     const walkthrough = 'walkthrough' in raw ? this.readWalkthrough(raw.walkthrough, options.roots) : undefined;
+    const checks = raw.checks === undefined ? undefined : readChecks(raw.checks);
     const rewrite = this.filledIds || raw.agentInstructions !== instructionsFor(raw);
     this.data = {
       title: typeof raw.title === 'string' ? raw.title : '',
@@ -430,6 +466,8 @@ export class ReviewDocument {
       threads,
       ...(unreadable ? { unreadable } : {}),
       ...(walkthrough ? { walkthrough } : {}),
+      ...(checks?.checks.length ? { checks: checks.checks } : {}),
+      ...(checks?.unreadable ? { unreadableChecks: checks.unreadable } : {}),
       ...(rewrite ? { rewrite } : {}),
     };
   }
@@ -585,6 +623,38 @@ function commentKey(threadId: string, commentId: string): string {
 // The instructions Prereview writes into a file: with a `walkthrough` key, also how to write and keep it
 function instructionsFor(raw: any): string {
   return 'walkthrough' in raw ? WALKTHROUGH_AGENT_INSTRUCTIONS : AGENT_INSTRUCTIONS;
+}
+
+const RESULTS = new Map<string, CheckResult>([
+  ...['passed', 'pass', 'passing', 'success', 'ok'].map((r): [string, CheckResult] => [r, 'passed']),
+  ...['failed', 'fail', 'failing', 'failure', 'error'].map((r): [string, CheckResult] => [r, 'failed']),
+  ...['not run', 'not-run', 'not_run', 'skip', 'skipped'].map((r): [string, CheckResult] => [r, 'not run']),
+]);
+
+// The entries of `checks`, read under the names agents also use. An entry with neither command nor name, without a
+// result Prereview knows, or repeating an earlier entry's command, or name without one, can't be read.
+function readChecks(raw: unknown): { checks: Check[]; unreadable: number } {
+  if (!Array.isArray(raw)) return { checks: [], unreadable: 1 };
+  const checks: Check[] = [];
+  const keys = new Set<string>();
+  for (const c of raw) {
+    const text = (...names: string[]) => names.map((n) => c?.[n]).find((v): v is string => typeof v === 'string' && v.trim() !== '');
+    const command = text('command');
+    const name = text('name', 'description') ?? command;
+    const result = RESULTS.get(text('result', 'status')?.trim().toLowerCase() ?? '');
+    // A command of another type isn't read as a manual check; null or a blank one means there is none
+    if (!name || !result || (c?.command != null && typeof c.command !== 'string')) continue;
+    const check: Check = { name, command, result, note: text('note', 'reason'), ranAt: text('ranAt') };
+    if (keys.has(checkKey(check))) continue;
+    keys.add(checkKey(check));
+    checks.push(check);
+  }
+  return { checks, unreadable: raw.length - checks.length };
+}
+
+// What identifies a reported check: its command, or the name of one without
+export function checkKey(check: Check): string {
+  return check.command !== undefined ? `command:${check.command}` : `name:${check.name}`;
 }
 
 // An entry of a step's `code`: "path", "path:n", "path:start-end" or {file, startLine?, endLine?, note?}. Anything else

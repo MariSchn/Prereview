@@ -102,9 +102,14 @@ function handoffKey(filePath: string): string {
   return `prereview.handoff:${filePath}`;
 }
 
+// The code version each reported check was first seen on
+export function checkReportsKey(filePath: string): string {
+  return `prereview.checkReports:${filePath}`;
+}
+
 // Finds the review file of a pair, in any worktree, or creates it, and returns its path. A review of a branch
 // checked out in another worktree goes in that worktree, where the agent working there may write it.
-export async function createReview(root: string, base: string, target: string | null): Promise<string> {
+export async function createReview(root: string, base: string, target: string | null, state: vscode.Memento): Promise<string> {
   const trees = await worktreeList(root).catch(() => []);
   const existing = (await listReviews(root, trees)).find((e) => e.data.base === base && e.data.target === target);
   if (existing) return existing.filePath;
@@ -113,6 +118,8 @@ export async function createReview(root: string, base: string, target: string | 
   try {
     await fs.access(filePath);
   } catch {
+    // What is kept of an earlier review at this path, which ended without Finish, isn't about this one
+    await clearState(filePath, state);
     await writeReview(filePath, { title: '', description: '', base, target, threads: [] });
   }
   return filePath;
@@ -120,7 +127,11 @@ export async function createReview(root: string, base: string, target: string | 
 
 export async function deleteReview(filePath: string, state: vscode.Memento): Promise<void> {
   await fs.rm(filePath, { force: true });
-  const keys = [viewedKey, anchorsKey, lastReadKey, seenKey, readKey, commentedKey, handoffKey].map((key) => key(filePath));
+  await clearState(filePath, state);
+}
+
+async function clearState(filePath: string, state: vscode.Memento): Promise<void> {
+  const keys = [viewedKey, anchorsKey, lastReadKey, seenKey, readKey, commentedKey, handoffKey, checkReportsKey].map((key) => key(filePath));
   for (const key of keys) await state.update(key, undefined);
 }
 
@@ -151,6 +162,9 @@ interface Source {
 export class Review implements vscode.Disposable {
   private readonly changed = new vscode.EventEmitter<ReviewChange>();
   readonly onDidChange = this.changed.event;
+  // Fires after every refresh, also one that found nothing new to show
+  private readonly refreshed = new vscode.EventEmitter<void>();
+  readonly onDidRefresh = this.refreshed.event;
   private readonly watcher: vscode.FileSystemWatcher;
   private readonly fileWatcher?: vscode.FileSystemWatcher;
   private readonly listeners: vscode.Disposable[];
@@ -235,7 +249,7 @@ export class Review implements vscode.Disposable {
   }
 
   static async open(root: string, base: string, target: string | null, state: vscode.Memento): Promise<Review> {
-    return Review.load(await createReview(root, base, target), state, root);
+    return Review.load(await createReview(root, base, target, state), state, root);
   }
 
   // `root` is the repository checkout the review is looked at from, which isn't where the file is when it was
@@ -313,6 +327,7 @@ export class Review implements vscode.Disposable {
     this.remember();
     this.cost = Date.now() - started;
     this.announce(true);
+    this.refreshed.fire();
   }
 
   // Picks up a change to the review file alone, without asking git anything
@@ -725,6 +740,7 @@ export class Review implements vscode.Disposable {
     this.targetWatcher?.dispose();
     for (const listener of this.listeners) listener.dispose();
     this.changed.dispose();
+    this.refreshed.dispose();
   }
 
   private gitUri(file: string, query: { ref?: string; blob?: string } = {}): vscode.Uri {
@@ -1042,7 +1058,8 @@ export class Review implements vscode.Disposable {
     return text === undefined ? undefined : { text, lines: text.split(/\r?\n/) };
   }
 
-  private async text(file: string, side?: 'base'): Promise<string | undefined> {
+  // A file as it is under review, or with `side`, as it was at the base
+  async text(file: string, side?: 'base'): Promise<string | undefined> {
     try {
       if (side === 'base') return await this.show(this.baseSha, this.oldPath(file));
       if (this.targetDir) {

@@ -107,11 +107,14 @@ type Item = ReviewEntry | Suggestion;
 export class ReviewsView implements vscode.TreeDataProvider<Item>, vscode.Disposable {
   private readonly changed = new vscode.EventEmitter<void>();
   readonly onDidChangeTreeData = this.changed.event;
+  // Fires after every re-read of the review files, which the tree's own event doesn't tell apart from other changes
+  private readonly reread = new vscode.EventEmitter<void>();
+  readonly onDidRead = this.reread.event;
   private watchers: vscode.FileSystemWatcher[] = [];
   private watched = '';
   private timer?: NodeJS.Timeout;
   private version = 0;
-  private root?: string;
+  root?: string;
   private gitDir?: Promise<string>;
   entries: ReviewEntry[] = [];
   suggestions: Suggestion[] = [];
@@ -147,6 +150,7 @@ export class ReviewsView implements vscode.TreeDataProvider<Item>, vscode.Dispos
     this.entries = entries;
     this.suggestions = unreviewed.filter((w) => w.branch !== base).map((w) => ({ branch: w.branch!, dir: w.dir }));
     this.changed.fire();
+    this.reread.fire();
   }
 
   // The review folders of all worktrees, and the repository's list of worktrees, which agents add and remove
@@ -203,6 +207,7 @@ export class ReviewsView implements vscode.TreeDataProvider<Item>, vscode.Dispos
     clearTimeout(this.timer);
     for (const watcher of this.watchers) watcher.dispose();
     this.changed.dispose();
+    this.reread.dispose();
   }
 }
 

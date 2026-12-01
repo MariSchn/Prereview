@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import * as fake from './fakeVscode';
 import { git, repoRoot } from '../git';
 import { AGENT_INSTRUCTIONS, REVIEWER, WALKTHROUGH_AGENT_INSTRUCTIONS } from '../model';
-import { Review, contentProvider, createReview } from '../review';
+import { Review, contentProvider, createReview, deleteReview } from '../review';
 import { ReviewsView, allReviews, listReviews, reviewRoot } from '../reviewsView';
 
 // A repository with `base` committed on main and the review folder ignored, as Prereview leaves it
@@ -510,7 +510,7 @@ test("a review of a worktree's branch is kept in that worktree, and found from t
   try {
     await git(root, ['worktree', 'add', '-q', '-b', 'agent', worktree]);
     fs.writeFileSync(path.join(worktree, 'a.ts'), lines('one', 'uncommitted'));
-    const filePath = await createReview(root, 'main', 'agent');
+    const filePath = await createReview(root, 'main', 'agent', new fake.Memento());
     assert.strictEqual(path.dirname(filePath), path.join(worktree, '.prereview'));
     assert.strictEqual(fs.readFileSync(path.join(worktree, '.prereview', '.gitignore'), 'utf8'), '*\n');
     assert.deepStrictEqual((await listReviews(root)).map((e) => e.filePath), [filePath]);
@@ -519,12 +519,12 @@ test("a review of a worktree's branch is kept in that worktree, and found from t
     assert.deepStrictEqual([review.targetDir, review.files.map((f) => [f.path, f.added])], [worktree, [['a.ts', 1]]]);
     review.dispose();
     // Starting the same review again opens this one, and one kept in the main checkout is found too
-    assert.strictEqual(await createReview(root, 'main', 'agent'), filePath);
-    const older = await createReview(root, 'main', null);
+    assert.strictEqual(await createReview(root, 'main', 'agent', new fake.Memento()), filePath);
+    const older = await createReview(root, 'main', null, new fake.Memento());
     assert.strictEqual(path.dirname(older), path.join(root, '.prereview'));
     assert.deepStrictEqual((await listReviews(root)).map((e) => e.data.target), [null, 'agent']);
     // A review of the working tree belongs to the checkout it was started in
-    const theirs = await createReview(worktree, 'main', null);
+    const theirs = await createReview(worktree, 'main', null, new fake.Memento());
     assert.strictEqual(path.dirname(theirs), path.join(worktree, '.prereview'));
     assert.deepStrictEqual((await listReviews(root)).map((e) => e.filePath), [older, filePath]);
     assert.deepStrictEqual((await listReviews(worktree)).map((e) => e.filePath), [filePath, theirs]);
@@ -544,7 +544,7 @@ test("a submodule's changes are reviewed in the submodule, and its review is lis
     await git(root, ['commit', '-qm', 'add lib']);
     const sub = path.join(root, 'vendor', 'lib');
     fs.writeFileSync(path.join(sub, 'lib.ts'), lines('one', 'two'));
-    const filePath = await createReview(sub, 'main', null);
+    const filePath = await createReview(sub, 'main', null, new fake.Memento());
     assert.strictEqual(path.dirname(filePath), path.join(sub, '.prereview'));
     assert.strictEqual(await reviewRoot(root, filePath), sub);
     assert.deepStrictEqual((await allReviews(root)).entries.map((e) => [e.filePath, e.submodule]), [[filePath, 'vendor/lib']]);
@@ -556,13 +556,13 @@ test("a submodule's changes are reviewed in the submodule, and its review is lis
     fs.writeFileSync(path.join(sub, 'new.ts'), lines('new'));
     await git(sub, ['add', 'new.ts']);
     await git(sub, ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'new']);
-    const branchReview = await createReview(sub, 'main', 'feature');
+    const branchReview = await createReview(sub, 'main', 'feature', new fake.Memento());
     assert.strictEqual(path.dirname(branchReview), path.join(sub, '.prereview'));
     const onBranch = await Review.load(branchReview, new fake.Memento(), sub);
     assert.deepStrictEqual(onBranch.files.map((f) => [f.path, f.added]), [['new.ts', 1]]);
     onBranch.dispose();
     // The repository's own reviews are still its own
-    assert.strictEqual(await reviewRoot(root, await createReview(root, 'main', null)), root);
+    assert.strictEqual(await reviewRoot(root, await createReview(root, 'main', null, new fake.Memento())), root);
   } finally {
     r.cleanup();
     lib.cleanup();
@@ -577,7 +577,7 @@ test('a review kept in another checkout reads the replies written there', async 
     await git(root, ['branch', 'feature']);
     await git(root, ['worktree', 'add', '-q', '-b', 'agent', worktree]);
     // Looked at from the agent's worktree, a review of a branch that isn't checked out stays in the main checkout
-    const review = await Review.load(await createReview(root, 'main', 'feature'), new fake.Memento(), worktree);
+    const review = await Review.load(await createReview(root, 'main', 'feature', new fake.Memento()), new fake.Memento(), worktree);
     await review.addThread({}, 'general');
     const data = onDisk(review);
     data.threads[0].comments.push({ author: 'agent', body: 'answer' });
@@ -770,6 +770,29 @@ test('asking for a walkthrough adds the empty one and its instructions, notes no
     const unsafe = await Review.open(r.root, 'main', 'x$(touch pwned)', new fake.Memento());
     assert.throws(() => unsafe.walkthroughPrompt(), /branch names/);
     unsafe.dispose();
+  } finally {
+    r.cleanup();
+  }
+});
+
+test("Finish, and a new review at the path of one that ended without it, clear what was kept of the old review", async () => {
+  const r = await repo({ 'a.ts': lines('old') });
+  try {
+    r.write('a.ts', lines('new'));
+    const state = new fake.Memento();
+    const review = await Review.open(r.root, 'main', null, state);
+    await review.setViewed(review.files, true);
+    await review.handOff();
+    await state.update(`prereview.checkReports:${review.filePath}`, { x: 'v' });
+    review.dispose();
+    const kept = state.keys().filter((key) => key.endsWith(review.filePath));
+    assert.ok(kept.length >= 4 && kept.includes(`prereview.checkReports:${review.filePath}`));
+    await deleteReview(review.filePath, state);
+    assert.deepStrictEqual(state.keys(), []);
+    // A review file deleted without Finish, such as with its worktree, leaves its keys behind
+    for (const key of kept) await state.update(key, 'old');
+    assert.strictEqual(await createReview(r.root, 'main', null, state), review.filePath);
+    assert.deepStrictEqual(state.keys(), []);
   } finally {
     r.cleanup();
   }
