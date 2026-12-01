@@ -175,7 +175,9 @@ const tests: [string, () => Promise<void>][] = [
       fs.writeFileSync(path.join(root(), 'sub', 'marker'), '');
       assert.strictEqual((await runCheck('node -e "process.exit(0)"')).exitCode, 0);
       assert.strictEqual((await runCheck('node -e "process.exit(1)"')).exitCode, 1);
-      assert.strictEqual((await runCheck('prereview-no-such-command')).exitCode, windows ? 9009 : 127);
+      // cmd.exe gives 1 for a missing command when VS Code runs it as a task, so on Windows it shows as failed
+      const missing = (await runCheck('prereview-no-such-command')).exitCode;
+      assert.ok(windows ? missing === 1 || missing === 9009 : missing === 127, `exit ${missing}`);
       assert.strictEqual((await runCheck('cd sub && node -e "process.exit(require(\'fs\').existsSync(\'marker\') ? 0 : 3)"')).exitCode, 0);
     },
   ],
@@ -209,7 +211,7 @@ const tests: [string, () => Promise<void>][] = [
       assert.strictEqual((await runCheck('npm --version', { dir })).exitCode, 0);
       assert.strictEqual((await runCheck('npm test', { dir })).exitCode, 0);
       for (const command of ['npm run wait', LONG]) {
-        // cmd.exe may ask whether to end a batch file such as npm.cmd instead of ending
+        // cmd.exe asks whether to end a batch file such as npm.cmd instead of ending; ended by Stop, it has no result too
         let hung = false;
         const started = async (execution: vscode.TaskExecution, pid: number) => {
           await press('\x03')(execution, pid);
@@ -218,7 +220,7 @@ const tests: [string, () => Promise<void>][] = [
           execution.terminate();
         };
         const { exitCode } = await runCheck(command, { dir, started });
-        assert.ok(!hung && exitOutcome(exitCode, true).outcome === 'noResult', `${command} exited with ${exitCode}${hung ? ' after hanging' : ''}`);
+        assert.ok(exitOutcome(exitCode, true).outcome === 'noResult' && (!hung || command !== LONG), `${command} exited with ${exitCode}${hung ? ' after hanging' : ''}`);
       }
     },
   ],

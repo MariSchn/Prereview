@@ -6,7 +6,7 @@ import * as path from 'path';
 import { runTests } from '@vscode/test-electron';
 
 async function main(): Promise<void> {
-  const workspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-it-')));
+  const workspace = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-it-')));
   const git = (...args: string[]) => execFileSync('git', args, { cwd: workspace });
   git('init', '-q', '-b', 'main');
   git('config', 'user.email', 't@t');
