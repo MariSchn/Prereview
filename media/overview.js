@@ -1283,7 +1283,11 @@
         h('span', { class: 'step-number' }, s.number),
         h('span', { class: 'step-title' }, s.title),
         s.attention ? h('span', { class: 'pill attention' }, 'Look closely') : null,
-        s.mechanical ? h('span', { class: 'pill', title: "The agent says this step only renames, moves, reformats or regenerates code. Prereview hasn't checked it." }, 'Mechanical') : null,
+        s.mechanical
+          ? s.checked && s.checked.confirmed === s.checked.total
+            ? h('span', { class: 'pill fact', title: 'Prereview confirmed that each change is a declared rename, whitespace or a file moved unchanged' }, icon('prereview', 'mark'), 'Mechanical, confirmed')
+            : h('span', { class: 'pill', title: "The agent says this step only renames, moves, reformats or regenerates code. Prereview hasn't confirmed it." }, 'Mechanical')
+          : null,
         s.large ? h('span', { class: 'pill fact', title: 'Over 400 changed lines to read' }, icon('prereview', 'mark'), 'Large step') : null,
         s.change === 'stale'
           ? h('span', { class: 'pill fact', title: "Code this step points at changed since the agent described it, and the agent didn't update the step" }, icon('prereview', 'mark'), 'Changed since described')
@@ -1298,6 +1302,7 @@
           : null,
         s.open ? h('span', { class: 'step-open', title: plural(s.open, 'open thread') }, icon('comment'), s.open) : null,
       ),
+      s.checked ? mechanicalChecks(s.checked) : null,
       expanded
         ? h(
             'div',
@@ -1368,6 +1373,35 @@
             ),
           )
         : null,
+    );
+  }
+
+  // What Prereview made of a mechanical step's changes, with the ones that need reading most as diffs
+  function mechanicalChecks(c) {
+    const fact = (...children) => h('div', { class: 'entry fact' }, icon('prereview', 'mark'), ...children);
+    return h(
+      'div',
+      { class: 'mechanical-checks' },
+      fact(h('span', {}, `${c.confirmed} of ${plural(c.total, 'change')} confirmed.`)),
+      c.shown.map((d) =>
+        h(
+          'div',
+          { class: 'suggestion' },
+          h(
+            'div',
+            { class: 'suggestion-head' },
+            h(
+              'button',
+              { class: 'plain entry-link', type: 'button', title: 'Open in diff', 'data-key': d.key, onclick: () => post({ type: 'openStop', key: d.key, path: d.path, line: d.line }) },
+              filePath(d.path),
+              d.lines ? h('span', { class: 'entry-lines' }, d.lines) : null,
+            ),
+            h('span', { class: 'muted' }, d.text),
+          ),
+          miniDiff(d.removed, d.added, d.more),
+        ),
+      ),
+      c.others ? fact(h('span', {}, `${plural(c.others, 'other change')} not confirmed.`)) : null,
     );
   }
 
@@ -1575,7 +1609,6 @@
   // A suggested change as a diff of the lines it replaces, with a button to apply it to the file
   function suggestion(t, c) {
     const { removed, added } = c.suggestion;
-    const line = (sign, text) => h('div', { class: `line ${sign === '+' ? 'added' : 'removed'}` }, h('span', { class: 'ln' }, sign), h('span', { class: 'code' }, text || ' '));
     const apply = t.canApply && t.status !== 'resolved';
     return h(
       'div',
@@ -1598,7 +1631,19 @@
             )
           : null,
       ),
-      h('div', { class: 'snippet' }, removed.map((text) => line('-', text)), added.map((text) => line('+', text))),
+      miniDiff(removed, added),
+    );
+  }
+
+  // Removed and added lines as a diff, and how many more there are
+  function miniDiff(removed, added, more) {
+    const line = (sign, text) => h('div', { class: `line ${sign === '+' ? 'added' : 'removed'}` }, h('span', { class: 'ln' }, sign), h('span', { class: 'code' }, text || ' '));
+    return h(
+      'div',
+      { class: 'snippet' },
+      removed.map((text) => line('-', text)),
+      added.map((text) => line('+', text)),
+      more ? h('div', { class: 'line more muted' }, `${plural(more, 'more line')}`) : null,
     );
   }
 

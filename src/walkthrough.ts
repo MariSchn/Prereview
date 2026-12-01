@@ -2,7 +2,7 @@ import { createHash } from 'crypto';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { orderFiles } from './fileTree';
-import { ChangedFile, Hunk, git } from './git';
+import { ChangedFile, Hunk, git, hasWord, mapLimit } from './git';
 import { CodeRef, ReviewData, Span, Step, Thread, hasControlCharacter } from './model';
 
 // Lines to read in a step beyond which it is a large one
@@ -111,43 +111,273 @@ export interface StepCoverage {
   added: number;
   deleted: number;
   large: boolean;
+  // The hunks it claims that Prereview checked, as only mechanical steps claim them
+  checks: { file: string; hunk: Hunk; check: HunkCheck }[];
 }
 
 export interface Coverage {
   steps: StepCoverage[];
   // Hunks no step claims, by file in the reading order
   uncovered: { file: ChangedFile; hunks: Hunk[] }[];
-  // Changed lines to read, and in generated and lock files, each hunk counted once
+  // How Prereview checked each hunk only mechanical steps claim, by hunk, and the worst of them by file
+  checks: Map<Hunk, HunkCheck>;
+  checked: Map<string, Confirmation>;
+  // Files whose every hunk Prereview confirmed
+  confirmed: Set<string>;
+  // Changed lines to read, to skim as Prereview confirmed them, and in generated and lock files, each hunk counted once
   read: number;
+  skim: number;
   generated: number;
 }
 
-// Which hunks each step claims, and which no step does. Generated and lock files need no step.
-export function coverage(steps: Step[], files: ChangedFile[], hunks: Map<string, Hunk[]>): Coverage {
-  const claimed = new Set<Hunk>();
+// Which hunks each step claims, and which no step does. Generated and lock files need no step. With the renames it
+// can check, Prereview also checks the hunks only mechanical steps claim.
+export function coverage(steps: Step[], files: ChangedFile[], hunks: Map<string, Hunk[]>, renamable?: Set<string>): Coverage {
+  // Hunks a step that isn't mechanical claims, and the others with the mechanical steps that claim them
+  const read = new Set<Hunk>();
+  const mechanical = new Map<Hunk, { file: ChangedFile; steps: Step[] }>();
   const lines = (list: Hunk[]) => list.reduce((n, h) => n + h.added + h.deleted, 0);
-  const covered = steps.map((step) => {
-    const mine = new Set<Hunk>();
+  const mine = steps.map((step) => {
+    const found = new Map<Hunk, ChangedFile>();
     const counts = step.code.map((ref) => {
       const file = changedFileOf(ref.file, files);
-      const found = file && !file.generated ? (hunks.get(file.path) ?? []).filter((h) => claims(ref, h)) : [];
-      for (const h of found) mine.add(h), claimed.add(h);
-      return found.length;
+      const claimed = file && !file.generated ? (hunks.get(file.path) ?? []).filter((h) => claims(ref, h)) : [];
+      for (const h of claimed) {
+        found.set(h, file!);
+        if (!step.mechanical) read.add(h);
+        else {
+          const by = mechanical.get(h) ?? { file: file!, steps: [] };
+          if (!by.steps.includes(step)) by.steps.push(step);
+          mechanical.set(h, by);
+        }
+      }
+      return claimed.length;
     });
-    const added = [...mine].reduce((n, h) => n + h.added, 0);
-    const deleted = [...mine].reduce((n, h) => n + h.deleted, 0);
-    return { claims: counts, added, deleted, large: added + deleted > LARGE };
+    return { counts, found };
   });
+  const checks = new Map<Hunk, HunkCheck>();
+  for (const [h, { file, steps: by }] of renamable ? mechanical : []) {
+    if (read.has(h)) continue;
+    const declared = by.flatMap((s) => Object.entries(s.renames ?? {}));
+    const applied = declared.filter(([from, to]) => renamable!.has(renameKey(from, to)));
+    const unchecked = declared.filter(([from, to]) => !renamable!.has(renameKey(from, to))).map(([from]) => from);
+    checks.set(h, checkHunk(file, h, new Map(applied), unchecked));
+  }
+  const checked = new Map<string, Confirmation>();
+  for (const [h, check] of checks) {
+    const file = mechanical.get(h)!.file.path;
+    const known = checked.get(file);
+    if (!known || WORST.indexOf(check.result) > WORST.indexOf(known)) checked.set(file, check.result);
+  }
+  const confirmed = new Set(
+    files.filter((f) => !f.generated && checked.get(f.path) === 'confirmed' && (hunks.get(f.path) ?? []).every((h) => checks.has(h))).map((f) => f.path),
+  );
   const of = (generated: boolean) => files.filter((f) => !!f.generated === generated).flatMap((f) => hunks.get(f.path) ?? []);
+  const skim = lines([...checks].filter(([, c]) => c.result === 'confirmed').map(([h]) => h));
   return {
-    steps: covered,
+    steps: mine.map(({ counts, found }) => {
+      const added = [...found.keys()].reduce((n, h) => n + h.added, 0);
+      const deleted = [...found.keys()].reduce((n, h) => n + h.deleted, 0);
+      const ofStep = [...found].flatMap(([hunk, file]) => (checks.has(hunk) ? [{ file: file.path, hunk, check: checks.get(hunk)! }] : []));
+      const toRead = [...found.keys()].filter((h) => checks.get(h)?.result !== 'confirmed');
+      return { claims: counts, added, deleted, large: lines(toRead) > LARGE, checks: ofStep };
+    }),
     uncovered: orderFiles(files, readingRank(steps))
       .filter((f) => !f.generated)
-      .map((file) => ({ file, hunks: (hunks.get(file.path) ?? []).filter((h) => !claimed.has(h)) }))
+      .map((file) => ({ file, hunks: (hunks.get(file.path) ?? []).filter((h) => !read.has(h) && !mechanical.has(h)) }))
       .filter((u) => u.hunks.length),
-    read: lines(of(false)),
+    checks,
+    checked,
+    confirmed,
+    read: lines(of(false)) - skim,
+    skim,
     generated: lines(of(true)),
   };
+}
+
+// What Prereview makes of a hunk only mechanical steps claim. It can't judge one it doesn't confirm, so that one is
+// "not confirmed"; only a rename inside a string disproves the claim.
+export type Confirmation = 'confirmed' | 'not confirmed' | 'disproved';
+
+const WORST: Confirmation[] = ['confirmed', 'not confirmed', 'disproved'];
+
+export interface HunkCheck {
+  result: Confirmation;
+  reason: string;
+  // Whether the step's card shows it as a diff: a disproved one, or one with more than the declared renames
+  diff?: true;
+}
+
+// File types where whitespace outside literals never matters: C-family, Java, C#, Go, Rust, JavaScript and TypeScript,
+// but not JSX, whose element text is output, JSON and CSS
+const FREE_WHITESPACE = /\.(c|h|cc|cpp|cxx|hh|hpp|hxx|m|mm|java|cs|go|rs|js|mjs|cjs|ts|mts|cts|json|css)$/i;
+
+// How Prereview reads a file type's literals: JavaScript's, with regular expressions and the code in a template's ${…};
+// those of C, Java, Go and JSON, with comments; only quotes, where it can't tell a string from code; or none in prose
+type Syntax = 'js' | 'c' | 'quotes' | 'prose';
+
+function syntaxOf(file: string): Syntax {
+  if (/\.(js|mjs|cjs|jsx|ts|mts|cts|tsx)$/i.test(file)) return 'js';
+  if (/\.(c|h|cc|cpp|cxx|hh|hpp|hxx|m|mm|java|go|json)$/i.test(file)) return 'c';
+  return /\.(md|markdown|txt|rst|adoc)$/i.test(file) ? 'prose' : 'quotes';
+}
+
+// What can come before a regular expression literal in JavaScript, where a slash isn't a division
+// After an operator, a / starts a regular expression, except after the postfix ++ and -- and after < (a closing tag)
+const BEFORE_REGEX = /(?:^|[(,=:[!&|?{};*%>~^]|(?<!\+)\+|(?<!-)-|=>|(?<![\w$.])(?:return|typeof|case|throw|yield|await|void|delete|in|of|else|do|new|instanceof))$/;
+
+const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
+const KEYWORDS = new Set(
+  (
+    'abstract and as assert async await break case catch class const continue def default defer del delete do elif else enum except export ' +
+    'extends false False final finally fn for from func go goto if impl implements import in instanceof interface is lambda let loop match mod ' +
+    'mut namespace new nil None not null or package pass private protected pub public raise return self Self static struct super switch this ' +
+    'throw throws true True try type typeof undefined union unsafe use using var void where while with yield NaN Infinity'
+  ).split(' '),
+);
+
+// Whether a declared rename can be applied as words in code: both names identifiers, not keywords or literals
+export function renameable(from: string, to: string): boolean {
+  return from !== to && [from, to].every((name) => IDENTIFIER.test(name) && !KEYWORDS.has(name));
+}
+
+export function renameKey(from: string, to: string): string {
+  return JSON.stringify([from, to]);
+}
+
+// What checking the mechanical steps takes: the changed files they name, whose hunks keep their lines, and the
+// renames they declare that are identifiers
+export function mechanicalNeeds(steps: Step[], files: ChangedFile[]): { files: string[]; renames: [string, string][] } {
+  const named = steps.filter((s) => s.mechanical);
+  const paths = named.flatMap((s) => s.code.flatMap((c) => changedFileOf(c.file, files)?.path ?? []));
+  const renames = new Map(named.flatMap((s) => Object.entries(s.renames ?? {})).map(([from, to]) => [renameKey(from, to), [from, to] as [string, string]]));
+  return { files: [...new Set(paths)].sort(), renames: [...renames.values()].filter(([from, to]) => renameable(from, to)) };
+}
+
+// The renames Prereview can check: the new name isn't in the base, so call sites can't have switched to a function it
+// had, and the old name isn't in the new version, so they can't have switched to one added beside it
+export async function checkableRenames(root: string, base: string, target: { ref?: string; dir?: string }, renames: [string, string][]): Promise<Set<string>> {
+  const found = await mapLimit(renames, 8, async ([from, to]) => !(await hasWord(root, base, { ref: base }, to)) && !(await hasWord(root, base, target, from)));
+  return new Set(renames.filter((_, i) => found[i]).map(([from, to]) => renameKey(from, to)));
+}
+
+// Checks a hunk only mechanical steps claim, with the renames Prereview can check applied to its removed lines as whole
+// words in code; `unchecked` holds the old names of those it can't
+export function checkHunk(file: ChangedFile, hunk: Hunk, renames: Map<string, string>, unchecked: string[]): HunkCheck {
+  const not = (reason: string, diff?: true): HunkCheck => ({ result: 'not confirmed', reason, ...(diff && { diff }) });
+  // Such as a rename that makes the file executable, also with no lines
+  if (hunk.mode) return not('a changed mode');
+  if (!hunk.added && !hunk.deleted) {
+    return file.status === 'R' && file.added === 0 && file.deleted === 0 ? { result: 'confirmed', reason: 'moved unchanged' } : not('no lines to compare');
+  }
+  if (!hunk.added || !hunk.deleted) return not(`only ${hunk.added ? 'added' : 'removed'} lines, possibly moved code`);
+  if (!hunk.lines) return not('no lines to compare');
+  const { removed, added } = hunk.lines;
+  const syntax = syntaxOf(file.path);
+  const words = (names: string[]) => new RegExp(`(?<![\\w$])(?:${names.map(escapeRegExp).join('|')})(?![\\w$])`, 'g');
+  const split = (line: string) => segments(line, syntax);
+  const old = renames.size ? words([...renames.keys()]) : undefined;
+  const declared = renames.size || unchecked.length ? words([...renames.keys(), ...unchecked]) : undefined;
+  const inLiterals = (lines: string[]) =>
+    declared ? lines.flatMap((line) => split(line).parts).reduce((n, s) => n + (s.literal ? (s.text.match(declared)?.length ?? 0) : 0), 0) : 0;
+  // Renaming a key changes behavior, but Prereview says so only where it can tell strings from code
+  const sure = (syntax === 'js' || syntax === 'c') && ![...removed, ...added].some((line) => split(line).open);
+  if (inLiterals(removed) > inLiterals(added)) return sure ? { result: 'disproved', reason: 'renamed inside a string: read it', diff: true } : not(UNSURE);
+  if (old && removed.some((line) => split(line).open && line.match(old))) return not(UNSURE);
+  if (unchecked.length && removed.some((line) => line.match(words(unchecked)))) return not("can't check the rename");
+  const renamed = removed.map((line) =>
+    split(line)
+      .parts.map((s) => (s.literal || !old ? s.text : s.text.replace(old, (name) => renames.get(name)!)))
+      .join(''),
+  );
+  // Only ASCII whitespace, as JavaScript ends lines at U+2028 and CSS names can hold a non-breaking space
+  const tokens = (lines: string[]) => lines.flatMap((line) => line.split(/[ \t\f\v\r]+/).filter(Boolean));
+  const same = (a: string[], b: string[]) => a.join('\n') === b.join('\n');
+  if (!same(tokens(renamed), tokens(added))) return renames.size || unchecked.length ? not('more than the declared renames', true) : not('different code');
+  // In JavaScript, a line break after return returns undefined
+  if (renamed.length !== added.length || renamed.some((line, i) => !same(tokens([line]), tokens([added[i]])))) return not('a changed line break');
+  const applied = renamed.some((line, i) => line !== removed[i]);
+  // In markup, such as JSX element text, a renamed word can be text users see
+  if (old && MARKUP.test(file.path) && removed.some((line) => [...line.matchAll(old)].some((m) => inElementText(line, m.index!)))) {
+    return not('a rename in element text, which users may see');
+  }
+  // Lines alike apart from the renames differ only in the line break at the end of the file
+  if (renamed.every((line, i) => line === added[i])) return applied ? { result: 'confirmed', reason: 'only the declared renames' } : not('a changed line break');
+  if (!FREE_WHITESPACE.test(file.path)) return not('whitespace, which this type of file can depend on');
+  const literals = (line: string) => JSON.stringify(split(line).parts.filter((s) => s.literal).map((s) => s.text));
+  // A line that ends inside a literal may have lost track of a string, leaving its text as code
+  if ([...removed, ...added].some((line) => split(line).open) || renamed.some((line, i) => literals(line) !== literals(added[i]))) {
+    return not('whitespace inside a string');
+  }
+  return { result: 'confirmed', reason: applied ? 'only the declared renames and whitespace' : 'only whitespace' };
+}
+
+const UNSURE = "can't tell whether it renames inside a string";
+const MARKUP = /\.(jsx|tsx|html?|vue|svelte|xml|xhtml|astro)$/i;
+
+// Whether a position of a line of markup is in an element's text: after a tag's closing > and outside {…}. A
+// heuristic, which takes a comparison's > for a tag's, so code is at worst read rather than confirmed.
+function inElementText(line: string, index: number): boolean {
+  const before = line.slice(0, index).replace(/=>/g, '  ');
+  const depth = (before.match(/\{/g)?.length ?? 0) - (before.match(/\}/g)?.length ?? 0);
+  return depth <= 0 && before.lastIndexOf('>') > before.lastIndexOf('<');
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// A line as code and literals: strings, and in JavaScript the text of template literals without the code in their ${…},
+// and regular expressions. A heuristic: comments count as code, a single quote between two letters or digits is an
+// apostrophe, and a literal is taken to end on its line; `open` says the line ends inside one, which may go on or may
+// not be one.
+function segments(line: string, syntax: Syntax): { parts: { text: string; literal: boolean }[]; open: boolean } {
+  if (syntax === 'prose') return { parts: [{ text: line, literal: false }], open: false };
+  const js = syntax === 'js';
+  const comments = js || syntax === 'c';
+  const parts: { text: string; literal: boolean }[] = [];
+  let start = 0;
+  // The quote of the literal the scan is in
+  let quote: string | undefined;
+  // For each template literal whose ${…} the scan is in, the braces open there
+  const braces: number[] = [];
+  const cut = (end: number) => {
+    if (end > start) parts.push({ text: line.slice(start, end), literal: !!quote });
+    start = end;
+  };
+  const apostrophe = (i: number) => /\w/.test(line[i - 1] ?? '') && /\w/.test(line[i + 1] ?? '');
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quote) {
+      if (c === '\\') i++;
+      else if (js && quote === '`' && line.startsWith('${', i)) {
+        i++;
+        cut(i + 1);
+        quote = undefined;
+        braces.push(0);
+      } else if (c === quote) {
+        cut(i + 1);
+        quote = undefined;
+      }
+    } else if (comments && line.startsWith('//', i)) {
+      break;
+    } else if (comments && line.startsWith('/*', i)) {
+      const end = line.indexOf('*/', i + 2);
+      i = end < 0 ? line.length : end + 1;
+    } else if (c === '"' || c === '`' || (c === "'" && !apostrophe(i)) || (js && c === '/' && BEFORE_REGEX.test(line.slice(0, i).trimEnd()))) {
+      cut(i);
+      quote = c;
+    } else if (braces.length && c === '{') {
+      braces[braces.length - 1]++;
+    } else if (braces.length && c === '}' && braces[braces.length - 1]-- === 0) {
+      braces.pop();
+      cut(i);
+      quote = '`';
+    }
+  }
+  const open = !!quote || braces.length > 0;
+  cut(line.length);
+  return { parts, open };
 }
 
 // What a hand-off keeps of a step, to tell later whether the agent rewrote it and whether code under it changed: what
@@ -242,8 +472,9 @@ export interface FileInSteps {
 }
 
 // What Changed Files says about each file in a walkthrough: the steps naming it, and whether all its changes are in one
-// of them. `uncovered` holds the files with changes no step claims, once known.
-export function filesInSteps(steps: Step[], files: ChangedFile[], uncovered?: Set<string>): Map<string, FileInSteps> {
+// of them. `uncovered` holds the files with changes no step claims, and `checked` what Prereview made of those only
+// mechanical steps claim, once known.
+export function filesInSteps(steps: Step[], files: ChangedFile[], uncovered?: Set<string>, checked?: Map<string, Confirmation>): Map<string, FileInSteps> {
   const found = new Map<string, FileInSteps>();
   if (!steps.length) return found;
   // Each entry's file is looked up once, so a step naming thousands of files stays fast
@@ -274,7 +505,7 @@ export function filesInSteps(steps: Step[], files: ChangedFile[], uncovered?: Se
         : uncovered?.has(file.path)
           ? 'partly not in the walkthrough'
           : named.every((s) => s.step.mechanical)
-            ? 'mechanical, not confirmed'
+            ? `mechanical, ${checked?.get(file.path) ?? 'not confirmed'}`
             : undefined;
     found.set(file.path, {
       steps: named.map((s) => s.number),
@@ -320,19 +551,25 @@ export function stepState<T extends { path: string }>(
 }
 
 // The changed files every step naming them is reviewed for, whose every hunk such a step claims or the tour visited.
-// So a tick never makes a step that names the file reviewed.
+// Hunks Prereview confirmed don't hold a tick back, so a file only a confirmed mechanical step names can be ticked,
+// which then counts that step as reviewed.
+// `done` holds the hunks the tour visited and those Prereview confirmed, which a mechanical step needs no review for.
 export function completedFiles(
   steps: Step[],
   reviewed: (step: Step) => boolean,
   files: ChangedFile[],
   hunks: Map<string, Hunk[]>,
-  visited: (file: string, hunk: Hunk) => boolean,
+  done: (file: string, hunk: Hunk) => boolean,
 ): ChangedFile[] {
   return files.filter((file) => {
     if (file.generated) return false;
+    const all = hunks.get(file.path) ?? [];
     const refs = steps.flatMap((step) => step.code.filter((c) => changedFileOf(c.file, files) === file).map((ref) => ({ step, ref })));
-    if (!refs.every((r) => reviewed(r.step))) return false;
-    return (hunks.get(file.path) ?? []).every((h) => refs.some((r) => claims(r.ref, h)) || visited(file.path, h));
+    const read = (h: Hunk) => refs.some((r) => !r.step.mechanical && claims(r.ref, h));
+    // A mechanical step counts only where it has changes left to read, so one Prereview confirmed doesn't hold the file up
+    const needed = refs.filter((r) => !r.step.mechanical || all.some((h) => claims(r.ref, h) && !done(file.path, h) && !read(h)));
+    if (!needed.every((r) => reviewed(r.step))) return false;
+    return all.every((h) => needed.some((r) => claims(r.ref, h)) || done(file.path, h));
   });
 }
 
@@ -351,6 +588,8 @@ export interface Stop {
   // Whether it shows what changed since the step was reviewed
   since?: boolean;
   whitespace?: boolean;
+  // For a change of a mechanical step, what Prereview made of it
+  check?: HunkCheck;
 }
 
 export interface TourStep {
@@ -418,14 +657,40 @@ export interface TourContext {
   reviewed(step: Step): boolean;
   // The files a step names that changed since it was reviewed, once its mark no longer matches
   since(step: Step): string[] | undefined;
+  // What Prereview made of the hunks only mechanical steps claim, once known
+  checks?: Map<Hunk, HunkCheck>;
+}
+
+// A change of a mechanical step that Prereview couldn't confirm is a stop of its own, keyed by its content like
+// changes no step claims
+export function mechanicalStopKey(step: Step, file: string, hunks: Hunk[], hunk: Hunk): string {
+  return JSON.stringify({ step: step.id, hunk: hunkKey(file, hunks, hunk) });
 }
 
 // The tour: the steps that aren't mechanical, then the changes no step claims, then the mechanical steps. A step's
-// stops are its entries, or once it changed since reviewed, those in the files that changed.
+// stops are its entries, or once it changed since reviewed, those in the files that changed. Once Prereview checked
+// them, a mechanical step's stops are the changes it couldn't confirm.
 export function tourSteps(steps: Step[], files: ChangedFile[], hunks: Map<string, Hunk[]> | undefined, context: TourContext): TourStep[] {
   const entries = steps.map((step, i): TourStep => {
     const since = context.since(step);
     const keys = stopKeys(step);
+    const { checks } = context;
+    if (step.mechanical && hunks && checks) {
+      const seen = new Set<Hunk>();
+      const stops = step.code.flatMap((ref, k): Stop[] => {
+        const file = changedFileOf(ref.file, files);
+        if (!file || (since?.length && !since.includes(file.path))) return [];
+        const all = hunks.get(file.path) ?? [];
+        const open = all.filter((h) => claims(ref, h) && !seen.has(h) && checks.has(h) && checks.get(h)!.result !== 'confirmed');
+        for (const h of open) seen.add(h);
+        return open.map((h) => {
+          const place = file.status === 'D' ? { note: 0, line: 1 } : notePlace({}, [h]);
+          const key = mechanicalStopKey(step, file.path, all, h);
+          return { key, step: step.id, entry: k, file: file.path, lines: hunkSpan(h), ...place, since: !!since?.length || undefined, whitespace: h.whitespace, check: checks.get(h) };
+        });
+      });
+      return { step, number: i + 1, stops, reviewed: context.reviewed(step) };
+    }
     const stops = step.code.flatMap((ref, k): Stop[] => {
       const file = changedFileOf(ref.file, files);
       if (!file && !context.present.has(ref.file)) return [];

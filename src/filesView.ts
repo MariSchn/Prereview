@@ -16,6 +16,7 @@ const STATUS: Record<Status, [label: string, color: string]> = {
 
 export type FileItem = FileNode<ChangedFile>;
 
+// The group's path, which stays when its name changes
 const GENERATED = 'Generated and lock files';
 
 export class FilesView implements vscode.TreeDataProvider<TreeNode<ChangedFile>>, vscode.FileDecorationProvider {
@@ -31,13 +32,16 @@ export class FilesView implements vscode.TreeDataProvider<TreeNode<ChangedFile>>
   refresh(): void {
     const review = this.review;
     const files = review ? review.files.filter((f) => !this.hideViewed || review.viewState(f) !== 'viewed') : [];
-    const generated = files.filter((f) => f.generated);
     const covered = review?.coverage();
-    this.inSteps = review ? filesInSteps(review.placedSteps(), review.files, covered && new Set(covered.uncovered.map((u) => u.file.path))) : new Map();
-    this.roots = buildTree(files.filter((f) => !f.generated));
-    // Lock files and generated files go in one group at the end, closed, so they don't get in the way
+    const grouped = (f: ChangedFile) => f.generated || !!covered?.confirmed.has(f.path);
+    const generated = files.filter(grouped);
+    this.inSteps = review ? filesInSteps(review.placedSteps(), review.files, covered && new Set(covered.uncovered.map((u) => u.file.path)), covered?.checked) : new Map();
+    this.roots = buildTree(files.filter((f) => !grouped(f)));
+    // Lock files, generated files and files of mechanical steps whose every change Prereview confirmed go in one group at
+    // the end, closed, so they don't get in the way
     if (generated.length) {
-      this.roots.push({ kind: 'folder', name: GENERATED, path: GENERATED, children: generated.map((file) => ({ kind: 'file', file })) });
+      const name = generated.some((f) => !f.generated) ? 'Confirmed mechanical, generated and lock files' : GENERATED;
+      this.roots.push({ kind: 'folder', name, path: GENERATED, children: generated.map((file) => ({ kind: 'file', file })) });
     }
     this.parents.clear();
     this.nodes.clear();
@@ -72,7 +76,7 @@ export class FilesView implements vscode.TreeDataProvider<TreeNode<ChangedFile>>
       item.id = `folder:${node.path}`;
       if (group) {
         item.description = `${node.children.length}`;
-        item.tooltip = 'Lock files, and files .gitattributes marks as linguist-generated';
+        item.tooltip = 'Lock files, files .gitattributes marks as linguist-generated, and files of mechanical steps whose every change Prereview confirmed';
         item.iconPath = new vscode.ThemeIcon('lock');
       } else {
         item.resourceUri = vscode.Uri.from({ scheme: DECORATION_SCHEME, path: '/' + node.path });

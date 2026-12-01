@@ -421,12 +421,23 @@ export interface Hunk {
   id?: string;
   // Its lines differ only in leading or trailing whitespace, which VS Code's diff doesn't mark by default
   whitespace?: true;
+  // Its removed and added lines, kept only for the files asked for
+  lines?: { removed: string[]; added: string[] };
+  // Its file's header changes the mode, as for a rename that also makes it executable
+  mode?: true;
 }
 
 // The hunks of each changed file, by its path. Options and the environment override configuration that would merge,
 // move, hide or reword hunks, and the base's attributes are used, so the checkout's can't pick a filter for git to
-// run. A file the patch lacks or whose header can't be read is one hunk over all its lines.
-export async function changedHunks(root: string, base: string, target: { ref?: string; dir?: string }, files: ChangedFile[]): Promise<Map<string, Hunk[]>> {
+// run. A file the patch lacks or whose header can't be read is one hunk over all its lines. The hunks of the files in
+// `keep` keep their lines.
+export async function changedHunks(
+  root: string,
+  base: string,
+  target: { ref?: string; dir?: string },
+  files: ChangedFile[],
+  keep = new Set<string>(),
+): Promise<Map<string, Hunk[]>> {
   const cwd = target.dir ?? root;
   const attr = hasAttrSource(await gitVersion()) ? [`--attr-source=${rev(base)}`] : [];
   const range = target.ref ? [rev(base), rev(target.ref)] : [rev(base)];
@@ -442,18 +453,36 @@ export async function changedHunks(root: string, base: string, target: { ref?: s
       const p = patch.get(f.path);
       // A file removed from the index and written again is only a deletion in the patch
       if (!p?.hunks || p.deleted !== (f.status === 'D')) return [f.path, [{ start: f.added ? 1 : 0, added: f.added ?? 0, deleted: f.deleted ?? 0 }]];
-      return [f.path, p.hunks.length ? p.hunks : [{ start: 0, added: 0, deleted: 0 }]];
+      const mode = p.mode ? { mode: true as const } : {};
+      if (!p.hunks.length) return [f.path, [{ start: 0, added: 0, deleted: 0, ...mode }]];
+      return [f.path, p.hunks.map(({ lines, ...h }) => ({ ...h, ...mode, ...(keep.has(f.path) && { lines }) }))];
     }),
   );
+}
+
+// Whether a word occurs as a whole word in the files of a commit or, in a checkout, of its tracked and untracked files,
+// with `base`'s attributes, as for changedHunks; also when git can't tell
+export async function hasWord(root: string, base: string, where: { ref?: string; dir?: string }, word: string): Promise<boolean> {
+  const attr = hasAttrSource(await gitVersion()) ? [`--attr-source=${rev(base)}`] : [];
+  const grep = [...attr, 'grep', '-w', '-q', '-F', '-e', word];
+  const found = (out: Promise<string>) => out.then(() => true, (e: GitError) => e.exitCode !== 1);
+  const { dir } = where;
+  if (!dir) return found(git(root, [...grep, rev(where.ref!), '--']));
+  const run: Git = (args, input, options) => git(dir, args, input, options);
+  // --untracked skips tracked files that match an ignore pattern, so both are asked
+  return withOwnIndex(dir, [], async (index) => {
+    if (index) await unhide(run, index);
+    return (await found(run(grep, undefined, { env: index }))) || found(run([...grep, '--untracked'], undefined, { env: index }));
+  }).catch(() => true);
 }
 
 const HUNK = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
 // The hunks of each file in a patch, by its new path or, if it was deleted, its old one; no hunks for a file with a
 // header that can't be read
-function parsePatch(out: string): Map<string, { deleted: boolean; hunks?: Hunk[] }> {
-  const found = new Map<string, { deleted: boolean; hunks?: Hunk[] }>();
-  let file: { line: string; from?: string; to?: string; deleted: boolean; header: boolean; hunks?: Hunk[] } | undefined;
+function parsePatch(out: string): Map<string, { deleted: boolean; mode?: boolean; hunks?: Hunk[] }> {
+  const found = new Map<string, { deleted: boolean; mode?: boolean; hunks?: Hunk[] }>();
+  let file: { line: string; from?: string; to?: string; deleted: boolean; mode?: boolean; header: boolean; hunks?: Hunk[] } | undefined;
   // The lines of the hunk being read
   let body: { removed: string[]; added: string[] } | undefined;
   const close = () => {
@@ -464,6 +493,7 @@ function parsePatch(out: string): Map<string, { deleted: boolean; hunks?: Hunk[]
     if (!lines || !hunk) return;
     const { removed, added } = lines;
     hunk.id = createHash('sha1').update(JSON.stringify(lines)).digest('hex');
+    hunk.lines = lines;
     if (removed.length && removed.length === added.length && removed.every((l, i) => l.trim() === added[i].trim())) hunk.whitespace = true;
   };
   const finish = () => {
@@ -473,7 +503,7 @@ function parsePatch(out: string): Map<string, { deleted: boolean; hunks?: Hunk[]
     const known = found.get(name);
     // A file that changed type is a deletion and an addition of the same path
     const hunks = known && known.hunks && file.hunks ? [...known.hunks, ...file.hunks] : known ? undefined : file.hunks;
-    found.set(name, { deleted: file.deleted && (known?.deleted ?? true), hunks });
+    found.set(name, { deleted: file.deleted && (known?.deleted ?? true), mode: file.mode || known?.mode, hunks });
   };
   for (const line of out.split('\n')) {
     if (line.startsWith('diff --git ')) {
@@ -498,6 +528,7 @@ function parsePatch(out: string): Map<string, { deleted: boolean; hunks?: Hunk[]
       else if (line.startsWith('rename to ')) file.to ??= unquote(line.slice('rename to '.length));
       else if (line.startsWith('rename from ')) file.from ??= unquote(line.slice('rename from '.length));
       else if (line.startsWith('deleted file mode ')) file.deleted = true;
+      else if (line.startsWith('old mode ') || line.startsWith('new mode ')) file.mode = true;
     }
   }
   finish();
@@ -658,7 +689,7 @@ function remember<T>(cache: Map<string, T>, key: string, value: T): void {
   cache.set(key, value);
 }
 
-async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+export async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
   const results: R[] = [];
   for (let i = 0; i < items.length; i += limit) results.push(...(await Promise.all(items.slice(i, i + limit).map(fn))));
   return results;

@@ -8,6 +8,8 @@ import { ChangedFile, Hunk, git } from '../git';
 import { CodeRef, ReviewData, Step } from '../model';
 import {
   TourContext,
+  checkHunk,
+  checkableRenames,
   completedFiles,
   coverage,
   entryFlag,
@@ -15,10 +17,14 @@ import {
   existingFiles,
   filesInSteps,
   fixRequest,
+  mechanicalNeeds,
   hunkKey,
+  isStopOf,
   notInWalkthrough,
   notePlace,
   readingRank,
+  renameKey,
+  renameable,
   stepChange,
   stepHash,
   stepState,
@@ -308,4 +314,235 @@ test("a visit stays with its entry when the agent rewrites the step, and a stop 
   assert.strictEqual(new Set(tourSteps([entries('s', [{ file: 'a.ts' }, { file: 'a.ts' }])], files, hunks, tour())[0].stops.map((s) => s.key)).size, 2);
   const [only] = tourSteps([entries('w', [{ file: 'b.ts', startLine: 5, endLine: 5 }])], files, hunks, tour())[0].stops;
   assert.strictEqual(only.whitespace, true);
+});
+
+// A hunk with its lines, `added` and `removed` as diffs show them
+const diff = (start: number, removed: string[], added: string[]): Hunk => ({ start, added: added.length, deleted: removed.length, lines: { removed, added } });
+const check = (file: string, hunk: Hunk, renames: Record<string, string> = {}, unchecked: string[] = []) => {
+  const { result, reason } = checkHunk(changed(file), hunk, new Map(Object.entries(renames)), unchecked);
+  return `${result}: ${reason}`;
+};
+const RENAME = { formatPrice: 'formatMoney' };
+
+test('a hunk of a mechanical step is confirmed when it is only the declared renames, in code', () => {
+  assert.strictEqual(check('a.ts', diff(3, ['  return formatPrice(total);'], ['  return formatMoney(total);']), RENAME), 'confirmed: only the declared renames');
+  assert.strictEqual(check('a.tsx', diff(3, ['<p>{formatPrice(x)}</p>'], ['<p>{formatMoney(x)}</p>']), RENAME), 'confirmed: only the declared renames');
+  // A renamed word in element text is text users see
+  assert.strictEqual(check('a.tsx', diff(3, ['<p>Use formatPrice here</p>'], ['<p>Use formatMoney here</p>']), RENAME), 'not confirmed: a rename in element text, which users may see');
+  assert.strictEqual(check('a.tsx', diff(3, ['const f = (x) => formatPrice(x);'], ['const f = (x) => formatMoney(x);']), RENAME), 'confirmed: only the declared renames');
+  // As whole words only
+  assert.strictEqual(check('a.ts', diff(3, ['formatPrices(x)'], ['formatMoneys(x)']), RENAME), 'not confirmed: more than the declared renames');
+  // Code inside a template literal is code, and a string the rename leaves alone is fine
+  assert.strictEqual(check('a.ts', diff(3, ['`${formatPrice(x)} €`'], ['`${formatMoney(x)} €`']), RENAME), 'confirmed: only the declared renames');
+  assert.strictEqual(check('a.ts', diff(3, ['log("formatPrice"); formatPrice(x)'], ['log("formatPrice"); formatMoney(x)']), RENAME), 'confirmed: only the declared renames');
+  // A rename inside a string changes behavior, such as a key
+  assert.strictEqual(check('a.ts', diff(3, ["t('formatPrice')"], ["t('formatMoney')"]), RENAME), 'disproved: renamed inside a string: read it');
+  assert.strictEqual(check('a.json', diff(3, ['  "formatPrice": 1'], ['  "formatMoney": 1']), RENAME), 'disproved: renamed inside a string: read it');
+  assert.strictEqual(check('a.ts', diff(3, ['`price: ${x} formatPrice`'], ['`price: ${x} formatMoney`']), RENAME), 'disproved: renamed inside a string: read it');
+  assert.strictEqual(check('a.ts', diff(3, ['return /formatPrice/.test(s);'], ['return /formatMoney/.test(s);']), RENAME), 'disproved: renamed inside a string: read it');
+  assert.strictEqual(check('a.go', diff(3, ['cmd := `echo ${formatPrice}`'], ['cmd := `echo ${formatMoney}`']), RENAME), 'disproved: renamed inside a string: read it');
+  // Also of a rename Prereview can't check
+  assert.strictEqual(check('a.ts', diff(3, ["t('formatPrice')"], ["t('formatMoney')"]), {}, ['formatPrice']), 'disproved: renamed inside a string: read it');
+  // Prose has no strings
+  assert.strictEqual(check('README.md', diff(3, ["Don't call formatPrice twice."], ["Don't call formatMoney twice."]), RENAME), 'confirmed: only the declared renames');
+});
+
+test("renames Prereview can't check leave a hunk with the old name not confirmed", () => {
+  assert.deepStrictEqual(
+    [['formatPrice', 'formatMoney'], ['false', 'true'], ['10', '100'], ['a.b', 'c'], ['x', 'x'], ['$el', '_el']].map(([from, to]) => renameable(from, to)),
+    [true, false, false, false, false, true],
+  );
+  assert.strictEqual(check('a.ts', diff(3, ['retry = false;'], ['retry = true;']), {}, ['false']), "not confirmed: can't check the rename");
+  assert.strictEqual(check('a.ts', diff(3, ['limit = 10;'], ['limit = 100;']), {}, ['10']), "not confirmed: can't check the rename");
+  assert.strictEqual(check('a.ts', diff(3, ['limit = 10;'], ['limit = 100;'])), 'not confirmed: different code');
+  assert.strictEqual(check('a.ts', diff(3, ['a.b = 1;'], ['c = 1;']), {}, ['a.b']), "not confirmed: can't check the rename");
+  const steps = [{ ...entries('r', [{ file: 'a.ts' }, { file: 'gone.ts' }], true), renames: { formatPrice: 'formatMoney', false: 'true' } }, entries('s', [{ file: 'b.ts' }])];
+  assert.deepStrictEqual(mechanicalNeeds(steps, [changed('a.ts'), changed('b.ts')]), { files: ['a.ts'], renames: [['formatPrice', 'formatMoney']] });
+});
+
+test('a rename is checked only when the new name is new and the old one is gone, at a commit and in a checkout', async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-')));
+  try {
+    const write = (file: string, text: string) => fs.writeFileSync(path.join(root, file), text);
+    await git(root, ['init', '-q', '-b', 'main']);
+    write('a.ts', 'export function formatPrice() {}\nexport function total() {}\nexport function round() {}\nexport function sum() {}\n');
+    write('b.ts', 'export function cents() {}\n');
+    await git(root, ['add', '.']);
+    await git(root, ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'base']);
+    const base = (await git(root, ['rev-parse', 'HEAD'])).trim();
+    // Renamed; total onto cents, which the base has; round kept beside its new name; sum renamed only here
+    write('a.ts', 'export function formatMoney() {}\nexport function cents() {}\nexport function round() {}\nexport function roundUp() {}\n');
+    const renames: [string, string][] = [['formatPrice', 'formatMoney'], ['total', 'cents'], ['round', 'roundUp'], ['sum', 'add']];
+    const found = await checkableRenames(root, base, { dir: root }, renames);
+    assert.deepStrictEqual([...found], [renameKey('formatPrice', 'formatMoney'), renameKey('sum', 'add')]);
+    // The same at a commit
+    await git(root, ['add', '.']);
+    await git(root, ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'rename']);
+    const head = (await git(root, ['rev-parse', 'HEAD'])).trim();
+    assert.deepStrictEqual([...(await checkableRenames(root, base, { ref: head }, renames))], [...found]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('whitespace within lines is confirmed only outside literals and only where the file type never depends on it', () => {
+  const indent = diff(3, ['  a = formatPrice(1);', 'if (x)  y();'], ['    a = formatMoney(1);', 'if (x) y();']);
+  assert.strictEqual(check('a.ts', indent, RENAME), 'confirmed: only the declared renames and whitespace');
+  assert.strictEqual(check('a.go', diff(3, ['\tx := 1'], ['    x := 1'])), 'confirmed: only whitespace');
+  for (const file of ['a.tsx', 'a.py', 'a.yaml', 'Makefile', 'a.md']) {
+    assert.strictEqual(check(file, diff(3, ['  x = 1 '], ['  x = 1'])), 'not confirmed: whitespace, which this type of file can depend on', file);
+  }
+  assert.strictEqual(check('a.ts', diff(3, ['a = "x  y";'], ['a = "x y";'])), 'not confirmed: whitespace inside a string');
+  assert.strictEqual(check('a.ts', diff(3, ['a = `x  ${y}`;'], ['a = `x ${y}`;'])), 'not confirmed: whitespace inside a string');
+  assert.strictEqual(check('a.ts', diff(3, ['re = /a  b/;'], ['re = /a b/;'])), 'not confirmed: whitespace inside a string');
+  // After an operator a / starts a regular expression, after a postfix ++ a division
+  assert.strictEqual(check('a.ts', diff(3, ['s = x + /a  b/.source;'], ['s = x + /a b/.source;'])), 'not confirmed: whitespace inside a string');
+  assert.strictEqual(check('a.ts', diff(3, ['y = i++ /  2;'], ['y = i++ / 2;'])), 'confirmed: only whitespace');
+  assert.strictEqual(check('a.ts', diff(3, ['return /^a b$/.test(s);'], ['return /^a  b$/.test(s);'])), 'not confirmed: whitespace inside a string');
+  assert.strictEqual(check('a.ts', diff(3, ['const f = () => /^a b$/;'], ['const f = () => /^a  b$/;'])), 'not confirmed: whitespace inside a string');
+  // A line that ends inside a literal may have lost track of a string
+  for (const [file, removed, added] of [
+    ['a.ts', ['const  s = `a', 'x  y`;'], ['const s = `a', 'x y`;']],
+    ['a.go', ['s  := `a', 'x  y`'], ['s := `a', 'x y`']],
+    ['a.ts', ["return'a  b';"], ["return'a b';"]],
+    ['a.rs', ['let s = r#"a "  b"#;'], ['let s = r#"a " b"#;']],
+    ['a.rs', [`let s: &'static str = "it's  fine";`], [`let s: &'static str = "it's fine";`]],
+  ] as const) {
+    assert.strictEqual(check(file, diff(3, [...removed], [...added])), 'not confirmed: whitespace inside a string', removed[0]);
+  }
+  // Only ASCII whitespace separates tokens: JavaScript ends a line at U+2028, and CSS keeps a non-breaking space in a name
+  assert.strictEqual(check('a.ts', diff(3, ['  return x + 1;'], ['  return x + 1;'])), 'not confirmed: different code');
+  assert.strictEqual(check('a.css', diff(3, ['.a .b {}'], ['.a .b {}'])), 'not confirmed: different code');
+  // Whitespace in a comment, or around a division, is outside literals
+  assert.strictEqual(check('a.ts', diff(3, ['x = a  / b; // it  is'], ['x = a / b; // it is'])), 'confirmed: only whitespace');
+  // Splitting or joining tokens is more than whitespace
+  assert.strictEqual(check('a.ts', diff(3, ['f(a,b)'], ['f(a, b)'])), 'not confirmed: different code');
+});
+
+test('a changed line break and a hunk with only added or removed lines are not confirmed', () => {
+  assert.strictEqual(check('a.ts', diff(3, ['return x + 1;'], ['return', 'x + 1;'])), 'not confirmed: a changed line break');
+  // Only the line break at the end of the file differs
+  assert.strictEqual(check('a.ts', diff(3, ['x'], ['x'])), 'not confirmed: a changed line break');
+  assert.strictEqual(check('a.ts', diff(3, [], ['a();', 'b();'])), 'not confirmed: only added lines, possibly moved code');
+  assert.strictEqual(check('a.ts', diff(3, ['a();'], [])), 'not confirmed: only removed lines, possibly moved code');
+  // A moved file whose import paths changed
+  const moved: ChangedFile = { path: 'src/b/x.ts', oldPath: 'src/x.ts', status: 'R', added: 1, deleted: 1 };
+  assert.strictEqual(checkHunk(moved, diff(1, ["import { y } from './y';"], ["import { y } from '../y';"]), new Map(), []).reason, 'different code');
+});
+
+test('of hunks without lines, only a file moved unchanged is confirmed', () => {
+  const none: Hunk = { start: 0, added: 0, deleted: 0 };
+  const file = (f: Partial<ChangedFile>): ChangedFile => ({ path: 'b.ts', oldPath: 'a.ts', status: 'R', added: 0, deleted: 0, ...f });
+  const reason = (f: ChangedFile, h: Hunk) => checkHunk(f, h, new Map(), []);
+  assert.deepStrictEqual(reason(file({}), none), { result: 'confirmed', reason: 'moved unchanged' });
+  // A rename that changes the mode, a binary file and a mode change
+  assert.strictEqual(reason(file({}), { ...none, mode: true }).result, 'not confirmed');
+  assert.strictEqual(reason(file({ added: undefined, deleted: undefined }), none).result, 'not confirmed');
+  assert.strictEqual(reason(file({ status: 'M', oldPath: 'b.ts' }), { ...none, mode: true }).result, 'not confirmed');
+});
+
+test("in the example, receipt.ts:18 isn't confirmed and the other files of the rename are, so they are skimmed", () => {
+  const files = ['src/utils/money.ts', 'src/ui/CartView.tsx', 'src/ui/OrderSummary.tsx', 'src/emails/receipt.ts', 'src/cart.ts'].map((p) => changed(p));
+  const renamed = (start: number, line: string) => diff(start, [line], [line.replace('formatPrice', 'formatMoney')]);
+  const hunks = new Map([
+    ['src/utils/money.ts', [renamed(4, 'export function formatPrice(cents: number): string {')]],
+    ['src/ui/CartView.tsx', [renamed(12, '<span>{formatPrice(total)}</span>')]],
+    ['src/ui/OrderSummary.tsx', [renamed(30, '<td>{formatPrice(line.total)}</td>')]],
+    ['src/emails/receipt.ts', [diff(18, ['  return `${formatPrice(total)} €`;'], ['  return `${formatMoney(total)}`;'])]],
+    ['src/cart.ts', [renamed(3, "import { formatPrice } from './utils/money';"), lines(40, 50, 8)]],
+  ]);
+  const rename = { ...entries('rename', ['src/utils/money.ts', 'src/ui/CartView.tsx', 'src/ui/OrderSummary.tsx', 'src/emails/receipt.ts', 'src/cart.ts:3'].map((c) => {
+    const [file, line] = c.split(':');
+    return line ? { file, startLine: Number(line), endLine: Number(line) } : { file };
+  }), true), renames: RENAME };
+  const list = [entries('cart', [{ file: 'src/cart.ts', startLine: 40, endLine: 96 }]), rename];
+  const result = coverage(list, files, hunks, new Set([renameKey('formatPrice', 'formatMoney')]));
+  assert.deepStrictEqual(
+    result.steps[1].checks.map((c) => [c.file, c.check.result, c.check.reason]),
+    [
+      ['src/utils/money.ts', 'confirmed', 'only the declared renames'],
+      ['src/ui/CartView.tsx', 'confirmed', 'only the declared renames'],
+      ['src/ui/OrderSummary.tsx', 'confirmed', 'only the declared renames'],
+      ['src/emails/receipt.ts', 'not confirmed', 'more than the declared renames'],
+      ['src/cart.ts', 'confirmed', 'only the declared renames'],
+    ],
+  );
+  // cart.ts has changes a step that isn't mechanical claims, so it is read
+  assert.deepStrictEqual([...result.confirmed], ['src/utils/money.ts', 'src/ui/CartView.tsx', 'src/ui/OrderSummary.tsx']);
+  assert.deepStrictEqual([result.read, result.skim], [58 + 2, 8]);
+  const found = filesInSteps(list, files, new Set(), result.checked);
+  assert.deepStrictEqual(files.map((f) => found.get(f.path)?.label), ['mechanical, confirmed', 'mechanical, confirmed', 'mechanical, confirmed', 'mechanical, not confirmed', undefined]);
+  // Without the rename checked, nothing is skimmed
+  assert.deepStrictEqual([coverage(list, files, hunks, new Set()).skim, coverage(list, files, hunks).skim], [0, 0]);
+});
+
+test('a mechanical step tours only the changes Prereview could not confirm, and none another step also claims', () => {
+  const files = [changed('a.ts'), changed('b.ts'), changed('c.ts')];
+  const bad = diff(9, ["t('formatPrice')"], ["t('formatMoney')"]);
+  const hunks = new Map([
+    ['a.ts', [diff(1, ['formatPrice()'], ['formatMoney()']), bad]],
+    ['b.ts', [diff(5, ['x = formatPrice'], ['x = formatMoney + 1'])]],
+    ['c.ts', [diff(2, ['old()'], ['formatMoney()'])]],
+  ]);
+  const rename = { ...entries('rename', [{ file: 'a.ts' }, { file: 'b.ts' }, { file: 'c.ts' }], true), renames: RENAME };
+  const list = [rename, entries('c', [{ file: 'c.ts' }])];
+  const covered = coverage(list, files, hunks, new Set([renameKey('formatPrice', 'formatMoney')]));
+  assert.strictEqual(covered.checks.has(hunks.get('c.ts')![0]), false);
+  assert.deepStrictEqual(covered.uncovered, []);
+  const plan = tourSteps(list, files, hunks, tour({ checks: covered.checks }));
+  const mechanical = plan.find((t) => t.step?.id === 'rename')!;
+  assert.deepStrictEqual(
+    mechanical.stops.map((s) => [s.file, s.line, s.entry, s.check?.result]),
+    [
+      ['a.ts', 9, 0, 'disproved'],
+      ['b.ts', 5, 1, 'not confirmed'],
+    ],
+  );
+  assert.ok(mechanical.stops.every((s) => isStopOf(rename, s.key)));
+  // Once every change is confirmed, the step has no stops
+  const fine = new Map([...hunks, ['a.ts', [hunks.get('a.ts')![0]]], ['b.ts', [diff(5, ['x = formatPrice'], ['x = formatMoney'])]]]);
+  const all = coverage(list, files, fine, new Set([renameKey('formatPrice', 'formatMoney')]));
+  assert.deepStrictEqual(tourSteps(list, files, fine, tour({ checks: all.checks })).find((t) => t.step?.id === 'rename')!.stops, []);
+  // c.ts has a change the other step claims, so it isn't confirmed as a file
+  assert.deepStrictEqual([...all.confirmed], ['a.ts', 'b.ts']);
+});
+
+test("a rename where Prereview can't tell strings from code is not confirmed, never disproved", () => {
+  const unsure = "not confirmed: can't tell whether it renames inside a string";
+  const rename = (file: string, line: string) => check(file, diff(3, [line], [line.replace('formatPrice', 'formatMoney')]), RENAME);
+  // Other languages' strings, with interpolation or // as floor division
+  assert.strictEqual(rename('a.py', 'x = cents // 100; key = "formatPrice"'), unsure);
+  assert.strictEqual(rename('a.py', 'print(f"{formatPrice(x)}")'), unsure);
+  assert.strictEqual(rename('a.cs', 'var s = $"{formatPrice(x)}";'), unsure);
+  assert.strictEqual(rename('a.kt', 'val s = "${formatPrice(x)}"'), unsure);
+  // A quote that doesn't close on its line, as for a Rust lifetime or a template literal that goes on
+  assert.strictEqual(rename('a.rs', 'fn show(s: &\'static str) -> String { formatPrice(s) }'), unsure);
+  assert.strictEqual(rename('a.ts', 'const s = `total: ${x} formatPrice'), unsure);
+  // An apostrophe isn't a quote
+  assert.strictEqual(rename('a.ts', " * Formats the order's total with formatPrice."), 'confirmed: only the declared renames');
+  assert.strictEqual(rename('a.py', "# Don't call formatPrice here"), 'confirmed: only the declared renames');
+  assert.strictEqual(rename('a.tsx', "<p>Don't pay {formatPrice(x)}</p>"), 'confirmed: only the declared renames');
+  assert.strictEqual(rename('a.tsx', "<p>Don't</p> {t('formatPrice')}"), 'disproved: renamed inside a string: read it');
+  // A file whose mode changed
+  assert.strictEqual(check('a.ts', { ...diff(3, ['formatPrice()'], ['formatMoney()']), mode: true }, RENAME), 'not confirmed: a changed mode');
+});
+
+test('a change Prereview confirmed holds no file up, so a file a mechanical step shares completes with the other step', () => {
+  const files = [changed('money.ts'), changed('cart.ts')];
+  const renamed = (start: number, line: string) => diff(start, [line], [line.replace('formatPrice', 'formatMoney')]);
+  const hunks = new Map([
+    ['money.ts', [renamed(4, 'export function formatPrice() {')]],
+    ['cart.ts', [renamed(3, "import { formatPrice } from './money';"), lines(40, 8)]],
+  ]);
+  const rename = { ...entries('rename', [{ file: 'money.ts' }, { file: 'cart.ts', startLine: 3, endLine: 3 }], true), renames: RENAME };
+  const list = [entries('cart', [{ file: 'cart.ts', startLine: 40, endLine: 47 }]), rename];
+  const { checks } = coverage(list, files, hunks, new Set([renameKey('formatPrice', 'formatMoney')]));
+  const done = (reviewed: string[], hunks: Map<string, Hunk[]>) =>
+    completedFiles(list, (s) => reviewed.includes(s.id), files, hunks, (_, h) => checks.get(h)?.result === 'confirmed').map((f) => f.path);
+  assert.deepStrictEqual(done([], hunks), ['money.ts']);
+  assert.deepStrictEqual(done(['cart'], hunks), ['money.ts', 'cart.ts']);
+  // A change of the rename left to read waits for it
+  const open = new Map([...hunks, ['cart.ts', [diff(3, ['a'], ['b']), lines(40, 8)]]]);
+  assert.deepStrictEqual(done(['cart'], open), ['money.ts']);
+  assert.deepStrictEqual(done(['cart', 'rename'], open), ['money.ts', 'cart.ts']);
 });

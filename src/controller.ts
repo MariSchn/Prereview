@@ -395,7 +395,7 @@ export class Controller implements vscode.Disposable {
     const at = currentStop(plan, review.tour);
     if (at && !at.step.reviewed) return this.openStop(at.step.stops[at.index], beside);
     const next = plan.find((t) => !t.reviewed && t.stops.length);
-    if (!next) return void vscode.window.showInformationMessage("That's the whole walkthrough.");
+    if (!next) return void vscode.window.showInformationMessage(wholeWalkthrough(review));
     await this.openStop(firstStop(next, review.tour.visited), beside);
   }
 
@@ -456,7 +456,7 @@ export class Controller implements vscode.Disposable {
     const plan = await review.tourSteps();
     const i = plan.findIndex((t) => t.step?.id === from.step?.id);
     const next = [...plan.slice(i + 1), ...plan.slice(0, i + 1)].find((t) => !t.reviewed && t.stops.length);
-    if (!next) return void vscode.window.showInformationMessage("That's the whole walkthrough.");
+    if (!next) return void vscode.window.showInformationMessage(wholeWalkthrough(review));
     await this.openStop(firstStop(next, review.tour.visited));
   }
 
@@ -825,6 +825,14 @@ function statusText(counts: Record<ThreadStatus, number>): string {
   if (counts.awaitingAgent) return `$(comment-discussion) ${counts.awaitingAgent} awaiting agent`;
   if (counts.resolved) return '$(pass) All threads resolved';
   return '$(comment-discussion) Review';
+}
+
+// The end of the tour, with the files of mechanical steps Prereview confirmed that are left to skim
+function wholeWalkthrough(review: Review): string {
+  const confirmed = review.coverage()?.confirmed;
+  const left = review.files.filter((f) => confirmed?.has(f.path) && review.viewState(f) !== 'viewed').length;
+  if (!left) return "That's the whole walkthrough.";
+  return `That's the whole walkthrough. ${left} confirmed mechanical file${left === 1 ? ' is' : 's are'} left to skim in Changed Files.`;
 }
 
 // Where to start in a step: its first stop not visited, or its first

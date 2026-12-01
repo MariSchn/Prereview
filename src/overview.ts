@@ -20,7 +20,23 @@ import {
   withoutSuggestion,
 } from './model';
 import { Position, Review } from './review';
-import { currentStop, entryFlag, filesInSteps, fixRequest, hunkSpan, notInWalkthrough, stepFiles, stopKeys, steps, threadInStep, walkthroughState } from './walkthrough';
+import {
+  currentStop,
+  entryFlag,
+  filesInSteps,
+  fixRequest,
+  hunkSpan,
+  mechanicalStopKey,
+  notInWalkthrough,
+  stepFiles,
+  stopKeys,
+  steps,
+  threadInStep,
+  walkthroughState,
+} from './walkthrough';
+
+// Lines of each side a change of a mechanical step shows in the card
+const MINI_DIFF = 12;
 
 interface CommentView {
   id: string;
@@ -434,7 +450,7 @@ export class Overview implements vscode.Disposable {
       state,
       unreadable: (review.data.walkthrough as Walkthrough).unreadable,
       budget: covered
-        ? `Read ${covered.read} line${covered.read === 1 ? '' : 's'}${covered.generated ? ` · ${covered.generated} generated` : ''}`
+        ? `Read ${covered.read} line${covered.read === 1 ? '' : 's'}${covered.skim ? ` · Skim ${covered.skim}, confirmed` : ''}${covered.generated ? ` · ${covered.generated} generated` : ''}`
         : review.coverageError && `Prereview can't work out which changes the steps cover: ${review.coverageError}`,
       progress: review.progress(),
       tour: {
@@ -453,6 +469,10 @@ export class Overview implements vscode.Disposable {
           const threads = review.data.threads.filter((t) => threadInStep(s, t, review.position(t), files));
           const flags = s.code.map((c) => entryFlag(c, files, present));
           const keys = stopKeys(s);
+          // A mechanical step's stops are its changes Prereview couldn't confirm, so an entry opens its first
+          const stops = plan.find((t) => t.step?.id === s.id)?.stops ?? [];
+          const checked = sizes?.checks ?? [];
+          const shown = checked.filter((c) => c.check.diff);
           return {
             id: s.id,
             number: i + 1,
@@ -460,6 +480,28 @@ export class Overview implements vscode.Disposable {
             body: s.body ? await this.markdown(s.body) : undefined,
             attention: s.attention ? await this.markdown(s.attention) : undefined,
             mechanical: !!s.mechanical,
+            // What Prereview made of the changes only mechanical steps claim: the ones it lists as diffs, and how many others it couldn't confirm
+            checked: checked.length
+              ? {
+                  confirmed: checked.filter((c) => c.check.result === 'confirmed').length,
+                  total: checked.length,
+                  others: checked.filter((c) => c.check.result !== 'confirmed' && !shown.includes(c)).length,
+                  shown: shown.map(({ file, hunk, check }) => {
+                    const at = hunkSpan(hunk);
+                    const lines = hunk.lines ?? { removed: [], added: [] };
+                    return {
+                      key: mechanicalStopKey(s, file, review.hunks?.get(file) ?? [], hunk),
+                      path: file,
+                      line: at?.start,
+                      lines: at && span(at, '–'),
+                      text: `${check.result === 'disproved' ? 'Disproved' : 'Not confirmed'}: ${check.reason}`,
+                      removed: lines.removed.slice(0, MINI_DIFF),
+                      added: lines.added.slice(0, MINI_DIFF),
+                      more: Math.max(lines.removed.length - MINI_DIFF, 0) + Math.max(lines.added.length - MINI_DIFF, 0),
+                    };
+                  }),
+                }
+              : undefined,
             files: new Set(s.code.map((c) => c.file)).size,
             unreadable: s.unreadable,
             state: states[i],
@@ -478,8 +520,8 @@ export class Overview implements vscode.Disposable {
             code: s.code.map((c, k) => {
               const claims = sizes?.claims[k] ?? 0;
               return {
-                key: keys[k],
-                current: current?.key === keys[k],
+                key: stops.find((stop) => stop.entry === k)?.key ?? keys[k],
+                current: current?.step === s.id && current.entry === k,
                 // A renamed file named by its old path shows and opens at its new one
                 file: files.find((f) => f.oldPath === c.file && f.path !== c.file && !files.some((g) => g.path === c.file))?.path ?? c.file,
                 line: c.startLine,

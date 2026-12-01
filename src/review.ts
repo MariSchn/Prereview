@@ -45,6 +45,7 @@ import {
   Stop,
   TourStep,
   changedFileOf,
+  checkableRenames,
   completedFiles,
   coverage,
   entryLines,
@@ -52,6 +53,7 @@ import {
   followedRecord,
   hunkKey,
   isStopOf,
+  mechanicalNeeds,
   readingRank,
   stepChange,
   stepFiles,
@@ -282,7 +284,10 @@ export class Review implements vscode.Disposable {
   // What the hunks were worked out for, and a count of the times that changed
   private hunksFor?: string;
   private hunksVersion = 0;
-  private covered?: { steps: Step[]; files: ChangedFile[]; hunks: Map<string, Hunk[]>; coverage: Coverage };
+  // What checking the mechanical steps took when the hunks were worked out, and the declared renames it can check
+  private mechanicalFor?: string;
+  private renamable = new Set<string>();
+  private covered?: { steps: Step[]; files: ChangedFile[]; hunks: Map<string, Hunk[]>; renamable: Set<string>; coverage: Coverage };
   // The steps the reviewer marked reviewed, by id
   private marks: Record<string, StepMark>;
   // The steps of `data` with their entries on the lines their code is on now, and by step id, the files where code
@@ -666,8 +671,9 @@ export class Review implements vscode.Disposable {
     const { files, hunks } = this;
     if (!hunks) return undefined;
     const list = this.placedSteps();
-    if (this.covered?.steps !== list || this.covered.files !== files || this.covered.hunks !== hunks) {
-      this.covered = { steps: list, files, hunks, coverage: coverage(list, files, hunks) };
+    const { renamable } = this;
+    if (this.covered?.steps !== list || this.covered.files !== files || this.covered.hunks !== hunks || this.covered.renamable !== renamable) {
+      this.covered = { steps: list, files, hunks, renamable, coverage: coverage(list, files, hunks, renamable) };
     }
     return this.covered.coverage;
   }
@@ -780,14 +786,22 @@ export class Review implements vscode.Disposable {
     });
   }
 
-  // Of these files, the ones not yet viewed that every step naming them is reviewed for, with each hunk no step claims visited
+  // Of these files, the ones not yet viewed that every step naming them is reviewed for, with each hunk no step claims
+  // visited, apart from those Prereview confirmed every change of, which are left to skim in their group
   completed(files: ChangedFile[]): ChangedFile[] {
     const { hunks } = this;
-    if (!hunks) return [];
+    const covered = this.coverage();
+    if (!hunks || !covered) return [];
     const visited = new Set(this.tourState.visited);
     const list = this.placedSteps();
-    const done = completedFiles(list, (s) => this.stepState(s) === 'reviewed', files, hunks, (file, h) => visited.has(hunkKey(file, hunks.get(file)!, h)));
-    return done.filter((f) => this.viewState(f) !== 'viewed');
+    const done = completedFiles(
+      list,
+      (s) => this.stepState(s) === 'reviewed',
+      files,
+      hunks,
+      (file, h) => visited.has(hunkKey(file, hunks.get(file)!, h)) || covered.checks.get(h)?.result === 'confirmed',
+    );
+    return done.filter((f) => this.viewState(f) !== 'viewed' && !covered.confirmed.has(f.path));
   }
 
   private async saveMarks(marks: Record<string, StepMark>): Promise<void> {
@@ -816,6 +830,7 @@ export class Review implements vscode.Disposable {
       present,
       visited,
       reviewed: (s) => this.stepState(s) === 'reviewed',
+      checks: this.coverage()?.checks,
       since: (s) => {
         const files = this.sinceReviewed(s);
         return files.length ? files.map((f) => f.path) : undefined;
@@ -1134,20 +1149,26 @@ export class Review implements vscode.Disposable {
     await this.loadHunks(walkthrough);
   }
 
-  // Works out the hunks while the walkthrough has steps, unless no file, mode, version or merge-base changed. A failure
-  // leaves the rest of the review as it is.
+  // Works out the hunks while the walkthrough has steps, with the lines of those mechanical steps claim and the renames
+  // Prereview can check, unless no file, mode, version, merge-base or mechanical step's files or renames changed. A
+  // failure leaves the rest of the review as it is.
   private async loadHunks(walkthrough: boolean): Promise<void> {
+    const needs = mechanicalNeeds(steps(this.data), this.files);
+    this.mechanicalFor = JSON.stringify(needs);
     const key = walkthrough
-      ? JSON.stringify([this.baseSha, this.targetSha, this.targetDir, this.files.map((f) => [f.path, f.oldPath, f.status, f.mode, this.blobs.get(f.path) ?? f.blob])])
+      ? JSON.stringify([this.baseSha, this.targetSha, this.targetDir, this.files.map((f) => [f.path, f.oldPath, f.status, f.mode, this.blobs.get(f.path) ?? f.blob]), needs])
       : undefined;
     // After an error, git is asked again
     if (key === this.hunksFor && !this.coverageError) return;
     // The last hunks stay until these replace them, so the views keep showing coverage while git runs
     let hunks: Map<string, Hunk[]> | undefined;
+    let renamable = new Set<string>();
     let error: string | undefined;
     if (key) {
+      const target = { ref: this.targetDir ? undefined : this.targetSha, dir: this.targetDir };
       try {
-        hunks = await changedHunks(this.root, this.baseSha, { ref: this.targetDir ? undefined : this.targetSha, dir: this.targetDir }, this.files);
+        hunks = await changedHunks(this.root, this.baseSha, target, this.files, new Set(needs.files));
+        renamable = await checkableRenames(this.root, this.baseSha, target, needs.renames);
       } catch (e) {
         error = (e as Error).message;
       }
@@ -1155,13 +1176,15 @@ export class Review implements vscode.Disposable {
     if (key !== this.hunksFor) this.hunksVersion++;
     this.hunksFor = key;
     this.hunks = hunks;
+    this.renamable = renamable;
     this.coverageError = error;
   }
 
   // Steps read from a write to the review file alone get their hunks from a full refresh, which isn't awaited, as this
-  // runs in the queue the refresh joins
+  // runs in the queue the refresh joins. So do mechanical steps that name other files or declare other renames.
   private coverSteps(): void {
-    if (steps(this.data).length && !this.hunks && !this.coverageError) void this.queueRefresh();
+    const list = steps(this.data);
+    if (list.length && ((!this.hunks && !this.coverageError) || JSON.stringify(mechanicalNeeds(list, this.files)) !== this.mechanicalFor)) void this.queueRefresh();
   }
 
   private read(text: string): void {

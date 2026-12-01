@@ -869,6 +869,32 @@ test('while git works the hunks out again, the views keep the last ones and hear
   }
 });
 
+test('a mechanical step written into the file is checked, naming another file or rename checks again, and its mark leaves confirmed files', async () => {
+  const r = await repo({ 'a.ts': lines('formatPrice(1);', 'other();'), 'b.ts': lines('formatPrice(2);') });
+  try {
+    r.write('a.ts', lines('formatMoney(1);', 'other();'));
+    r.write('b.ts', lines('formatMoney(2);', 'more();'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    const rename = { id: 'rename', title: 'Rename', mechanical: true, renames: { formatPrice: 'formatMoney' }, code: ['a.ts'] };
+    agentWrites(review, (data) => (data.walkthrough = { steps: [rename, { id: 'b', title: 'B', code: ['b.ts'] }] }));
+    await until(() => !!review.coverage());
+    assert.deepStrictEqual([...review.coverage()!.confirmed], ['a.ts']);
+    assert.strictEqual(review.hunks!.get('b.ts')![0].lines, undefined);
+    agentWrites(review, (data) => (data.walkthrough = { steps: [{ ...rename, code: ['a.ts', 'b.ts'] }] }));
+    await until(() => !!review.hunks?.get('b.ts')![0].lines);
+    assert.deepStrictEqual([...review.coverage()!.checked], [['a.ts', 'confirmed'], ['b.ts', 'not confirmed']]);
+    // Marking the step reviewed leaves the file Prereview confirmed to skim in its group
+    await review.setStepReviewed(steps(review.data)[0], true);
+    assert.deepStrictEqual(review.files.filter((f) => review.viewState(f) === 'viewed').map((f) => f.path), ['b.ts']);
+    // A rename onto a name the base has can't be checked
+    agentWrites(review, (data) => (data.walkthrough.steps[0].renames = { formatPrice: 'other' }));
+    await until(() => review.coverage()?.checked.get('a.ts') === 'not confirmed');
+    review.dispose();
+  } finally {
+    r.cleanup();
+  }
+});
+
 test('a change of mode alone works the hunks out again', { skip: process.platform === 'win32' }, async () => {
   const r = await repo({ 'old.sh': lines('echo') });
   try {
