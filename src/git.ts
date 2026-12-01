@@ -67,6 +67,17 @@ export function defaultBase(refs: string[]): string | undefined {
   return ['main', 'master', 'origin/main', 'origin/master'].find((b) => refs.includes(b));
 }
 
+// The checked-out submodules of a repository, nested ones too, as paths relative to it
+export async function submodules(root: string): Promise<string[]> {
+  const out = await git(root, ['submodule', 'foreach', '--quiet', '--recursive', 'printf "%s\\0" "$displaypath"']);
+  return out.split('\0').filter(Boolean);
+}
+
+// The folder git keeps a repository in, shared by all its worktrees
+export async function commonDir(dir: string): Promise<string> {
+  return fs.realpath(path.resolve(dir, (await git(dir, ['rev-parse', '--git-common-dir'])).trim()));
+}
+
 export interface Worktree {
   dir: string;
   branch?: string;
@@ -79,7 +90,13 @@ export async function worktrees(root: string): Promise<Map<string, string>> {
 
 // Every worktree of the repository, the main one first, with the branch checked out in it
 export async function worktreeList(root: string): Promise<Worktree[]> {
-  return parseWorktreeList(await git(root, ['worktree', 'list', '--porcelain']));
+  const list = parseWorktreeList(await git(root, ['worktree', 'list', '--porcelain']));
+  // A submodule's main worktree is listed as its git dir, inside the repository's .git/modules
+  const main = list[0];
+  if (main && !(await fs.stat(path.join(main.dir, '.git')).catch(() => undefined))) {
+    main.dir = (await git(main.dir, ['rev-parse', '--show-toplevel']).catch(() => main.dir)).trim();
+  }
+  return list;
 }
 
 export function parseWorktreeList(out: string): Worktree[] {
