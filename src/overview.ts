@@ -251,11 +251,11 @@ export class Overview implements vscode.Disposable {
         const step = steps(review.data).find((s) => s.id === message.id);
         const change = step && review.stepChange(step);
         if (!step || change?.kind !== 'stale') return;
-        const resources = review.changedSinceHandoff().flatMap((f) => {
-          const uris = change.files.includes(f.path) && review.sinceHandoffUris(f);
-          return uris ? [[uris[1], ...uris]] : [];
+        const resources = change.files.map((file) => {
+          const uris = review.sinceDescribedUris(step, file);
+          return [uris[1], ...uris];
         });
-        if (resources.length) await vscode.commands.executeCommand('vscode.changes', `Since hand-off: ${step.title}`, resources);
+        await vscode.commands.executeCommand('vscode.changes', `Since described: ${step.title}`, resources);
         return;
       }
       case 'edit':
@@ -387,7 +387,11 @@ export class Overview implements vscode.Disposable {
       handoff: review.handedOff && {
         at: review.handedOff,
         changed: changedSinceHandoff.length,
-        steps: stepList.filter((s) => stepFiles(s, changedSinceHandoff).length).length,
+        // Steps flagged for code in a file that changed since then
+        steps: stepList.filter((s) => {
+          const change = review.stepChange(s);
+          return change?.kind === 'stale' && change.files.some((file) => changedSinceHandoff.some((f) => f.path === file));
+        }).length,
       },
       threads,
     };
@@ -395,7 +399,7 @@ export class Overview implements vscode.Disposable {
 
   private async walkthrough(review: Review) {
     const state = walkthroughState(review.data);
-    const list = steps(review.data);
+    const list = review.placedSteps();
     if (state !== 'steps') return { state, asked: !!review.data.walkthrough };
     const { files } = review;
     const present = await review.filesAt(list.flatMap((s) => s.code.map((c) => c.file)).filter((file) => !files.some((f) => f.path === file)));
@@ -481,7 +485,7 @@ export class Overview implements vscode.Disposable {
                 line: c.startLine,
                 lines: c.startLine === undefined ? undefined : c.startLine === c.endLine ? `${c.startLine}` : `${c.startLine}–${c.endLine}`,
                 note: c.note,
-                flag: flags[k] ?? (sizes && !claims ? 'points at unchanged lines' : undefined),
+                flag: flags[k] ?? (c.lost ? 'all its lines changed' : sizes && !claims ? 'points at unchanged lines' : undefined),
                 claims: claims > 1 ? `${c.startLine === undefined ? 'all ' : ''}${claims} changes` : undefined,
               };
             }),

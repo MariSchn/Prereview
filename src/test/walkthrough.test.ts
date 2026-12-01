@@ -11,6 +11,7 @@ import {
   completedFiles,
   coverage,
   entryFlag,
+  entryLines,
   existingFiles,
   filesInSteps,
   fixRequest,
@@ -26,6 +27,7 @@ import {
   tourSteps,
   unsafeNames,
   walkthroughState,
+  writtenEntries,
 } from '../walkthrough';
 
 const step = (id: string, files: string[], mechanical?: boolean): Step => ({ id, title: id, mechanical, code: files.map((file) => ({ file })) });
@@ -130,16 +132,16 @@ test('steps add up the hunks they claim, a hunk two steps claim counts once in t
   assert.deepStrictEqual([result.read, result.uncovered], [422, []]);
 });
 
-test('a step is stale when a file it names changed since the hand-off and the agent left it as it was', () => {
+test('a step is stale when code under its entries changed since its record and the agent left it as it was', () => {
   const step = entries('cart', [{ file: 'src/cart.ts', startLine: 4, endLine: 9, note: 'total()' }, { file: 'test/cart.test.ts' }]);
-  const kept = { cart: { hash: stepHash(step), title: 'cart' } };
-  assert.strictEqual(stepChange(step, kept, []), undefined);
-  assert.deepStrictEqual(stepChange(step, kept, [changed('src/cart.ts'), changed('other.ts')]), { kind: 'stale', files: ['src/cart.ts'] });
+  const record = { hash: stepHash(step), title: 'cart', written: writtenEntries(step), lines: entryLines(step), blobs: {} };
+  assert.strictEqual(stepChange(step, record, []), undefined);
+  assert.deepStrictEqual(stepChange(step, record, ['src/cart.ts']), { kind: 'stale', files: ['src/cart.ts'] });
   // New line numbers alone don't change what the step says
   const moved = { ...step, code: [{ ...step.code[0], startLine: 6, endLine: 11 }, step.code[1]] };
-  assert.deepStrictEqual(stepChange(moved, kept, [changed('src/cart.ts')]), { kind: 'stale', files: ['src/cart.ts'] });
-  assert.deepStrictEqual(stepChange({ ...step, body: 'Rewritten' }, kept, [changed('src/cart.ts')]), { kind: 'rewritten' });
-  assert.strictEqual(stepChange(entries('new', [{ file: 'src/cart.ts' }]), kept, [changed('src/cart.ts')]), undefined);
+  assert.deepStrictEqual(stepChange(moved, record, ['src/cart.ts']), { kind: 'stale', files: ['src/cart.ts'] });
+  assert.deepStrictEqual(stepChange({ ...step, body: 'Rewritten' }, record, ['src/cart.ts']), { kind: 'rewritten' });
+  assert.strictEqual(stepChange(entries('new', [{ file: 'src/cart.ts' }]), undefined, ['src/cart.ts']), undefined);
   // A title Prereview filled in moves with the step's place without making it rewritten
   const untitled = { ...step, title: 'Step 2', untitled: true };
   assert.strictEqual(stepHash({ ...untitled, title: 'Step 3' }), stepHash(untitled));
@@ -253,15 +255,15 @@ test('changes no step claims with the same content in one file are stops of thei
 test("a step is reviewed when its files are viewed or its mark matches, and changed since reviewed once it doesn't", () => {
   const s = entries('s', [{ file: 'a.ts', note: 'n' }]);
   const files = [changed('a.ts')];
-  const blob = () => 'b1';
+  const same = () => false;
   const mark = { hash: stepHash(s), blobs: { 'a.ts': 'b1' } };
-  assert.strictEqual(stepState(s, files, undefined, blob, () => true), 'reviewed');
-  assert.strictEqual(stepState(s, files, undefined, blob, () => false), 'unreviewed');
-  assert.strictEqual(stepState(s, files, mark, blob, () => false), 'reviewed');
-  assert.strictEqual(stepState(s, files, mark, () => 'b2', () => false), 'changed');
-  assert.strictEqual(stepState({ ...s, body: 'rewritten' }, files, mark, blob, () => false), 'changed');
+  assert.strictEqual(stepState(s, files, undefined, same, () => true), 'reviewed');
+  assert.strictEqual(stepState(s, files, undefined, same, () => false), 'unreviewed');
+  assert.strictEqual(stepState(s, files, mark, same, () => false), 'reviewed');
+  assert.strictEqual(stepState(s, files, mark, () => true, () => false), 'changed');
+  assert.strictEqual(stepState({ ...s, body: 'rewritten' }, files, mark, same, () => false), 'changed');
   // New line numbers alone don't count
-  assert.strictEqual(stepState(entries('s', [{ file: 'a.ts', startLine: 3, endLine: 4, note: 'n' }]), files, mark, blob, () => false), 'reviewed');
+  assert.strictEqual(stepState(entries('s', [{ file: 'a.ts', startLine: 3, endLine: 4, note: 'n' }]), files, mark, same, () => false), 'reviewed');
 });
 
 test('a file is complete once a reviewed step claims each of its hunks, or no step does and the tour visited it', () => {

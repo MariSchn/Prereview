@@ -150,10 +150,28 @@ export function coverage(steps: Step[], files: ChangedFile[], hunks: Map<string,
   };
 }
 
-// What the hand-off keeps of a step, to tell later whether the agent rewrote it
+// What a hand-off keeps of a step, to tell later whether the agent rewrote it and whether code under it changed: what
+// it said, its entries as written, and where they were, in which version of each file it names. It is carried forward
+// to later hand-offs while the step says and points at the same, taking where its entries are and the versions again
+// each time, so they are followed one round at a time, and keeping the versions from when the agent described it, the
+// files where code under its entries changed in earlier rounds and the entries whose lines were all gone.
 export interface StepRecord {
   hash: string;
   title: string;
+  written: string;
+  lines: (Span | null)[];
+  blobs: Record<string, string>;
+  described: Record<string, string>;
+  stale: string[];
+  lost: number[];
+}
+
+// As kept in the hand-off record: a hand-off before entries were followed kept only what the step said and its title
+export type SavedRecord = StepRecord | Pick<StepRecord, 'hash' | 'title'>;
+
+// A record to follow and check a step's entries from, which an older one isn't until the next hand-off replaces it
+export function followedRecord(record: SavedRecord | undefined): StepRecord | undefined {
+  return record && 'stale' in record ? record : undefined;
 }
 
 // A step's meaning: what it says and which files, without its id or the line numbers, which only place it
@@ -165,15 +183,24 @@ export function stepHash(step: Step): string {
     .digest('hex');
 }
 
+// A step's entries as the agent wrote them, files and lines, to tell when it changes them
+export function writtenEntries(step: Step): string {
+  return JSON.stringify(step.code.map((c) => [c.file, c.written?.start ?? c.startLine, c.written?.end ?? c.endLine]));
+}
+
+// Where a step's entries are, null for a whole file
+export function entryLines(step: Step): (Span | null)[] {
+  return step.code.map((c) => (c.startLine === undefined ? null : { start: c.startLine, end: c.endLine ?? c.startLine }));
+}
+
 export type StepChange = { kind: 'stale'; files: string[] } | { kind: 'rewritten' };
 
-// How a step changed since the hand-off: the agent rewrote it, or it is stale, as files it names changed and it didn't
-export function stepChange(step: Step, kept: Record<string, StepRecord> | undefined, changed: { path: string; oldPath?: string }[]): StepChange | undefined {
-  const record = kept?.[step.id];
+// How a step changed since its record: the agent rewrote it, or it is stale, as code under its entries changed, in
+// the files `changed` holds, while it said the same as then
+export function stepChange(step: Step, record: SavedRecord | undefined, changed: string[]): StepChange | undefined {
   if (!record) return undefined;
   if (record.hash !== stepHash(step)) return { kind: 'rewritten' };
-  const files = stepFiles(step, changed).map((f) => f.path);
-  return files.length ? { kind: 'stale', files } : undefined;
+  return changed.length ? { kind: 'stale', files: changed } : undefined;
 }
 
 // The request that asks the agent to check the steps that may no longer match their code, and names the changes no
@@ -264,26 +291,32 @@ export function filesInSteps(steps: Step[], files: ChangedFile[], uncovered?: Se
   return found;
 }
 
-// What the reviewer marked of a step: what it said then, and the version of each changed file it named
+// What the reviewer marked of a step: what it said then, the version of each changed file it named, and where its
+// entries were. While the step says the same, each hand-off takes the versions and where the entries are again, so
+// they are followed one round at a time, keeping the versions as marked and the files where code under its entries
+// changed in earlier rounds.
 export interface StepMark {
   hash: string;
   blobs: Record<string, string>;
+  lines?: (Span | null)[];
+  marked?: Record<string, string>;
+  changed?: string[];
 }
 
 export type StepState = 'reviewed' | 'changed' | 'unreviewed';
 
 // A step is reviewed when every changed file it names is viewed, or when its mark still matches: the agent didn't
-// rewrite it and none of its files changed. A mark that no longer matches is a step changed since reviewed.
+// rewrite it and no code under its entries `changed` since. A mark that no longer matches is a step changed since reviewed.
 export function stepState<T extends { path: string }>(
   step: Step,
   files: T[],
   mark: StepMark | undefined,
-  blob: (file: T) => string | undefined,
+  changed: (file: T) => boolean,
   viewed: (file: T) => boolean,
 ): StepState {
   if (files.length && files.every(viewed)) return 'reviewed';
   if (!mark) return 'unreviewed';
-  return mark.hash === stepHash(step) && files.every((f) => mark.blobs[f.path] === blob(f)) ? 'reviewed' : 'changed';
+  return mark.hash === stepHash(step) && !files.some(changed) ? 'reviewed' : 'changed';
 }
 
 // The changed files every step naming them is reviewed for, whose every hunk such a step claims or the tour visited.
@@ -328,12 +361,12 @@ export interface TourStep {
   reviewed: boolean;
 }
 
-// A step's stops are keyed by their entry's file, lines and note, and which of the step's entries alike it is, so a
-// visit stays with its entry when the agent rewrites the step
+// A step's stops are keyed by their entry's file, lines as written and note, and which of the step's entries alike it
+// is, so a visit stays with its entry when the agent rewrites the step or its code moves
 export function stopKeys(step: Step): string[] {
   const seen = new Map<string, number>();
   return step.code.map((c) => {
-    const entry = JSON.stringify([c.file, c.startLine, c.endLine, c.note]);
+    const entry = JSON.stringify([c.file, c.written?.start ?? c.startLine, c.written?.end ?? c.endLine, c.note]);
     const same = seen.get(entry) ?? 0;
     seen.set(entry, same + 1);
     return JSON.stringify({ step: step.id, entry, same });

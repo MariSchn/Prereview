@@ -264,6 +264,14 @@ export async function catBlob(root: string, sha: string): Promise<string> {
   return git(root, ['cat-file', 'blob', rev(sha)]);
 }
 
+// The blob of each of these paths at a commit, or undefined where it has none. Paths can't hold line breaks.
+export async function blobIds(root: string, sha: string, paths: string[]): Promise<(string | undefined)[]> {
+  if (!paths.length) return [];
+  const out = await git(root, ['cat-file', '--batch-check'], paths.map((p) => `${sha}:${p}\n`).join('')).catch(() => '');
+  const lines = out.split('\n');
+  return paths.map((_, i) => /^([0-9a-f]+) blob \d+$/.exec(lines[i] ?? '')?.[1]);
+}
+
 // Which of these paths, relative to `cwd`, git ignores, or undefined when git can't tell, for example for a path
 // inside a submodule. Tracked files are never ignored.
 export async function ignoredPaths(cwd: string, paths: string[]): Promise<Set<string> | undefined> {
