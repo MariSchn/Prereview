@@ -37,6 +37,7 @@ import {
 } from './model';
 import {
   Coverage,
+  SavedRecord,
   StepChange,
   StepMark,
   StepRecord,
@@ -48,6 +49,7 @@ import {
   coverage,
   entryLines,
   existingFiles,
+  followedRecord,
   hunkKey,
   isStopOf,
   readingRank,
@@ -272,7 +274,7 @@ export class Review implements vscode.Disposable {
   // The version of a thread's file when the reviewer last commented in it
   private commented: Record<string, { file: string; id: string }>;
   // The version of each file when the review was last handed to the agent, and what each step said then
-  private handoff?: { at: string; ids: Record<string, string>; steps?: Record<string, StepRecord> };
+  private handoff?: { at: string; ids: Record<string, string>; steps?: Record<string, SavedRecord> };
   private generated = new Set<string>();
   private generatedFor?: string;
   // What takes back each resolve, reopen and viewed tick of the reviewer, the last one at the end
@@ -291,7 +293,7 @@ export class Review implements vscode.Disposable {
     key: string;
     steps: Step[];
     stale: Record<string, string[]>;
-    marked: Record<string, { mark: StepMark; files: string[] }>;
+    marked: Record<string, { mark: StepMark; files: string[]; followed?: StepMark }>;
   };
   private tourState: TourState;
   files: ChangedFile[] = [];
@@ -621,16 +623,25 @@ export class Review implements vscode.Disposable {
     await this.enqueue(() => this.reanchor());
     const placed = this.placedSteps();
     const versions = { ...(await this.unchangedBlobs(placed)), ...blobs };
-    // A step keeps its record while it says and points at the same; else it gets one with where its entries are now
+    // A step keeps its record while it says and points at the same, followed from where its entries are now, with the
+    // files where code under them changed and the entries lost so far; else it gets a new one
     const record = (s: Step, i: number): StepRecord => {
-      const kept = this.handoff?.steps?.[s.id];
-      if (kept && kept.hash === stepHash(s) && kept.written === writtenEntries(s)) return kept;
-      return { hash: stepHash(s), title: s.title, written: writtenEntries(s), lines: entryLines(placed[i]), blobs: this.namedBlobs(s, versions) };
+      const kept = followedRecord(this.handoff?.steps?.[s.id]);
+      const now = { lines: entryLines(placed[i]), blobs: this.namedBlobs(s, versions) };
+      if (kept && kept.hash === stepHash(s) && kept.written === writtenEntries(s)) {
+        const lost = placed[i].code.flatMap((c, k) => (c.lost ? [k] : []));
+        return { ...kept, ...now, stale: this.placement?.stale[s.id] ?? [], lost };
+      }
+      return { hash: stepHash(s), title: s.title, written: writtenEntries(s), ...now, described: now.blobs, stale: [], lost: [] };
     };
     this.handoff = { at: new Date().toISOString(), ids: blobs, steps: Object.fromEntries(steps(this.data).map((s, i) => [s.id, record(s, i)])) };
     await this.state.update(handoffKey(this.filePath), this.handoff);
-    await this.enqueue(() => this.reanchor(new Set()));
-    this.announce(false);
+    // A mark is followed the same way while the step says the same as when it was marked
+    const followed = (id: string, mark: StepMark) => {
+      const checked = this.placement?.marked[id];
+      return checked?.mark === mark && checked.followed ? checked.followed : mark;
+    };
+    await this.saveMarks(Object.fromEntries(Object.entries(this.marks).map(([id, mark]) => [id, followed(id, mark)])));
   }
 
   // Writes the review file again before a review agent reads it: with this version's instructions, which a file from an
@@ -680,7 +691,7 @@ export class Review implements vscode.Disposable {
 
   // A file as it was when the agent last described the step, next to the current one
   sinceDescribedUris(step: Step, file: string): [vscode.Uri, vscode.Uri] {
-    const id = this.handoff?.steps?.[step.id]?.blobs[file] ?? this.handoff?.ids[file];
+    const id = followedRecord(this.handoff?.steps?.[step.id])?.described[file] ?? this.handoff?.ids[file];
     const left = id && /^[0-9a-f]{40,64}$/.test(id) ? this.gitUri(file, { blob: id }) : this.gitUri(file);
     const changed = this.files.find((f) => f.path === file);
     // A file that left the diff is as it is in the base
@@ -709,12 +720,13 @@ export class Review implements vscode.Disposable {
     const mark = this.marks[step.id];
     const checked = this.placement?.marked[step.id];
     if (checked && checked.mark === mark) return (f) => checked.files.includes(f.path);
-    return (f) => mark?.blobs[f.path] !== this.blobs.get(f.path);
+    return (f) => mark?.blobs[f.path] !== this.blobs.get(f.path) || !!mark?.changed?.includes(f.path);
   }
 
   // A file as it was when the reviewer marked the step, next to the current one
   sinceReviewedUris(step: Step, file: ChangedFile): [vscode.Uri, vscode.Uri] {
-    const id = this.marks[step.id]?.blobs[file.path];
+    const mark = this.marks[step.id];
+    const id = (mark?.marked ?? mark?.blobs)?.[file.path];
     const left = id && /^[0-9a-f]{40,64}$/.test(id) ? this.gitUri(file.path, { blob: id }) : this.gitUri(file.path);
     return [left, this.diffUris(file)[1]];
   }
@@ -1405,7 +1417,7 @@ export class Review implements vscode.Disposable {
   private async place(text: (file: string) => Promise<string[] | undefined>): Promise<boolean> {
     const placed: Step[] = [];
     const stale: Record<string, string[]> = {};
-    const marked: Record<string, { mark: StepMark; files: string[] }> = {};
+    const marked: Record<string, { mark: StepMark; files: string[]; followed?: StepMark }> = {};
     const sinceHandoff = new Set(this.changedSinceHandoff().map((f) => f.path));
     // Where code at these lines of a version of a file is now, and whether it changed since; without lines, whether the
     // file did. A version git can't show, such as one pruned since, counts as changed unless the file is that version.
@@ -1428,7 +1440,7 @@ export class Review implements vscode.Disposable {
       return { span: now, changed: now.changed };
     };
     for (const step of steps(this.data)) {
-      const record = this.handoff?.steps?.[step.id];
+      const record = followedRecord(this.handoff?.steps?.[step.id]);
       const follows = record?.written === writtenEntries(step);
       // While only its line numbers differ from the record's, its entries are as written, but code under it is still
       // checked from the record's lines, until the next hand-off takes a new one
@@ -1439,6 +1451,8 @@ export class Review implements vscode.Disposable {
       const named = new Set(stepFiles(step, this.files).map((f) => f.path));
       const changed = new Set<string>();
       const sinceMark = new Set<string>();
+      // The mark taken again from the files' versions now, for the next hand-off to keep
+      const follow = mark?.hash === stepHash(step) ? { blobs: { ...mark.blobs }, lines: markLines && [...markLines] } : undefined;
       const code: CodeRef[] = [];
       for (const [k, ref] of step.code.entries()) {
         const file = changedFileOf(ref.file, this.files)?.path ?? ref.file;
@@ -1447,21 +1461,29 @@ export class Review implements vscode.Disposable {
           const blob = record!.blobs[file];
           // A file the record has no version of, as it wasn't there then, counts as changed when it changed since the hand-off
           const now = blob === undefined ? { changed: sinceHandoff.has(file) } : await moved(blob, file, record!.lines[k]);
-          if (now.changed) changed.add(file);
+          if (now.changed || record!.stale.includes(file)) changed.add(file);
           if (follows && now.span && ref.startLine !== undefined) {
-            const { start, end, lost } = now.span;
+            const { start, end } = now.span;
+            const lost = now.span.lost || record!.lost.includes(k);
             at = { ...ref, startLine: start, endLine: end, written: { start: ref.startLine, end: ref.endLine ?? ref.startLine }, ...(lost ? { lost } : {}) };
           }
         }
         if (mark && named.has(file)) {
           const blob = mark.blobs[file];
-          if (blob === undefined || (await moved(blob, file, markLines?.[k] ?? null)).changed) sinceMark.add(file);
+          const now = blob === undefined ? { changed: true } : await moved(blob, file, markLines?.[k] ?? null);
+          if (now.changed || mark.changed?.includes(file)) sinceMark.add(file);
+          const current = this.blobs.get(file);
+          if (follow && blob !== undefined && current !== undefined) {
+            follow.blobs[file] = current;
+            if (follow.lines && now.span) follow.lines[k] = { start: now.span.start, end: now.span.end };
+          }
         }
         code.push(at);
       }
       placed.push({ ...step, code });
       if (changed.size) stale[step.id] = [...changed];
-      if (mark) marked[step.id] = { mark, files: [...sinceMark] };
+      const followed = follow && { ...mark!, ...follow, marked: mark!.marked ?? mark!.blobs, changed: [...sinceMark] };
+      if (mark) marked[step.id] = { mark, files: [...sinceMark], ...(followed ? { followed } : {}) };
     }
     const key = JSON.stringify([placed, stale, marked]);
     const same = key === this.placement?.key;

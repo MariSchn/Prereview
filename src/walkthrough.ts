@@ -151,14 +151,27 @@ export function coverage(steps: Step[], files: ChangedFile[], hunks: Map<string,
 }
 
 // What a hand-off keeps of a step, to tell later whether the agent rewrote it and whether code under it changed: what
-// it said, its entries as written, and where they were then, in which version of each changed file it names. It is
-// carried forward to later hand-offs while the step says and points at the same.
+// it said, its entries as written, and where they were, in which version of each file it names. It is carried forward
+// to later hand-offs while the step says and points at the same, taking where its entries are and the versions again
+// each time, so they are followed one round at a time, and keeping the versions from when the agent described it, the
+// files where code under its entries changed in earlier rounds and the entries whose lines were all gone.
 export interface StepRecord {
   hash: string;
   title: string;
   written: string;
   lines: (Span | null)[];
   blobs: Record<string, string>;
+  described: Record<string, string>;
+  stale: string[];
+  lost: number[];
+}
+
+// As kept in the hand-off record: a hand-off before entries were followed kept only what the step said and its title
+export type SavedRecord = StepRecord | Pick<StepRecord, 'hash' | 'title'>;
+
+// A record to follow and check a step's entries from, which an older one isn't until the next hand-off replaces it
+export function followedRecord(record: SavedRecord | undefined): StepRecord | undefined {
+  return record && 'stale' in record ? record : undefined;
 }
 
 // A step's meaning: what it says and which files, without its id or the line numbers, which only place it
@@ -184,7 +197,7 @@ export type StepChange = { kind: 'stale'; files: string[] } | { kind: 'rewritten
 
 // How a step changed since its record: the agent rewrote it, or it is stale, as code under its entries changed, in
 // the files `changed` holds, while it said the same as then
-export function stepChange(step: Step, record: StepRecord | undefined, changed: string[]): StepChange | undefined {
+export function stepChange(step: Step, record: SavedRecord | undefined, changed: string[]): StepChange | undefined {
   if (!record) return undefined;
   if (record.hash !== stepHash(step)) return { kind: 'rewritten' };
   return changed.length ? { kind: 'stale', files: changed } : undefined;
@@ -279,11 +292,15 @@ export function filesInSteps(steps: Step[], files: ChangedFile[], uncovered?: Se
 }
 
 // What the reviewer marked of a step: what it said then, the version of each changed file it named, and where its
-// entries were
+// entries were. While the step says the same, each hand-off takes the versions and where the entries are again, so
+// they are followed one round at a time, keeping the versions as marked and the files where code under its entries
+// changed in earlier rounds.
 export interface StepMark {
   hash: string;
   blobs: Record<string, string>;
   lines?: (Span | null)[];
+  marked?: Record<string, string>;
+  changed?: string[];
 }
 
 export type StepState = 'reviewed' | 'changed' | 'unreviewed';
