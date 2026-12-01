@@ -1,10 +1,11 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { Checks } from './checks';
 import { CommentsController, ReviewComment } from './comments';
 import { TreeNode, flatten } from './fileTree';
 import { FileItem, FilesView } from './filesView';
-import { ChangedFile, branches, commitOf, defaultBase, git, repoRoot, submodules, worktrees } from './git';
+import { ChangedFile, branches, commitOf, defaultBase, git, gitVersion, repoRoot, submodules, worktrees } from './git';
 import { FileError, Thread, ThreadStatus, checkPastable, countStatuses, describeFileError, hasControlCharacter, reviewMarkdown, tildify, unlinked } from './model';
 import { Overview, VIEW_TYPE, confirmDelete } from './overview';
 import { Review, ReviewChange, SCHEME, contentProvider, createReview, deleteReview } from './review';
@@ -29,6 +30,7 @@ export class Controller implements vscode.Disposable {
   private readonly files = new FilesView();
   private readonly tree: vscode.TreeView<TreeNode<ChangedFile>>;
   private readonly overview: Overview;
+  private readonly checks: Checks;
   private readonly statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
   private readonly disposables: vscode.Disposable[];
   private listener?: vscode.Disposable;
@@ -48,7 +50,8 @@ export class Controller implements vscode.Disposable {
       manageCheckboxStateManually: true,
       showCollapseAll: true,
     });
-    this.overview = new Overview(context.extensionUri, (thread) => (this.review ? openThread(this.review, thread) : Promise.resolve()));
+    this.checks = new Checks(context.workspaceState, gitVersion());
+    this.overview = new Overview(context.extensionUri, (thread) => (this.review ? openThread(this.review, thread) : Promise.resolve()), this.checks);
     this.statusItem.command = 'prereview.openOverview';
     this.disposables = [
       this.reviews,
@@ -57,6 +60,9 @@ export class Controller implements vscode.Disposable {
         this.updateBadge();
         if (this.review && !fs.existsSync(this.review.filePath)) this.setReview(undefined);
       }),
+      this.reviews.onDidRead(() => void this.checks.read(this.reviews.root, this.reviews.entries, this.review)),
+      this.checks,
+      this.checks.onDidChange(() => void this.overview.update()),
       this.comments,
       this.tree,
       this.overview,
@@ -158,6 +164,8 @@ export class Controller implements vscode.Disposable {
     this.reviews.setActive(next?.filePath);
     this.counts = countStatuses(next?.data.threads ?? []);
     this.listener = next?.onDidChange((change) => this.updateUi(change));
+    next?.onDidRefresh(() => void this.checks.update(next));
+    void this.checks.update(next);
     void Promise.resolve(vscode.commands.executeCommand('setContext', 'prereview.active', !!next)).then(() => {
       if (this.review === next) this.updateUi({ external: false });
     });
@@ -371,14 +379,14 @@ export class Controller implements vscode.Disposable {
       command('prereview.startReview', async () => {
         const root = await this.repository();
         if (!root) throw new Error(vscode.workspace.workspaceFolders ? "This folder isn't in a git repository." : 'Open a folder inside a git repository first.');
-        const filePath = await pickReview(root, this.reviews.suggestions);
+        const filePath = await pickReview(root, this.reviews.suggestions, this.context.workspaceState);
         // The list doesn't watch folders a new review may go in, such as a submodule's other worktrees
         if (filePath) void this.reviews.refresh();
         if (filePath && (await this.open(filePath))) overview.show();
       }),
       command('prereview.reviewWorktree', async (suggestion: Suggestion) => {
         const root = await this.repository();
-        const filePath = root && (await reviewWorktree(root, suggestion.branch));
+        const filePath = root && (await reviewWorktree(root, suggestion.branch, this.context.workspaceState));
         if (filePath && (await this.open(filePath))) overview.show();
       }),
       command('prereview.switchReview', async (entry: ReviewEntry) => {
@@ -596,7 +604,7 @@ async function openThread(review: Review, thread: Thread, beside = true): Promis
 }
 
 // Asks for a review to open, or what to compare in a new one, and returns the path of its file
-async function pickReview(root: string, suggestions: Suggestion[]): Promise<string | undefined> {
+async function pickReview(root: string, suggestions: Suggestion[], state: vscode.Memento): Promise<string | undefined> {
   const existing = (await allReviews(root)).entries.map((e) => ({
     label: e.error ? `$(warning) ${entryLabel(e)}` : e.data.title || entryLabel(e),
     description: e.data.title ? entryLabel(e) : undefined,
@@ -616,7 +624,7 @@ async function pickReview(root: string, suggestions: Suggestion[]): Promise<stri
     );
     if (!picked) return undefined;
     if ('filePath' in picked) return picked.filePath;
-    if ('branch' in picked) return reviewWorktree(root, picked.branch);
+    if ('branch' in picked) return reviewWorktree(root, picked.branch, state);
   }
   const repo = await pickRepository(root);
   if (!repo) return undefined;
@@ -637,7 +645,7 @@ async function pickReview(root: string, suggestions: Suggestion[]): Promise<stri
   ];
   const picked = await vscode.window.showQuickPick(targets, { placeHolder: `Compare ${base} with` });
   if (!picked) return undefined;
-  return createReview(repo, base, picked.target);
+  return createReview(repo, base, picked.target, state);
 }
 
 // The repository or one of its checked-out submodules, asked only when it has any
@@ -653,10 +661,10 @@ async function pickRepository(root: string): Promise<string | undefined> {
 }
 
 // Starts a review of a worktree's branch against the default branch, and asks for a base only without one
-async function reviewWorktree(root: string, branch: string): Promise<string | undefined> {
+async function reviewWorktree(root: string, branch: string, state: vscode.Memento): Promise<string | undefined> {
   const refs = await branches(root);
   const base = defaultBase(refs) ?? (await pickBase(root, refs));
-  return base && createReview(root, base, branch);
+  return base && createReview(root, base, branch, state);
 }
 
 // A branch, most recently committed first, or any commit, tag or revision such as HEAD~3 typed in. A typed one

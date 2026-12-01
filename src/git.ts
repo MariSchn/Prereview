@@ -12,11 +12,79 @@ export interface ChangedFile {
   added?: number;
   deleted?: number;
   blob?: string;
+  // The mode git gives the file on the new side, such as 100755 for an executable
+  mode?: string;
   // A lock file or a file .gitattributes marks as linguist-generated
   generated?: boolean;
 }
 
 const LOCK_FILES = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|Cargo\.lock|poetry\.lock|uv\.lock|Pipfile\.lock|Gemfile\.lock|composer\.lock|go\.sum|flake\.lock|pubspec\.lock|mix\.lock|Podfile\.lock|packages\.lock\.json|deno\.lock|pdm\.lock|pixi\.lock|Package\.resolved|gradle\.lockfile|\.terraform\.lock\.hcl|conda-lock\.yml|renv\.lock)$/;
+
+// Files, at any depth, that decide what a check runs: settings of package managers, wrappers and the tools they fetch,
+// toolchains, JVM and Maven options, test runners, and task files
+const RUNS = /(^|\/)(\.npmrc|\.yarnrc(\.yml)?|bunfig\.toml|gradlew(\.bat)?|mvnw(\.cmd)?|gradle\/wrapper\/gradle-wrapper\.(jar|properties)|\.mvn\/(wrapper\/maven-wrapper\.(jar|properties)|jvm\.config|maven\.config)|rust-toolchain(\.toml)?|gradle\.properties|\.cargo\/config(\.toml)?|GNUmakefile|[Mm]akefile|[Jj][Uu][Ss][Tt][Ff][Ii][Ll][Ee]|\.justfile|Rakefile|deno\.jsonc?|tox\.ini|noxfile\.py|pixi\.toml|pyproject\.toml|\.pre-commit-config\.yaml)$/;
+// Files, at any depth, that decide what a check covers and how strictly, and CI's definitions at the root
+const COVERS =
+  /(^|\/)(tsconfig[^/]*\.json|\.eslintrc[^/]*|eslint\.config\.[^/]+|biome\.jsonc?|\.prettierrc[^/]*|prettier\.config\.[^/]+|(jest|vitest|playwright|vite)\.config\.[^/]+|\.mocharc\.[^/]+|babel\.config\.[^/]+|\.babelrc[^/]*|setup\.cfg|pytest\.ini|conftest\.py|\.?ruff\.toml|\.?mypy\.ini|\.coveragerc|\.flake8|Cargo\.toml|\.golangci\.yml|build\.gradle(\.kts)?|pom\.xml|[^/]+\.csproj|Directory\.Build\.props|[^/]+\.runsettings|phpunit\.xml(\.dist)?|\.rspec)$|^(\.github\/workflows\/[^/]+|\.gitlab-ci\.yml)$/;
+const MANIFESTS = /(^|\/)(package|composer)\.json$/;
+
+// How a file takes part in running checks: it decides what they run, what they cover, or, for package.json and
+// composer.json, whichever its changed keys do
+export type CheckFileKind = 'runs' | 'covers' | 'manifest';
+
+// The changed files that define how checks run, by their path or the one they were renamed from, with the files
+// a command's program names by path (`./scripts/ci.sh`, `cd sub && bin/test`) and added files cmd.exe would run in
+// place of a program (`npm.cmd` for `npm test`). `settings` is the path of the workspace's .vscode/settings.json,
+// whose terminal environment tasks take.
+export function checkDefinitions(files: ChangedFile[], commands: string[], settings: string): { file: ChangedFile; kind: CheckFileKind }[] {
+  const programs = new Set<string>();
+  const shadows = new Set<string>();
+  const unquote = (word: string) => word.replace(/^["']|["']$/g, '').replace(/\\/g, '/');
+  for (const command of commands) {
+    const m = /^\s*(?:cd\s+(\S+)\s*&&\s*)?(\S+)/.exec(command);
+    if (!m) continue;
+    const at = (file: string) => path.posix.normalize(path.posix.join(unquote(m[1] ?? '.'), file));
+    const program = unquote(m[2]);
+    if (program.includes('/')) programs.add(at(program));
+    for (const ext of ['.cmd', '.bat', '.exe', '.com']) shadows.add(at(program + ext));
+  }
+  const kind = (file: string): CheckFileKind | undefined =>
+    file === settings || RUNS.test(file) ? 'runs' : COVERS.test(file) ? 'covers' : MANIFESTS.test(file) ? 'manifest' : undefined;
+  return files.flatMap((file) => {
+    // A manifest renamed to another name is gone, like a deleted one, and the next one up takes its place
+    const renamed = file.status === 'R' ? kind(file.oldPath) : undefined;
+    const found =
+      kind(file.path) ??
+      (renamed === 'manifest' ? 'runs' : renamed) ??
+      (programs.has(file.path) || ((file.status === 'A' || file.status === 'R') && shadows.has(file.path)) ? 'runs' : undefined);
+    return found ? [{ file, kind: found }] : [];
+  });
+}
+
+// What changed between two versions of a package.json or composer.json in the keys that decide what checks run (each
+// script, and packageManager, old → new) or what they cover, or undefined if none did. A version that isn't valid
+// JSON counts as a change to what runs.
+export function manifestChanges(file: string, before: string, after: string): { runs: boolean; keys: string[] } | undefined {
+  const read = (text: string) => {
+    try {
+      const value = JSON.parse(text || '{}');
+      return value && typeof value === 'object' ? value : {};
+    } catch {
+      return undefined;
+    }
+  };
+  const [a, b] = [read(before), read(after)];
+  if (!a || !b) return { runs: true, keys: [] };
+  const differs = (x: unknown, y: unknown) => JSON.stringify(x) !== JSON.stringify(y);
+  const scripts = (v: any) => (v.scripts && typeof v.scripts === 'object' ? v.scripts : {});
+  const runs = [...new Set([...Object.keys(scripts(a)), ...Object.keys(scripts(b))])].filter((name) => differs(scripts(a)[name], scripts(b)[name]));
+  const npm = path.posix.basename(file) === 'package.json';
+  if (npm && differs(a.packageManager, b.packageManager)) {
+    runs.push(`packageManager ${JSON.stringify(a.packageManager) ?? 'none'} → ${JSON.stringify(b.packageManager) ?? 'none'}`);
+  }
+  const covers = npm ? ['jest', 'eslintConfig', 'prettier', 'mocha'].filter((key) => differs(a[key], b[key])) : [];
+  return runs.length || covers.length ? { runs: runs.length > 0, keys: [...runs, ...covers] } : undefined;
+}
 
 // Which of these paths are lock files or generated, so they can be kept out of the way
 export async function generatedPaths(cwd: string, paths: string[]): Promise<Set<string>> {
@@ -56,6 +124,40 @@ export function git(cwd: string, args: string[], input?: string, options: { env?
     child.stdin?.on('error', () => {});
     child.stdin?.end(input);
   });
+}
+
+let version: Promise<number[]> | undefined;
+
+// The version of git, such as [2, 41], read once; [0, 0] if it can't be
+export function gitVersion(): Promise<number[]> {
+  version ??= git(os.homedir(), ['version']).then(
+    (out) => (/(\d+)\.(\d+)/.exec(out) ?? ['', '0', '0']).slice(1).map(Number),
+    () => [0, 0],
+  );
+  return version;
+}
+
+// Whether git can take attributes from a commit (--attr-source), so a checkout's own .gitattributes can't pick a filter
+// for it to run, which needs git 2.41
+export function hasAttrSource(version: number[]): boolean {
+  return version[0] > 2 || (version[0] === 2 && version[1] >= 41);
+}
+
+// Options that make git use the repository's own record of a linked worktree, not the checkout's .git, which whoever
+// writes to the checkout can replace with, or point at, a git dir whose config runs programs
+export async function gitDirOptions(root: string, dir: string): Promise<string[]> {
+  const real = await fs.realpath(dir);
+  // Only the main checkout, as the repository records it, keeps its git dir in its own .git
+  const main = (await worktreeList(root))[0];
+  if (main && real === (await fs.realpath(main.dir).catch(() => ''))) return [];
+  const records = path.join(await commonDir(root), 'worktrees');
+  for (const id of await fs.readdir(records).catch(() => [])) {
+    // git writes the path of the checkout's .git file, relative to the record with worktree.useRelativePaths
+    const gitFile = (await fs.readFile(path.join(records, id, 'gitdir'), 'utf8').catch(() => '')).trim();
+    const checkout = gitFile && (await fs.realpath(path.dirname(path.resolve(records, id, gitFile))).catch(() => ''));
+    if (checkout === real) return [`--git-dir=${path.join(records, id)}`, `--work-tree=${dir}`];
+  }
+  throw new Error(`git has no record of the worktree at ${dir}.`);
 }
 
 export async function repoRoot(cwd: string): Promise<string> {
@@ -175,8 +277,9 @@ const hashed = new Map<string, Hashed>();
 
 // Ids of files in a worktree that change when the files do, or undefined for ones that are gone. Regular files
 // get the blob id git would give them, and with `write` their contents are stored, to diff against later;
-// symlinks and submodules get an id of their own. Unchanged files are not hashed again.
-export async function hashObjects(dir: string, files: string[], write: boolean): Promise<(string | undefined)[]> {
+// symlinks and submodules get an id of their own. Unchanged files are not hashed again. `global` holds options for git,
+// which can change the ids, such as where attributes are read from.
+export async function hashObjects(dir: string, files: string[], write: boolean, global: string[] = []): Promise<(string | undefined)[]> {
   const ids: (string | undefined)[] = [];
   const regular: number[] = [];
   // Taken before hashing, so a write while git reads the file can't be cached as the version it hashed
@@ -189,7 +292,7 @@ export async function hashObjects(dir: string, files: string[], write: boolean):
         if (stat.isSymbolicLink()) ids[i] = `link:${await fs.readlink(full)}`;
         else if (stat.isDirectory()) ids[i] = `submodule:${(await git(full, ['rev-parse', 'HEAD']).catch(() => '')).trim()}`;
         else {
-          const known = hashed.get(full);
+          const known = hashed.get(cacheKey(full, global));
           // A file changed within the same mtime tick as it was hashed can look unchanged, so recent ones are hashed again
           const settled = Date.now() - stat.mtimeMs > 2000;
           if (!write && settled && known?.size === stat.size && known.mtimeMs === stat.mtimeMs) ids[i] = known.id;
@@ -202,7 +305,7 @@ export async function hashObjects(dir: string, files: string[], write: boolean):
     }),
   );
   if (regular.length) {
-    const hash = (paths: string[]) => git(dir, ['hash-object', ...(write ? ['-w'] : []), '--stdin-paths'], paths.join('\n') + '\n');
+    const hash = (paths: string[]) => git(dir, [...global, 'hash-object', ...(write ? ['-w'] : []), '--stdin-paths'], paths.join('\n') + '\n');
     let out: (string | undefined)[];
     try {
       out = (await hash(regular.map((i) => files[i]))).trim().split('\n');
@@ -213,10 +316,14 @@ export async function hashObjects(dir: string, files: string[], write: boolean):
     }
     regular.forEach((i, k) => {
       ids[i] = out[k];
-      if (out[k]) remember(hashed, path.join(dir, files[i]), { size: stats[i].size, mtimeMs: stats[i].mtimeMs, id: out[k]! });
+      if (out[k]) remember(hashed, cacheKey(path.join(dir, files[i]), global), { size: stats[i].size, mtimeMs: stats[i].mtimeMs, id: out[k]! });
     });
   }
   return ids;
+}
+
+function cacheKey(file: string, global: string[]): string {
+  return [file, ...global].join('\0');
 }
 
 export function parseRaw(out: string): ChangedFile[] {
@@ -228,16 +335,17 @@ function readRaw(parts: string[]): [ChangedFile[], number] {
   const files: ChangedFile[] = [];
   let i = 0;
   while (i < parts.length && parts[i].startsWith(':')) {
-    const [, , , sha, code] = parts[i++].slice(1).split(' ');
+    const [, dstMode, , sha, code] = parts[i++].slice(1).split(' ');
     const blob = /^0+$/.test(sha) ? undefined : sha;
+    const mode = /^0+$/.test(dstMode) ? undefined : dstMode;
     if (code[0] === 'R' || code[0] === 'C') {
       const oldPath = parts[i++];
       const file = parts[i++];
-      files.push(code[0] === 'R' ? { path: file, oldPath, status: 'R', blob } : { path: file, oldPath: file, status: 'A', blob });
+      files.push(code[0] === 'R' ? { path: file, oldPath, status: 'R', blob, mode } : { path: file, oldPath: file, status: 'A', blob, mode });
     } else {
       const file = parts[i++];
       const status: Status = code[0] === 'A' || code[0] === 'D' ? code[0] : 'M';
-      files.push({ path: file, oldPath: file, status, blob });
+      files.push({ path: file, oldPath: file, status, blob, mode });
     }
   }
   return [files, i];
@@ -261,53 +369,68 @@ export function parseNumstat(out: string): Map<string, { added?: number; deleted
   return stats;
 }
 
-export async function changedFiles(root: string, base: string, target: { ref?: string; dir?: string }): Promise<ChangedFile[]> {
+// The files that differ between `base` and the target. `global` holds options for git calls in the target's checkout.
+export async function changedFiles(root: string, base: string, target: { ref?: string; dir?: string }, global: string[] = []): Promise<ChangedFile[]> {
   const cwd = target.dir ?? root;
+  const run: Git = (args, input, options) => git(cwd, [...global, ...args], input, options);
   const range = target.ref ? [rev(base), rev(target.ref)] : [rev(base)];
   const args = ['diff', '--raw', '--numstat', '-z', '-M', '--no-abbrev', '--ignore-submodules=none', ...range];
   const diff = async (env?: Record<string, string>) => {
-    if (env) await unhide(cwd, env);
-    return git(cwd, args, undefined, { env });
+    if (env) await unhide(run, env);
+    return run(args, undefined, { env });
   };
-  const parts = (target.dir ? await withOwnIndex(cwd, diff) : await git(cwd, args)).split('\0');
+  const parts = (target.dir ? await withOwnIndex(cwd, global, diff) : await run(args)).split('\0');
   const [raw, end] = readRaw(parts);
   const stats = parseNumstat(parts.slice(end).join('\0'));
   const files = raw.map((f) => ({ ...f, ...stats.get(f.path) }));
   if (!target.dir) return files;
-  const untracked = (await git(cwd, ['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter((file) => file && !file.endsWith('/'));
+  const untracked = (await run(['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter((file) => file && !file.endsWith('/'));
   const counts = await mapLimit(untracked, 16, (file) => lineCount(path.join(cwd, file)));
+  const fileMode = untracked.length > 0 && (await run(['config', '--bool', 'core.fileMode']).catch(() => '')).trim() !== 'false';
+  const modes = await mapLimit(untracked, 16, (file) => addedMode(path.join(cwd, file), fileMode));
   const deleted = new Map(files.map((f, i) => [f.path, i] as const).filter(([, i]) => files[i].status === 'D'));
   untracked.forEach((file, k) => {
     const gone = deleted.get(file);
     // Removed from the index and written again: one changed file, not a deletion and an addition
-    if (gone !== undefined) files[gone] = { ...files[gone], status: 'M', added: counts[k].added };
-    else files.push({ path: file, oldPath: file, status: 'A', ...counts[k] });
+    if (gone !== undefined) files[gone] = { ...files[gone], status: 'M', added: counts[k].added, mode: modes[k] };
+    else files.push({ path: file, oldPath: file, status: 'A', ...counts[k], mode: modes[k] });
   });
   return files;
 }
 
+// The mode `git add` would give an untracked file: a symlink, an executable by its owner's bit unless the repository
+// ignores modes, or a regular file
+async function addedMode(file: string, fileMode: boolean): Promise<string | undefined> {
+  const stat = await fs.lstat(file).catch(() => undefined);
+  if (!stat) return undefined;
+  if (stat.isSymbolicLink()) return '120000';
+  return fileMode && stat.mode & 0o100 ? '100755' : '100644';
+}
+
+type Git = (args: string[], input?: string, options?: { env?: Record<string, string> }) => Promise<string>;
+
 // Clears the assume-unchanged and skip-worktree marks, which keep files out of a diff, in Prereview's own index
-async function unhide(cwd: string, env: Record<string, string>): Promise<void> {
+async function unhide(git: Git, env: Record<string, string>): Promise<void> {
   // A lowercase tag means assume-unchanged, S or s skip-worktree
-  const entries = (await git(cwd, ['ls-files', '-v', '-z'], undefined, { env })).split('\0').filter(Boolean);
+  const entries = (await git(['ls-files', '-v', '-z'], undefined, { env })).split('\0').filter(Boolean);
   const assumed = entries.filter((e) => /^[a-z]/.test(e)).map((e) => e.slice(2));
   const skipped = entries.filter((e) => /^[Ss]/.test(e)).map((e) => e.slice(2));
   // Two calls, since one with both flags clears only assume-unchanged
-  if (assumed.length) await git(cwd, ['update-index', '--no-assume-unchanged', '-z', '--stdin'], assumed.join('\0') + '\0', { env });
+  if (assumed.length) await git(['update-index', '--no-assume-unchanged', '-z', '--stdin'], assumed.join('\0') + '\0', { env });
   if (!skipped.length) return;
   // In a sparse checkout, files outside it are marked skip-worktree and would all show as deleted. git still clears
   // the mark on files that are on disk, and the agent can claim a sparse checkout, so files whose index entry
   // differs from HEAD, which those outside a real one never do, are cleared too. A deleted one stays hidden.
   let clear = skipped;
-  if ((await git(cwd, ['config', '--bool', 'core.sparseCheckout']).catch(() => '')).trim() === 'true') {
+  if ((await git(['config', '--bool', 'core.sparseCheckout']).catch(() => '')).trim() === 'true') {
     // Without a HEAD to compare with, every mark is cleared
-    const differ = await git(cwd, ['diff', '--cached', '--name-only', '--no-renames', '-z', 'HEAD'], undefined, { env }).then(
+    const differ = await git(['diff', '--cached', '--name-only', '--no-renames', '-z', 'HEAD'], undefined, { env }).then(
       (out) => new Set(out.split('\0')),
       () => undefined,
     );
     if (differ) clear = skipped.filter((file) => differ.has(file));
   }
-  if (clear.length) await git(cwd, ['update-index', '--no-skip-worktree', '-z', '--stdin'], clear.join('\0') + '\0', { env });
+  if (clear.length) await git(['update-index', '--no-skip-worktree', '-z', '--stdin'], clear.join('\0') + '\0', { env });
 }
 
 const indexes = new Map<string, Promise<string>>();
@@ -316,13 +439,15 @@ let links = 0;
 // Runs git on a hard link to the worktree's index, or a copy if the link fails. A working-tree diff writes refreshed
 // file stats to the index it reads, which takes index.lock and can make an agent's `git add` or `git commit` fail at
 // that moment. Git replaces the index file rather than writing into it, so the link stays a snapshot.
-async function withOwnIndex<T>(cwd: string, run: (env?: Record<string, string>) => Promise<T>): Promise<T> {
+async function withOwnIndex<T>(cwd: string, global: string[], run: (env?: Record<string, string>) => Promise<T>): Promise<T> {
   let index: string;
+  // Global options, such as a git dir, can say where the index is
+  const key = [cwd, ...global].join('\0');
   try {
-    if (!indexes.has(cwd)) indexes.set(cwd, git(cwd, ['rev-parse', '--git-path', 'index']).then((out) => path.resolve(cwd, out.trim())));
-    index = await indexes.get(cwd)!;
+    if (!indexes.has(key)) indexes.set(key, git(cwd, [...global, 'rev-parse', '--git-path', 'index']).then((out) => path.resolve(cwd, out.trim())));
+    index = await indexes.get(key)!;
   } catch {
-    indexes.delete(cwd);
+    indexes.delete(key);
     return run();
   }
   const own = path.join(path.dirname(index), `prereview-index-${process.pid}-${++links}`);

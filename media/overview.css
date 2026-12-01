@@ -12,6 +12,9 @@
   --agent: var(--vscode-charts-purple, #b180d7);
   --resolved: var(--vscode-charts-green, #89d185);
   --reviewer: var(--vscode-charts-blue, #3794ff);
+  --check-passed: var(--vscode-testing-iconPassed, var(--vscode-charts-green, #73c991));
+  --check-failed: var(--vscode-testing-iconFailed, var(--vscode-charts-red, #f14c4c));
+  --check-skipped: var(--vscode-testing-iconSkipped, var(--vscode-charts-yellow, #cca700));
   --added: var(--vscode-gitDecoration-addedResourceForeground, #81b88b);
   --deleted: var(--vscode-gitDecoration-deletedResourceForeground, #c74e39);
   --modified: var(--vscode-gitDecoration-modifiedResourceForeground, #e2c08d);
@@ -508,6 +511,133 @@ kbd {
 
 .seg.awaitingYou {
   background: var(--you);
+}
+
+/* Checks */
+
+.checks-card .card-head {
+  flex-wrap: wrap;
+}
+
+.checks-summary {
+  margin-left: auto;
+}
+
+.check-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.check {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.check:last-child {
+  border-bottom: none;
+}
+
+.check-icon {
+  align-self: center;
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+}
+
+.check.failing .check-icon {
+  color: var(--check-failed);
+}
+
+.check.reported .check-icon {
+  color: var(--check-passed);
+}
+
+.check.notRun .check-icon {
+  color: var(--check-skipped);
+}
+
+.check.outdated {
+  color: var(--muted);
+}
+
+.check-name {
+  font-weight: 600;
+}
+
+.check-command {
+  font-family: var(--mono);
+  font-size: 0.95em;
+}
+
+.check-status {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 0.9em;
+}
+
+.check-note {
+  flex-basis: 100%;
+  padding-left: 24px;
+  color: var(--muted);
+}
+
+/* Agent text keeps its own direction and spacing, so it can't reorder or blend into what is around it */
+.agent-text {
+  overflow-wrap: anywhere;
+  unicode-bidi: isolate;
+  white-space: pre-wrap;
+}
+
+.checks-section {
+  padding: 10px 14px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.check-list + .checks-section,
+.card-head + .checks-section {
+  border-top: none;
+}
+
+.checks-section.unreadable,
+.checks-edits {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+
+.checks-edits {
+  color: var(--muted);
+}
+
+button.check-edit {
+  display: inline-flex;
+  gap: 6px;
+  color: var(--fg);
+  white-space: normal;
+}
+
+button.check-edit:hover .file-name {
+  color: var(--vscode-textLink-foreground);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.rail .checks-summary {
+  flex-basis: 100%;
+  margin-left: 0;
+}
+
+.rail .check-command,
+.rail .check-status {
+  flex-basis: 100%;
+  margin-left: 0;
+  padding-left: 24px;
 }
 
 /* Files */
@@ -1150,6 +1280,30 @@ button.entry-link:disabled {
   flex: 1 1 24ch;
   min-width: 0;
   color: var(--muted);
+}
+
+button.verification {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  width: 100%;
+  color: var(--muted);
+  white-space: normal;
+}
+
+button.verification .section-label {
+  margin: 0;
+}
+
+.verification-link {
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+}
+
+button.verification:hover .verification-link {
+  color: var(--vscode-textLink-foreground);
 }
 
 /* Prereview's mark, on what it worked out itself rather than read from the agent */

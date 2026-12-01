@@ -4,13 +4,20 @@ import * as os from 'os';
 import * as path from 'path';
 import { test } from 'node:test';
 import {
+  ChangedFile,
+  Status,
   branches,
   catBlob,
   changedFiles,
+  checkDefinitions,
   commitOf,
   generatedPaths,
   git,
+  gitDirOptions,
+  gitVersion,
+  hasAttrSource,
   hashObjects,
+  manifestChanges,
   ignoredPaths,
   mergeBase,
   parseNumstat,
@@ -23,12 +30,16 @@ import {
 const SHA = 'a'.repeat(40);
 const ZERO = '0'.repeat(40);
 
-test('parseRaw handles renames, odd statuses and uncomputed blobs', () => {
-  const out = [`:100644 100644 ${SHA} ${SHA} M`, 'a.ts', `:100644 100644 ${SHA} ${SHA} R087`, 'old.ts', 'new.ts', `:100644 100644 ${SHA} ${ZERO} T`, 'link', ''].join('\0');
+test('parseRaw handles renames, odd statuses, uncomputed blobs and modes', () => {
+  const out = [
+    ...[`:100644 100755 ${SHA} ${SHA} M`, 'a.ts', `:100644 100644 ${SHA} ${SHA} R087`, 'old.ts', 'new.ts'],
+    ...[`:100644 120000 ${SHA} ${ZERO} T`, 'link', `:100644 000000 ${SHA} ${ZERO} D`, 'gone.ts', ''],
+  ].join('\0');
   assert.deepStrictEqual(parseRaw(out), [
-    { path: 'a.ts', oldPath: 'a.ts', status: 'M', blob: SHA },
-    { path: 'new.ts', oldPath: 'old.ts', status: 'R', blob: SHA },
-    { path: 'link', oldPath: 'link', status: 'M', blob: undefined },
+    { path: 'a.ts', oldPath: 'a.ts', status: 'M', blob: SHA, mode: '100755' },
+    { path: 'new.ts', oldPath: 'old.ts', status: 'R', blob: SHA, mode: '100644' },
+    { path: 'link', oldPath: 'link', status: 'M', blob: undefined, mode: '120000' },
+    { path: 'gone.ts', oldPath: 'gone.ts', status: 'D', blob: undefined, mode: undefined },
   ]);
 });
 
@@ -85,14 +96,14 @@ test('changedFiles covers committed, working tree and worktree changes', async (
   const base = await mergeBase(root, 'main', 'HEAD');
   const sorted = (files: { path: string }[]) => [...files].sort((a, b) => a.path.localeCompare(b.path));
   const [edit] = await hashObjects(root, ['edit.txt'], false);
-  const edited = { path: 'edit.txt', oldPath: 'edit.txt', status: 'M', added: 2, deleted: 1 };
-  const gone = { path: 'gone.txt', oldPath: 'gone.txt', status: 'D', blob: undefined, added: 0, deleted: 1 };
+  const edited = { path: 'edit.txt', oldPath: 'edit.txt', status: 'M', mode: '100644', added: 2, deleted: 1 };
+  const gone = { path: 'gone.txt', oldPath: 'gone.txt', status: 'D', blob: undefined, mode: undefined, added: 0, deleted: 1 };
 
   assert.deepStrictEqual(sorted(await changedFiles(root, base, { ref: 'feat' })), [{ ...edited, blob: edit }, gone]);
   assert.deepStrictEqual(sorted(await changedFiles(root, base, { dir: root })), [
     { ...edited, blob: edit },
     gone,
-    { path: 'new.txt', oldPath: 'new.txt', status: 'A', added: 3, deleted: 0 },
+    { path: 'new.txt', oldPath: 'new.txt', status: 'A', added: 3, deleted: 0, mode: '100644' },
   ]);
   assert.deepStrictEqual(
     sorted(await changedFiles(root, base, { dir: path.join(root, '.wt/agent') })).map((f) => f.path),
@@ -126,7 +137,7 @@ test('changedFiles lists a file that was removed from the index and written agai
     await git(r.root, ['rm', '-q', 'util.ts']);
     r.write('util.ts', 'one\ntwo\nthree\n');
     assert.deepStrictEqual(await changedFiles(r.root, r.base, { dir: r.root }), [
-      { path: 'util.ts', oldPath: 'util.ts', status: 'M', blob: undefined, added: 3, deleted: 2 },
+      { path: 'util.ts', oldPath: 'util.ts', status: 'M', blob: undefined, mode: '100644', added: 3, deleted: 2 },
     ]);
   } finally {
     r.cleanup();
@@ -278,6 +289,77 @@ test('git never runs the fsmonitor hook or the hooks the repository configures',
   } finally {
     r.cleanup();
   }
+});
+
+test('--attr-source is only used with git 2.41 or later', () => {
+  assert.deepStrictEqual([[2, 40], [2, 41], [3, 0], [0, 0]].map(hasAttrSource), [false, true, true, false]);
+});
+
+test("with the options for a checkout, git runs no filter the checkout's attributes pick, nor one from a git dir its .git names or is", async (t) => {
+  if (!hasAttrSource(await gitVersion())) return t.skip('git before 2.41');
+  const r = await tempRepo({ 'a.txt': 'a\n' });
+  const wt = `${r.root}-wt`;
+  const evil = `${r.root}-evil`;
+  const ran = `${r.root}-ran`;
+  try {
+    await git(r.root, ['config', 'filter.evil.clean', `touch "${ran}"; cat`]);
+    await git(r.root, ['worktree', 'add', '-q', '-b', 'agent', wt]);
+    fs.writeFileSync(path.join(wt, '.gitattributes'), '*.txt filter=evil\n');
+    fs.writeFileSync(path.join(wt, 'a.txt'), 'b\n');
+    // A git dir of the agent's own, whose configuration runs a program for every file
+    await git(r.root, ['init', '-q', evil]);
+    await git(evil, ['config', 'filter.mine.clean', `touch "${ran}"; cat`]);
+    fs.writeFileSync(path.join(evil, '.git', 'info', 'attributes'), '* filter=mine\n');
+    fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${path.join(evil, '.git')}\n`);
+    const global = [`--attr-source=${r.base}`, ...(await gitDirOptions(r.root, wt))];
+    const files = await changedFiles(r.root, r.base, { dir: wt }, global);
+    assert.deepStrictEqual(files.map((f) => f.path), ['a.txt', '.gitattributes']);
+    await hashObjects(wt, ['a.txt', '.gitattributes'], false, global);
+    assert.ok(!fs.existsSync(ran));
+    // Nor when the .git file is replaced by that git dir, borrowing the repository's objects
+    fs.rmSync(path.join(wt, '.git'));
+    fs.cpSync(path.join(evil, '.git'), path.join(wt, '.git'), { recursive: true });
+    fs.writeFileSync(path.join(wt, '.git', 'objects', 'info', 'alternates'), `${path.join(r.root, '.git', 'objects')}\n`);
+    const own = [`--attr-source=${r.base}`, ...(await gitDirOptions(r.root, wt))];
+    assert.deepStrictEqual(own.slice(1), global.slice(1));
+    await changedFiles(r.root, r.base, { dir: wt }, own);
+    await hashObjects(wt, ['a.txt'], false, own);
+    assert.ok(!fs.existsSync(ran));
+    // Without them, it would
+    await hashObjects(wt, ['a.txt'], false);
+    assert.ok(fs.existsSync(ran));
+  } finally {
+    for (const dir of [wt, evil, ran]) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
+    r.cleanup();
+  }
+});
+
+test('checkDefinitions finds the files that define how checks run, also by an old path, and the files a command runs', () => {
+  const file = (p: string, status: Status = 'M', oldPath = p): ChangedFile => ({ path: p, oldPath, status });
+  const runs = [
+    ...['sub/.npmrc', 'gradlew', 'mvnw.cmd', 'gradle/wrapper/gradle-wrapper.jar', '.mvn/wrapper/maven-wrapper.jar', 'gradle/wrapper/gradle-wrapper.properties'],
+    ...['gradle.properties', '.mvn/maven.config', 'rust-toolchain', '.cargo/config', '.cargo/config.toml', 'JustFile', 'sub/.vscode/settings.json'],
+    ...['scripts/ci.sh', 'sub/bin/test'],
+  ].map((p) => file(p));
+  const covers = ['tests/conftest.py', '.babelrc', 'src/App.csproj', 'tsconfig.build.json', '.github/workflows/ci.yml'].map((p) => file(p));
+  const others = ['src/cart.ts', 'sub/.github/workflows/ci.yml', '.vscode/settings.json', 'npm.bat'].map((p) => file(p));
+  const files = [...runs, ...covers, ...others, file('pytest.ini.bak', 'R', 'pytest.ini'), file('npm.cmd', 'A'), file('npm.exe', 'R', 'tools/npm.exe'), file('package.json'), file('a/package.json.bak', 'R', 'a/package.json')];
+  const found = checkDefinitions(files, ['./scripts/ci.sh', 'cd sub && bin/test', 'npm test'], 'sub/.vscode/settings.json');
+  assert.deepStrictEqual(
+    found.map((d) => [d.file.path, d.kind]),
+    [...runs.map((f) => [f.path, 'runs']), ...covers.map((f) => [f.path, 'covers']), ['pytest.ini.bak', 'covers'], ['npm.cmd', 'runs'], ['npm.exe', 'runs'], ['package.json', 'manifest'], ['a/package.json.bak', 'runs']],
+  );
+});
+
+test('manifestChanges names the scripts, packageManager and test settings that changed', () => {
+  const before = JSON.stringify({ version: '1', scripts: { test: 'vitest run', build: 'tsc' }, packageManager: 'pnpm@9.0.0', jest: {} });
+  const after = JSON.stringify({ version: '2', scripts: { test: 'vitest run --exclude x', build: 'tsc', pretest: 'x' }, packageManager: 'pnpm@10.0.0', jest: { a: 1 } });
+  assert.deepStrictEqual(manifestChanges('package.json', before, after), { runs: true, keys: ['test', 'pretest', 'packageManager "pnpm@9.0.0" → "pnpm@10.0.0"', 'jest'] });
+  assert.deepStrictEqual(manifestChanges('package.json', '{"version":"1"}', '{"version":"2","eslintConfig":{}}'), { runs: false, keys: ['eslintConfig'] });
+  assert.strictEqual(manifestChanges('package.json', '{"version":"1"}', '{"version":"2"}'), undefined);
+  assert.deepStrictEqual(manifestChanges('sub/composer.json', '{"scripts":{"test":"phpunit"}}', ''), { runs: true, keys: ['test'] });
+  assert.strictEqual(manifestChanges('composer.json', '{"jest":1}', '{"jest":2}'), undefined);
+  assert.deepStrictEqual(manifestChanges('package.json', '{', '{}'), { runs: true, keys: [] });
 });
 
 test('hashObjects gives every file an id, even when some of them git cannot hash', async (t) => {

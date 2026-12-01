@@ -13,6 +13,7 @@
     generated: 'A lock file or generated file, which needs no step',
     'not found': 'There is no such file in the version under review',
   };
+  const CHECK_ICONS = { failing: 'x', reported: 'circle', notRun: 'dash', outdated: 'circle', pending: 'outdated' };
   const VIEWED = {
     unviewed: ['circle', 'Mark as viewed'],
     viewed: ['resolved', 'Mark as not viewed'],
@@ -177,6 +178,8 @@
     diff: '<path d="M3.75 1.75h5l3.5 3.5v9h-8.5z"/><path d="M8 5.5v3.5M6.25 7.25h3.5M6.25 11.5h3.5"/>',
     finish: '<circle cx="8" cy="8" r="6.25"/><path d="m5.5 8.25 1.75 1.75 3.25-3.5"/>',
     check: '<path d="m3.25 8.5 3 3 6.5-7"/>',
+    x: '<path d="m4.5 4.5 7 7M11.5 4.5l-7 7"/>',
+    dash: '<path d="M4.5 8h7"/>',
     refresh: '<path d="M13.25 8a5.25 5.25 0 1 1-1.2-3.3"/><path d="M13.5 2.25v3h-3"/>',
     reopen: '<path d="M3 8a5 5 0 1 0 1.46-3.54"/><path d="M3.25 2.25v2.5h2.5"/>',
     edit: '<path d="M10.75 2.5 13.5 5.25 6 12.75H3.25V10z"/>',
@@ -437,10 +440,10 @@
     const layout = part('layout', wide.matches, () => h('div', { class: 'layout' }));
     if (wide.matches) {
       // The rail comes first, so the keyboard reaches the status and files before the threads
-      const rail = place(part('rail', 0, () => h('aside', { class: 'rail', 'aria-label': 'Status and files' })), [statusCard(), filesCard()]);
+      const rail = place(part('rail', 0, () => h('aside', { class: 'rail', 'aria-label': 'Status and files' })), [statusCard(), checksCard(), filesCard()]);
       place(layout, [rail.childNodes.length ? rail : null, content]);
     } else {
-      place(layout, [statusCard(), content, filesCard()]);
+      place(layout, [statusCard(), checksCard(), content, filesCard()]);
     }
     place(app, [topbar(), header(), layout]);
     for (const key of parts.keys()) if (!used.has(key)) parts.delete(key);
@@ -695,6 +698,75 @@
           : null,
       ),
     );
+  }
+
+  // How the agent says it verified the change, and whether that is about the code on screen. Agent text sits in
+  // elements of its own, apart from Prereview's status.
+  function checksCard() {
+    const c = state.checks;
+    if (!state.files.length && !state.threads.length && !c.rows.length && !c.unreadable) return null;
+    return part('checks', c, () =>
+      h(
+        'section',
+        { class: 'card checks-card', 'aria-label': 'Checks', 'data-flip': 'checks' },
+        h('div', { class: 'card-head' }, h('strong', {}, 'Checks'), h('span', { class: 'checks-summary muted' }, c.summary)),
+        c.rows.length
+          ? h('ul', { class: 'check-list' }, c.rows.map(checkRow))
+          : c.unreadable
+            ? null
+            : h(
+                'div',
+                { class: 'checks-section muted' },
+                'Nothing reported yet. The agent reports the checks it ran and what it tried by hand when it picks up the review, and again after it changes the code.',
+              ),
+        c.unreadable
+          ? h(
+              'div',
+              { class: 'checks-section unreadable' },
+              h('span', { class: 'muted' }, `${plural(c.unreadable, 'check')} in the review file can't be read.`),
+              button('Open review file', 'ghost', () => post({ type: 'openReviewFile' })),
+            )
+          : null,
+        c.error ? h('div', { class: 'checks-section muted' }, "Prereview can't tell which code the checks are about: ", h('span', { class: 'agent-text' }, c.error)) : null,
+        c.edits.length
+          ? h(
+              'div',
+              { class: 'checks-section checks-edits' },
+              icon('prereview', 'mark'),
+              h('span', {}, 'This change edits how checks run:'),
+              c.edits.map((e) =>
+                h(
+                  'button',
+                  { class: 'plain check-edit', type: 'button', title: 'Open in diff', onclick: () => post({ type: 'openFile', path: e.file }) },
+                  h('span', { class: 'agent-text file-name' }, e.label),
+                  e.detail ? h('span', { class: 'agent-text muted' }, `(${e.detail})`) : null,
+                ),
+              ),
+            )
+          : null,
+      ),
+    );
+  }
+
+  function checkRow(r) {
+    return h(
+      'li',
+      { class: `check ${r.tone}` },
+      icon(CHECK_ICONS[r.tone], 'check-icon'),
+      h('span', { class: 'check-name agent-text' }, r.name),
+      r.command ? h('span', { class: 'check-command agent-text' }, r.command) : null,
+      h('span', { class: 'check-status' }, r.status),
+      r.note ? h('div', { class: 'check-note' }, '“', h('span', { class: 'agent-text' }, r.note), '”') : null,
+    );
+  }
+
+  function showChecks() {
+    const card = app.querySelector('.checks-card');
+    if (!card) return;
+    card.scrollIntoView({ behavior: reduceMotion() ? 'auto' : 'smooth', block: 'nearest' });
+    card.classList.remove('flash');
+    void card.offsetWidth;
+    card.classList.add('flash');
   }
 
   function meter(label, value, segments) {
@@ -1001,6 +1073,16 @@
             ),
           )
         : null,
+      part('verification', state.checks.summary, () =>
+        h(
+          'button',
+          { class: 'plain walkthrough-section verification', type: 'button', title: 'Show the checks', onclick: showChecks },
+          icon('prereview', 'mark'),
+          h('span', { class: 'section-label' }, 'Verification'),
+          h('span', { class: 'verification-summary' }, state.checks.summary),
+          h('span', { class: 'verification-link' }, 'Checks', icon('chevron')),
+        ),
+      ),
     ]);
   }
 

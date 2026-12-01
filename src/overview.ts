@@ -1,6 +1,7 @@
 import { randomBytes } from 'crypto';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { Checks } from './checks';
 import {
   CommentKind,
   REVIEWER,
@@ -72,6 +73,7 @@ export class Overview implements vscode.Disposable {
   constructor(
     private readonly extensionUri: vscode.Uri,
     private readonly openThread: (thread: Thread) => Thenable<unknown>,
+    private readonly checks: Checks,
   ) {}
 
   setReview(review: Review | undefined): void {
@@ -326,6 +328,7 @@ export class Overview implements vscode.Disposable {
       unreadable: data.unreadable,
       description: data.description ? await this.markdown(data.description) : undefined,
       walkthrough: await this.walkthrough(review),
+      checks: await this.checks.view(review),
       handoff: review.handedOff && { at: review.handedOff, changed: review.changedSinceHandoff().length },
       threads,
     };

@@ -5,6 +5,7 @@ import * as path from 'path';
 import { test } from 'node:test';
 import {
   AGENT_INSTRUCTIONS,
+  CHECKS_INSTRUCTIONS,
   REVIEWER,
   ReviewDocument,
   WALKTHROUGH_AGENT_INSTRUCTIONS,
@@ -471,11 +472,46 @@ test('a file needs writing again when its instructions are not the ones for it, 
     [
       rewrite({ agentInstructions: AGENT_INSTRUCTIONS }),
       rewrite({ agentInstructions: 'old' }),
+      rewrite({ agentInstructions: AGENT_INSTRUCTIONS.replace(CHECKS_INSTRUCTIONS + ' ', '') }),
       rewrite({ agentInstructions: AGENT_INSTRUCTIONS, walkthrough: { steps: [] } }),
       rewrite({ agentInstructions: WALKTHROUGH_AGENT_INSTRUCTIONS, walkthrough: { steps: [{ id: 'a' }, { id: 3 }] } }),
       rewrite({ agentInstructions: WALKTHROUGH_AGENT_INSTRUCTIONS, walkthrough: { steps: [{ title: 'No id' }] } }),
       rewrite({ agentInstructions: WALKTHROUGH_AGENT_INSTRUCTIONS }),
     ],
-    [false, true, true, false, true, true],
+    [false, true, true, true, false, true, true],
   );
+});
+
+test('parseReview reads checks under the names agents use, and counts the entries it cannot read', () => {
+  const checks = [
+    { name: 'Types', command: 'npm run typecheck', result: 'passed', ranAt: '2026-11-30T10:41:52Z' },
+    { command: 'npm test', status: 'FAIL', reason: '2 failing' },
+    { description: 'Checkout in the browser', result: 'skipped', note: 'npm run dev' },
+    { name: 'E2E', command: 'npm run e2e', result: 'not-run' },
+    // A manual entry named like a command is another check than the command
+    { name: 'npm test', result: 'ok' },
+    { name: 'Odd', command: 'a\nb', result: 'Not Run' },
+    ...['a\u2028b', 'a\u009bb', 'echo ${HOME}'].map((command) => ({ command, result: 'pass' })),
+    { result: 'passed' },
+    { name: 'No result', result: 'flaky' },
+    { name: 'Again', command: 'npm test', result: 'passed' },
+    { name: 'Wrong type', command: ['npm', 'test'], result: 'passed' },
+    'npm test',
+  ];
+  const data = parseReview(JSON.stringify({ base: 'main', threads: [], checks }));
+  assert.deepStrictEqual(data.checks, [
+    { name: 'Types', command: 'npm run typecheck', result: 'passed', note: undefined, ranAt: '2026-11-30T10:41:52Z' },
+    { name: 'npm test', command: 'npm test', result: 'failed', note: '2 failing', ranAt: undefined },
+    { name: 'Checkout in the browser', command: undefined, result: 'not run', note: 'npm run dev', ranAt: undefined },
+    { name: 'E2E', command: 'npm run e2e', result: 'not run', note: undefined, ranAt: undefined },
+    { name: 'npm test', command: undefined, result: 'passed', note: undefined, ranAt: undefined },
+    { name: 'Odd', command: 'a\nb', result: 'not run', note: undefined, ranAt: undefined },
+    ...['a\u2028b', 'a\u009bb', 'echo ${HOME}'].map((command) => ({ name: command, command, result: 'passed', note: undefined, ranAt: undefined })),
+  ]);
+  assert.strictEqual(data.unreadableChecks, 5);
+  assert.strictEqual(parseReview(JSON.stringify({ base: 'main', checks: { tests: 'passed' } })).unreadableChecks, 1);
+  // Only the agent writes them: Prereview's writes keep them as they are
+  const doc = new ReviewDocument(JSON.stringify({ base: 'main', threads: [], checks }));
+  doc.addThread({}, { id: 'c', author: REVIEWER, body: 'Hi' });
+  assert.deepStrictEqual(JSON.parse(doc.toString()).checks, checks);
 });

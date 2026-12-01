@@ -43,7 +43,8 @@ const tests: [string, () => Promise<void>][] = [
   [
     'opens a review of the working tree and shows the base version of a file',
     async () => {
-      review = (await controller.open(await createReview(root(), 'main', null)))!;
+      const state = { keys: () => [], get: () => undefined, update: async () => {} } as unknown as vscode.Memento;
+      review = (await controller.open(await createReview(root(), 'main', null, state)))!;
       assert.deepStrictEqual(review.files.map((f) => [f.path, f.status, f.added]), [['a.ts', 'M', 1]]);
       const base = await vscode.workspace.openTextDocument(review.baseUri('a.ts'));
       assert.strictEqual(base.getText(), 'one\ntwo\n');
