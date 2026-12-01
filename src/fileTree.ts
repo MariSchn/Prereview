@@ -30,9 +30,10 @@ export function buildTree<T extends { path: string }>(files: T[]): TreeNode<T>[]
   return sort(root.children.map(compact));
 }
 
-// Files in tree order, with lock files and generated files at the end
-export function orderFiles<T extends { path: string; generated?: boolean }>(files: T[]): T[] {
-  return [...flatten(buildTree(files.filter((f) => !f.generated))), ...files.filter((f) => f.generated).sort((a, b) => a.path.localeCompare(b.path))];
+// Files in tree order, with lock files and generated files at the end, or by rank first, lowest first
+export function orderFiles<T extends { path: string; generated?: boolean }>(files: T[], rank?: (file: T) => number): T[] {
+  const order = [...flatten(buildTree(files.filter((f) => !f.generated))), ...files.filter((f) => f.generated).sort((a, b) => a.path.localeCompare(b.path))];
+  return rank ? order.sort((a, b) => rank(a) - rank(b)) : order;
 }
 
 export function flatten<T>(nodes: TreeNode<T>[]): T[] {

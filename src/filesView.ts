@@ -56,10 +56,6 @@ export class FilesView implements vscode.TreeDataProvider<TreeNode<ChangedFile>>
     return this.parents.get(node);
   }
 
-  get orderedFiles(): ChangedFile[] {
-    return flatten(this.roots);
-  }
-
   getChildren(node?: TreeNode<ChangedFile>): TreeNode<ChangedFile>[] {
     if (!node) return this.roots;
     return node.kind === 'folder' ? node.children : [];

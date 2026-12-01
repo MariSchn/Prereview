@@ -37,6 +37,7 @@ The unit tests use `node:test`. They cover git commands and their parsing, the r
 - `src/review.ts`: one review. It reads and writes the review file, asks git for the changed files, tracks viewed files and moves threads along with their code.
 - `src/model.ts`: the review file format and the instructions for agents that are written into every review file.
 - `src/git.ts`: git commands and the parsing of their output.
+- `src/walkthrough.ts`: the walkthrough's reading order and what Prereview works out about its steps.
 - `src/comments.ts`: the comment threads in diff editors, built on the VS Code Comments API.
 - `src/overview.ts`, `media/overview.js`, `media/overview.css`: the overview webview. The extension posts a state object and the webview renders it.
 - `src/reviewsView.ts`, `src/filesView.ts`, `src/fileTree.ts`: the **Reviews** and **Changed Files** views.

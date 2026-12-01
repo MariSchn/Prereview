@@ -1,6 +1,7 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { orderFiles } from './fileTree';
 import { ChangedFile, catBlob, changedFiles, generatedPaths, git, hashObjects, ignoredPaths, mergeBase, revParse, show, worktreeList, worktrees } from './git';
 import { listReviews } from './reviewsView';
 import {
@@ -10,6 +11,7 @@ import {
   REVIEWER,
   REVIEW_AGENT_PROMPT,
   ReviewData,
+  WALKTHROUGH_PROMPT,
   agentPrompt,
   ReviewDocument,
   Thread,
@@ -27,6 +29,7 @@ import {
   suggestions,
   unlinked,
 } from './model';
+import { existingFiles, readingRank, steps, walkthroughState } from './walkthrough';
 
 export const SCHEME = 'prereview';
 const DELETED = 'deleted';
@@ -433,6 +436,24 @@ export class Review implements vscode.Disposable {
     return agentPrompt(vscode.workspace.getConfiguration('prereview').get<string>('reviewAgentPrompt') || REVIEW_AGENT_PROMPT, this.filePath);
   }
 
+  // What to send the agent so it writes a walkthrough, offered only while the review has none
+  walkthroughPrompt(): string {
+    const state = walkthroughState(this.data);
+    if (state === 'unsafeNames') throw new Error("Prereview doesn't offer the walkthrough prompt for branch names with characters a shell treats specially.");
+    if (state !== 'none') throw new Error('The review already has a walkthrough.');
+    return agentPrompt(WALKTHROUGH_PROMPT, this.filePath);
+  }
+
+  // Files in the order to read them: the walkthrough's, then the order of Changed Files
+  ordered(files: ChangedFile[]): ChangedFile[] {
+    return orderFiles(files, readingRank(steps(this.data)));
+  }
+
+  // Which of these paths, outside the diff, are files in the version under review
+  filesAt(paths: string[]): Promise<Set<string>> {
+    return existingFiles(this.root, { dir: this.targetDir, ref: this.targetSha }, paths);
+  }
+
   markRead(ids: string[]): void {
     const now = new Date().toISOString();
     const unread = ids.filter((id) => {
@@ -481,7 +502,8 @@ export class Review implements vscode.Disposable {
 
   // Notes every file as it is now, when the review goes to the agent, to show later what the agent changed
   async handOff(): Promise<void> {
-    await this.syncLines();
+    // A file the agent would read out-of-date instructions or missing step ids in is written again
+    await (this.data.rewrite && !this.fileError ? this.update(() => undefined) : this.syncLines());
     const files = this.files;
     const ids = await this.blobsOf(files, true);
     files.forEach((f, i) => ids[i] && this.blobs.set(f.path, ids[i]!));
@@ -495,6 +517,12 @@ export class Review implements vscode.Disposable {
   // to compare with later.
   async handOffToReviewAgent(): Promise<void> {
     if (!this.fileError) await this.update(() => undefined);
+  }
+
+  // Writes the review file before the agent writes a walkthrough into it: with an empty one to fill in, and the
+  // instructions on how. Nothing is noted to compare with later, as the agent doesn't change the code.
+  handOffForWalkthrough(): Promise<void> {
+    return this.update((doc) => doc.addWalkthrough());
   }
 
   get handedOff(): string | undefined {

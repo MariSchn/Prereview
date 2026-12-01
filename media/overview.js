@@ -8,6 +8,11 @@
   ];
   const FILE_STATUS = { A: 'Added', M: 'Modified', D: 'Deleted', R: 'Renamed' };
   const KINDS = { nit: 'Nit', question: 'Question', blocking: 'Blocking' };
+  const FLAGS = {
+    context: 'The file is unchanged; the step points at it for context',
+    generated: 'A lock file or generated file, which needs no step',
+    'not found': 'There is no such file in the version under review',
+  };
   const VIEWED = {
     unviewed: ['circle', 'Mark as viewed'],
     viewed: ['resolved', 'Mark as not viewed'],
@@ -29,6 +34,8 @@
   let scrolled = false;
   let state = null;
   let composing = false;
+  // The walkthrough step shown open: undefined for the first, null for none
+  let openStep;
   // A thread with new replies counts as read once most of it, or most of the panel for a long one, has been on screen
   // for a moment
   const looking = new Map();
@@ -92,6 +99,7 @@
     editing = null;
     focusTarget = null;
     filesFocus = null;
+    openStep = undefined;
     drafts.clear();
     app.replaceChildren();
     window.scrollTo(0, 0);
@@ -188,6 +196,9 @@
     awaitingYou: '<circle cx="8" cy="8" r="6"/><circle class="f" cx="8" cy="8" r="2.75"/>',
     awaitingAgent: '<circle cx="8" cy="8" r="6"/><path class="f" d="M8 4.25a3.75 3.75 0 0 1 0 7.5z"/>',
     resolved: '<circle class="f" cx="8" cy="8" r="6.75"/><path class="cut" d="m5.25 8.25 1.85 1.85 3.65-3.85"/>',
+    // Prereview's mark, on what it worked out itself rather than read from the agent
+    prereview:
+      '<g transform="scale(0.6667)" stroke-width="1.9"><circle cx="6.1" cy="5.2" r="2.3"/><path d="M6.1 7.5v9"/><circle cx="6.1" cy="18.8" r="2.3"/><circle cx="17.9" cy="18.8" r="2.3"/><path d="M13.4 4.7 11.1 7l2.3 2.3"/><path d="M17.9 13.8v-3.6a3.2 3.2 0 0 0-3.2-3.2"/></g>',
   };
   const AVATAR_GLYPHS = {
     reviewer: [
@@ -419,6 +430,7 @@
       fileProblem(),
       changesProblem(),
       description(),
+      walkthrough(),
       ...groups(),
       state.files.length ? composer() : null,
     ]);
@@ -540,16 +552,22 @@
     );
   }
 
-  // Copies what to tell the agent: the review file's path, with an instruction to address it, or for a review agent, to
-  // review the changes
-  function copyButton(kind, key, reviewAgent = false) {
-    const label = reviewAgent ? 'Copy prompt for review agent' : 'Copy prompt for agent';
+  const COPY = {
+    copyPrompt: ['Copy prompt for agent', 'Copies the review file path with an instruction to address it'],
+    copyReviewAgentPrompt: ['Copy prompt for review agent', 'Copies the review file path with an instruction to review the changes'],
+    copyWalkthroughPrompt: ['Copy prompt', 'Copies the review file path with an instruction to write a walkthrough'],
+  };
+
+  // Copies what to tell an agent: the review file's path, with an instruction to address it, to review the changes or to
+  // write a walkthrough
+  function copyButton(kind, key, type = 'copyPrompt') {
+    const [label, title] = COPY[type];
     let reset;
     const el = button(
       label,
       kind,
       () => {
-        post({ type: reviewAgent ? 'copyReviewAgentPrompt' : 'copyPrompt' });
+        post({ type });
         announce('Prompt copied.');
         el.style.minWidth = `${el.offsetWidth}px`;
         el.replaceChildren(icon('check'), 'Copied');
@@ -562,7 +580,7 @@
       'copy',
       key,
     );
-    el.title = reviewAgent ? 'Copies the review file path with an instruction to review the changes' : 'Copies the review file path with an instruction to address it';
+    el.title = title;
     return el;
   }
 
@@ -872,6 +890,196 @@
     );
   }
 
+  function walkthrough() {
+    const w = state.walkthrough;
+    if (w.state === 'unreadable') {
+      return part('walkthrough-row', w.state, () =>
+        h(
+          'div',
+          { class: 'walkthrough-row', 'data-flip': 'walkthrough' },
+          h('span', { class: 'muted' }, "The walkthrough in the review file can't be read."),
+          button('Open review file', 'ghost', () => post({ type: 'openReviewFile' }), 'file'),
+        ),
+      );
+    }
+    if (w.state !== 'steps') {
+      if (!state.files.length) return null;
+      const text =
+        w.state === 'unsafeNames'
+          ? "No walkthrough. Prereview doesn't offer the prompt for branch names with characters a shell treats specially."
+          : w.asked
+            ? 'Asked the agent for a walkthrough.'
+            : 'No walkthrough. For a large change, the agent that made it can write one.';
+      return part('walkthrough-row', [w.state, w.asked], () =>
+        h(
+          'div',
+          { class: 'walkthrough-row', 'data-flip': 'walkthrough' },
+          h('span', { class: 'muted' }, text),
+          w.state === 'none'
+            ? h(
+                'span',
+                { class: 'handoff' },
+                copyButton('ghost', 'copy:walkthrough', 'copyWalkthroughPrompt'),
+                iconButton('terminal', 'Send to agent terminal', command('sendWalkthroughPromptToTerminal'), 'terminal-button'),
+              )
+            : null,
+        ),
+      );
+    }
+    const open = openStep === null || w.steps.some((s) => s.id === openStep) ? openStep : w.steps[0]?.id;
+    const card = part('walkthrough', 0, () =>
+      h('details', {
+        class: 'card walkthrough',
+        'aria-label': 'Walkthrough',
+        'data-flip': 'walkthrough',
+        open: saved.walkthroughOpen !== false,
+        ontoggle: (event) => {
+          saved.walkthroughOpen = event.target.open;
+          vscode.setState(saved);
+        },
+      }),
+    );
+    const head = part('walkthrough-head', w.steps.length, () =>
+      h(
+        'summary',
+        { class: 'card-head', 'data-key': 'walkthrough' },
+        avatar(false, true),
+        h('span', { class: 'author' }, 'Agent'),
+        h('span', { class: 'muted' }, `wrote a walkthrough · ${plural(w.steps.length, 'step')}`),
+        h('span', { class: 'spacer' }),
+        icon('chevron', 'toggle'),
+      ),
+    );
+    const attention = w.steps.filter((s) => s.attention);
+    const list = place(
+      part('walkthrough-steps', 0, () => h('ol', { class: 'steps' })),
+      w.steps.map((s) => part(`step:${s.id}`, [s, s.id === open, state.files.length], () => stepRow(s, s.id === open))),
+    );
+    return place(card, [
+      head,
+      w.unreadable ? part('walkthrough-unreadable', w.unreadable, () => unreadableRow(`${plural(w.unreadable, 'step')} in the walkthrough can't be read.`)) : null,
+      attention.length
+        ? part('look-closely', [attention, state.files.length], () =>
+            h(
+              'div',
+              { class: 'walkthrough-section' },
+              h('div', { class: 'section-label' }, 'Look closely'),
+              attention.map((s) =>
+                h(
+                  'div',
+                  { class: 'attention-row' },
+                  h('button', { class: 'plain step-number', type: 'button', title: `Step ${s.number}: ${s.title}`, onclick: () => showStep(s.id) }, s.number),
+                  linkify(h('div', { class: 'markdown', html: s.attention })),
+                ),
+              ),
+            ),
+          )
+        : null,
+      list,
+      w.uncovered.length
+        ? part('uncovered', w.uncovered, () =>
+            h(
+              'div',
+              { class: 'walkthrough-section uncovered' },
+              h('div', { class: 'section-label' }, 'Not in the walkthrough'),
+              h(
+                'ul',
+                { class: 'entries' },
+                w.uncovered.map((f) =>
+                  h(
+                    'li',
+                    { class: 'entry fact' },
+                    icon('prereview', 'mark'),
+                    h('button', { class: 'plain entry-link', type: 'button', title: 'Open in diff', onclick: () => post({ type: 'openFile', path: f.path }) }, filePath(f.path)),
+                    h('span', { class: 'added' }, f.added ? `+${f.added}` : ''),
+                    h('span', { class: 'deleted' }, f.deleted ? `−${f.deleted}` : ''),
+                  ),
+                ),
+              ),
+            ),
+          )
+        : null,
+    ]);
+  }
+
+  function stepRow(s, expanded) {
+    return h(
+      'li',
+      { class: `step${expanded ? ' open' : ''}`, 'data-step': s.id },
+      h(
+        'button',
+        {
+          class: 'plain step-head',
+          type: 'button',
+          'aria-expanded': expanded ? 'true' : 'false',
+          'data-key': `step:${s.id}`,
+          onclick: () => {
+            openStep = expanded ? null : s.id;
+            render();
+          },
+        },
+        h('span', { class: 'step-number' }, s.number),
+        h('span', { class: 'step-title' }, s.title),
+        s.attention ? h('span', { class: 'pill attention' }, 'Look closely') : null,
+        s.mechanical ? h('span', { class: 'pill', title: "The agent says this step only renames, moves, reformats or regenerates code. Prereview hasn't checked it." }, 'Mechanical') : null,
+        s.files ? h('span', { class: 'step-files' }, plural(s.files, 'file')) : null,
+      ),
+      expanded
+        ? h(
+            'div',
+            { class: 'step-body' },
+            s.body ? linkify(h('div', { class: 'markdown', html: s.body })) : null,
+            s.code.length
+              ? h(
+                  'ul',
+                  { class: 'entries' },
+                  s.code.map((c) =>
+                    h(
+                      'li',
+                      { class: 'entry' },
+                      h(
+                        'button',
+                        {
+                          class: 'plain entry-link',
+                          type: 'button',
+                          title: c.flag === 'not found' ? undefined : 'Open beside',
+                          disabled: c.flag === 'not found',
+                          onclick: () => post({ type: 'openPath', path: c.file, line: c.line }),
+                        },
+                        filePath(c.file),
+                        c.lines ? h('span', { class: 'entry-lines' }, c.lines) : null,
+                      ),
+                      c.note ? h('span', { class: 'entry-note' }, c.note) : null,
+                      c.flag ? h('span', { class: 'pill fact', title: FLAGS[c.flag] }, icon('prereview', 'mark'), c.flag) : null,
+                    ),
+                  ),
+                )
+              : null,
+            s.unreadable ? unreadableRow(`${s.unreadable} ${s.unreadable === 1 ? 'entry' : 'entries'} of this step can't be read.`) : null,
+          )
+        : null,
+    );
+  }
+
+  function unreadableRow(text) {
+    return h('div', { class: 'walkthrough-section unreadable' }, h('span', { class: 'muted' }, text), button('Open review file', 'ghost', () => post({ type: 'openReviewFile' })));
+  }
+
+  // Opens a step in the walkthrough card and scrolls to it, as from a thread about it
+  function showStep(id) {
+    openStep = id;
+    const card = app.querySelector('details.walkthrough');
+    if (card) card.open = true;
+    render();
+    const row = app.querySelector(`.step[data-step="${CSS.escape(id)}"]`);
+    if (!row) return;
+    row.scrollIntoView({ behavior: reduceMotion() ? 'auto' : 'smooth', block: 'nearest' });
+    row.querySelector('.step-head')?.focus({ preventScroll: true });
+    row.classList.remove('flash');
+    void row.offsetWidth;
+    row.classList.add('flash');
+  }
+
   function emptyComments() {
     return part('empty', 0, () =>
       h(
@@ -880,7 +1088,7 @@
         emptyArt(),
         h('strong', {}, 'No comments yet'),
         h('span', { class: 'muted' }, 'Comment on lines in the diff, leave a general comment below, or have an agent review the changes first.'),
-        h('div', { class: 'empty-actions' }, h('span', { class: 'handoff' }, copyButton('secondary', 'copy:review-agent', true), terminalButton(true))),
+        h('div', { class: 'empty-actions' }, h('span', { class: 'handoff' }, copyButton('secondary', 'copy:review-agent', 'copyReviewAgentPrompt'), terminalButton(true))),
       ),
     );
   }
@@ -959,7 +1167,7 @@
 
   function buildThread(t) {
     const resolved = t.status === 'resolved';
-    const where = t.file ? `${t.file}${t.where ? `, ${t.where}` : ''}` : 'General comment';
+    const where = t.file ? `${t.file}${t.where ? `, ${t.where}` : ''}` : (t.step?.label ?? 'General comment');
     return h(
       'article',
       { class: `card thread ${t.status}${t.unread ? ' unread' : ''}`, 'data-id': t.id, 'data-flip': `${t.id}:${t.status}`, 'aria-label': `${where}, ${t.status === 'awaitingYou' ? 'awaiting you' : t.status === 'awaitingAgent' ? 'awaiting agent' : 'resolved'}` },
@@ -973,7 +1181,14 @@
               icon('file', 'kind'),
               filePath(t.file),
             )
-          : h('span', { class: 'location general' }, icon('comment', 'kind'), 'General comment'),
+          : t.step
+            ? h(
+                'button',
+                { class: 'plain location general', type: 'button', title: 'Show in the walkthrough', 'data-key': `step-thread:${t.id}`, onclick: () => showStep(t.step.id) },
+                icon('comment', 'kind'),
+                t.step.label,
+              )
+            : h('span', { class: 'location general' }, icon('comment', 'kind'), 'General comment'),
         t.where ? h('span', { class: 'where' }, t.where) : null,
         h(
           'span',
