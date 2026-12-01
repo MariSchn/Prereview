@@ -90,7 +90,13 @@ export async function worktrees(root: string): Promise<Map<string, string>> {
 
 // Every worktree of the repository, the main one first, with the branch checked out in it
 export async function worktreeList(root: string): Promise<Worktree[]> {
-  return parseWorktreeList(await git(root, ['worktree', 'list', '--porcelain']));
+  const list = parseWorktreeList(await git(root, ['worktree', 'list', '--porcelain']));
+  // A submodule's main worktree is listed as its git dir, inside the repository's .git/modules
+  const main = list[0];
+  if (main && !(await fs.stat(path.join(main.dir, '.git')).catch(() => undefined))) {
+    main.dir = (await git(main.dir, ['rev-parse', '--show-toplevel']).catch(() => main.dir)).trim();
+  }
+  return list;
 }
 
 export function parseWorktreeList(out: string): Worktree[] {

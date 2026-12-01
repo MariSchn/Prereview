@@ -364,6 +364,8 @@ export class Controller implements vscode.Disposable {
         const root = await this.repository();
         if (!root) throw new Error(vscode.workspace.workspaceFolders ? "This folder isn't in a git repository." : 'Open a folder inside a git repository first.');
         const filePath = await pickReview(root, this.reviews.suggestions);
+        // The list doesn't watch folders a new review may go in, such as a submodule's other worktrees
+        if (filePath) void this.reviews.refresh();
         if (filePath && (await this.open(filePath))) overview.show();
       }),
       command('prereview.reviewWorktree', async (suggestion: Suggestion) => {

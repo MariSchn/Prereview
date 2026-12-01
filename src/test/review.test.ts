@@ -551,6 +551,16 @@ test("a submodule's changes are reviewed in the submodule, and its review is lis
     const review = await Review.load(filePath, new fake.Memento(), sub);
     assert.deepStrictEqual(review.files.map((f) => [f.path, f.added]), [['lib.ts', 1]]);
     review.dispose();
+    // A branch checked out in the submodule itself is reviewed there, not in its git dir
+    await git(sub, ['checkout', '-q', '-b', 'feature']);
+    fs.writeFileSync(path.join(sub, 'new.ts'), lines('new'));
+    await git(sub, ['add', 'new.ts']);
+    await git(sub, ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'new']);
+    const branchReview = await createReview(sub, 'main', 'feature');
+    assert.strictEqual(path.dirname(branchReview), path.join(sub, '.prereview'));
+    const onBranch = await Review.load(branchReview, new fake.Memento(), sub);
+    assert.deepStrictEqual(onBranch.files.map((f) => [f.path, f.added]), [['new.ts', 1]]);
+    onBranch.dispose();
     // The repository's own reviews are still its own
     assert.strictEqual(await reviewRoot(root, await createReview(root, 'main', null)), root);
   } finally {
