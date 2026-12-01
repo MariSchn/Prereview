@@ -219,8 +219,27 @@ export interface FileInSteps {
 export function filesInSteps(steps: Step[], files: ChangedFile[], uncovered?: Set<string>): Map<string, FileInSteps> {
   const found = new Map<string, FileInSteps>();
   if (!steps.length) return found;
+  // Each entry's file is looked up once, so a step naming thousands of files stays fast
+  const byPath = new Map<string, ChangedFile>();
+  const byOldPath = new Map<string, ChangedFile>();
+  for (const f of files) {
+    if (!byPath.has(f.path)) byPath.set(f.path, f);
+    if (f.oldPath !== undefined && !byOldPath.has(f.oldPath)) byOldPath.set(f.oldPath, f);
+  }
+  const byFile = new Map<ChangedFile, { step: Step; number: number; refs: CodeRef[] }[]>();
+  steps.forEach((step, i) => {
+    for (const c of step.code) {
+      const file = byPath.get(c.file) ?? byOldPath.get(c.file);
+      if (!file) continue;
+      const list = byFile.get(file) ?? [];
+      const last = list[list.length - 1];
+      if (last?.number === i + 1) last.refs.push(c);
+      else list.push({ step, number: i + 1, refs: [c] });
+      byFile.set(file, list);
+    }
+  });
   for (const file of files) {
-    const named = steps.map((step, i) => ({ step, number: i + 1, refs: step.code.filter((c) => changedFileOf(c.file, files) === file) })).filter((s) => s.refs.length);
+    const named = byFile.get(file) ?? [];
     const label = file.generated
       ? undefined
       : !named.length
