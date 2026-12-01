@@ -10,7 +10,7 @@ import { FileError, Thread, ThreadStatus, checkPastable, countStatuses, describe
 import { Overview, VIEW_TYPE, confirmDelete } from './overview';
 import { Review, ReviewChange, SCHEME, contentProvider, createReview, deleteReview } from './review';
 import { ReviewEntry, ReviewsView, Suggestion, allReviews, countsLabel, entryLabel, reviewRoot } from './reviewsView';
-import { Stop, TourStep, steps, walkthroughState } from './walkthrough';
+import { Stop, TourStep, currentStop, steps, walkthroughState } from './walkthrough';
 
 const ACTIVE_KEY = 'prereview.activeReview';
 const TERMINAL_KEY = 'prereview.agentTerminal';
@@ -352,7 +352,7 @@ export class Controller implements vscode.Disposable {
     const review = this.review;
     const plan = review && this.touring ? await review.tourSteps() : [];
     if (version !== this.tourVersion) return;
-    const at = review && locate(plan, review.tour.stop);
+    const at = review && currentStop(plan, review.tour);
     let documents: string[] = [];
     if (review && at) {
       const stop = at.step.stops[at.index];
@@ -373,7 +373,7 @@ export class Controller implements vscode.Disposable {
     const review = this.review;
     if (!review) return;
     this.touring = true;
-    await review.setTour({ ...review.tour, stop: stop.key });
+    await review.setTour({ ...review.tour, stop: stop.key, step: stop.step, entry: stop.entry });
     const at = new vscode.Position(line - 1, 0);
     const selection = new vscode.Range(at, at);
     const viewColumn = beside ? vscode.ViewColumn.Beside : undefined;
@@ -392,7 +392,7 @@ export class Controller implements vscode.Disposable {
     const review = this.review;
     if (!review) return;
     const plan = await review.tourSteps();
-    const at = locate(plan, review.tour.stop);
+    const at = currentStop(plan, review.tour);
     if (at && !at.step.reviewed) return this.openStop(at.step.stops[at.index], beside);
     const next = plan.find((t) => !t.reviewed && t.stops.length);
     if (!next) return void vscode.window.showInformationMessage("That's the whole walkthrough.");
@@ -406,15 +406,18 @@ export class Controller implements vscode.Disposable {
     const review = this.review;
     if (!review) return;
     const plan = await review.tourSteps();
-    const at = locate(plan, review.tour.stop);
+    const at = currentStop(plan, review.tour);
     if (!at || !this.touring) return this.continueTour();
     const stop = at.step.stops[at.index];
     const visited = [...new Set([...review.tour.visited, stop.key])];
-    await review.setTour({ stop: stop.key, visited });
     const after = at.step.stops.slice(at.index + 1);
     const unvisited = (stops: Stop[]) => stops.find((s) => !visited.includes(s.key));
     const next = (at.step.step ? after[0] : unvisited(after)) ?? (at.step.reviewed ? undefined : unvisited(at.step.stops));
-    if (next) return this.openStop(next);
+    if (next) {
+      await review.setTour({ ...review.tour, visited });
+      return this.openStop(next);
+    }
+    // Completing the step notes the last visit, so undo takes it back too
     if (!at.step.reviewed) await this.completeStep(at.step);
     await this.goToNextStep(at.step);
   }
@@ -423,7 +426,7 @@ export class Controller implements vscode.Disposable {
     const review = this.review;
     if (!review) return;
     const plan = await review.tourSteps();
-    const at = locate(plan, review.tour.stop);
+    const at = currentStop(plan, review.tour);
     if (!at || !this.touring) return this.continueTour();
     const before = at.index > 0 ? at.step.stops[at.index - 1] : plan.slice(0, at.i).reverse().find((t) => t.stops.length)?.stops.at(-1);
     if (!before) return void vscode.window.showInformationMessage('This is the first stop of the walkthrough.');
@@ -434,7 +437,7 @@ export class Controller implements vscode.Disposable {
   private async markStepReviewed(): Promise<void> {
     const review = this.review;
     if (!review) return;
-    const at = locate(await review.tourSteps(), review.tour.stop);
+    const at = currentStop(await review.tourSteps(), review.tour);
     if (!at) return void vscode.window.showInformationMessage('Start the walkthrough first.');
     await this.completeStep(at.step);
     await this.goToNextStep(at.step);
@@ -444,9 +447,7 @@ export class Controller implements vscode.Disposable {
   // nothing unread in
   private async completeStep(step: TourStep): Promise<void> {
     const review = this.review!;
-    if (step.step) return review.setStepReviewed(step.step, true);
-    await review.setTour({ ...review.tour, visited: [...new Set([...review.tour.visited, ...step.stops.map((s) => s.key)])] });
-    await review.setViewed(review.completed(review.files.filter((f) => step.stops.some((s) => s.file === f.path))), true);
+    await (step.step ? review.setStepReviewed(step.step, true) : review.visitStops(step.stops));
   }
 
   // Opens the next step not reviewed after this one, or else before it
@@ -463,7 +464,7 @@ export class Controller implements vscode.Disposable {
   private async showSinceReviewed(id?: string): Promise<void> {
     const review = this.review;
     if (!review) return;
-    id ??= locate(await review.tourSteps(), review.tour.stop)?.step.step?.id;
+    id ??= currentStop(await review.tourSteps(), review.tour)?.step.step?.id;
     const step = steps(review.data).find((s) => s.id === id);
     const files = step ? review.sinceReviewed(step) : [];
     if (!step || !files.length) {
@@ -490,7 +491,7 @@ export class Controller implements vscode.Disposable {
   private async openNoteLink(file: string, line?: number): Promise<void> {
     const review = this.review;
     if (!review) return;
-    const at = locate(await review.tourSteps(), review.tour.stop);
+    const at = currentStop(await review.tourSteps(), review.tour);
     const stop = at?.step.stops.find((s) => s.file === file && (!s.lines || line === undefined || (line >= s.lines.start && line <= s.lines.end)));
     if (stop) return this.openStop(stop, false, line ?? stop.line);
     const pos = line ? new vscode.Position(line - 1, 0) : undefined;
@@ -824,15 +825,6 @@ function statusText(counts: Record<ThreadStatus, number>): string {
   if (counts.awaitingAgent) return `$(comment-discussion) ${counts.awaitingAgent} awaiting agent`;
   if (counts.resolved) return '$(pass) All threads resolved';
   return '$(comment-discussion) Review';
-}
-
-// Where the tour's current stop is in the tour
-function locate(plan: TourStep[], key: string | undefined): { step: TourStep; i: number; index: number } | undefined {
-  for (const [i, step] of plan.entries()) {
-    const index = step.stops.findIndex((s) => s.key === key);
-    if (index >= 0) return { step, i, index };
-  }
-  return undefined;
 }
 
 // Where to start in a step: its first stop not visited, or its first

@@ -36,19 +36,20 @@ import {
   StepMark,
   StepRecord,
   StepState,
+  Stop,
   TourStep,
   changedFileOf,
   completedFiles,
   coverage,
   existingFiles,
   hunkKey,
+  isStopOf,
   readingRank,
   stepChange,
   stepFiles,
   stepHash,
   stepState,
   steps,
-  stopKey,
   tourSteps,
   uncoveredStops,
   walkthroughState,
@@ -197,9 +198,11 @@ export interface ReviewChange {
   external: boolean;
 }
 
-// The tour's current stop, by its key, and the stops it visited
+// The tour's current stop, by its key and its step and entry, and the stops it visited
 export interface TourState {
   stop?: string;
+  step?: string;
+  entry?: number;
   visited: string[];
 }
 
@@ -671,9 +674,8 @@ export class Review implements vscode.Disposable {
     else delete marks[step.id];
     await this.saveMarks(marks);
     const ticks = await this.applyViewed(reviewed ? this.completed(mine) : mine.filter((f) => this.viewState(f) !== 'unviewed'), reviewed);
-    const keys = new Set(step.code.map((_, k) => stopKey(step.id, k)));
-    const visits = this.tourState.visited.filter((k) => keys.has(k));
-    if (visits.length) await this.setTour({ ...this.tourState, visited: this.tourState.visited.filter((k) => !keys.has(k)) });
+    const visits = this.tourState.visited.filter((k) => isStopOf(step, k));
+    if (visits.length) await this.setTour({ ...this.tourState, visited: this.tourState.visited.filter((k) => !isStopOf(step, k)) });
     if (!reviewed && !before && !ticks && !visits.length) return;
     this.undoable(async () => {
       const marks = { ...this.marks };
@@ -685,7 +687,20 @@ export class Review implements vscode.Disposable {
     });
   }
 
-  // Of these files, the ones not yet viewed whose every hunk a reviewed step claims, or no step claims and the tour visited
+  // Notes these stops of the changes no step claims visited, and ticks the files that leaves nothing unread in. Undo
+  // takes back both at once.
+  async visitStops(stops: Stop[]): Promise<void> {
+    const added = stops.map((s) => s.key).filter((k) => !this.tourState.visited.includes(k));
+    if (added.length) await this.setTour({ ...this.tourState, visited: [...this.tourState.visited, ...added] });
+    const ticks = await this.applyViewed(this.completed(this.files.filter((f) => stops.some((s) => s.file === f.path))), true);
+    if (!added.length && !ticks) return;
+    this.undoable(async () => {
+      await this.setTour({ ...this.tourState, visited: this.tourState.visited.filter((k) => !added.includes(k)) });
+      if (ticks) await this.restoreViewed(ticks);
+    });
+  }
+
+  // Of these files, the ones not yet viewed that every step naming them is reviewed for, with each hunk no step claims visited
   completed(files: ChangedFile[]): ChangedFile[] {
     const { hunks } = this;
     if (!hunks) return [];

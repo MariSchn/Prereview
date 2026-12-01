@@ -286,7 +286,8 @@ export function stepState<T extends { path: string }>(
   return mark.hash === stepHash(step) && files.every((f) => mark.blobs[f.path] === blob(f)) ? 'reviewed' : 'changed';
 }
 
-// The changed files whose every hunk a reviewed step claims, or no step claims and the tour visited
+// The changed files every step naming them is reviewed for, whose every hunk such a step claims or the tour visited.
+// So a tick never makes a step that names the file reviewed.
 export function completedFiles(
   steps: Step[],
   reviewed: (step: Step) => boolean,
@@ -297,10 +298,8 @@ export function completedFiles(
   return files.filter((file) => {
     if (file.generated) return false;
     const refs = steps.flatMap((step) => step.code.filter((c) => changedFileOf(c.file, files) === file).map((ref) => ({ step, ref })));
-    return (hunks.get(file.path) ?? []).every((h) => {
-      const by = refs.filter((r) => claims(r.ref, h));
-      return by.length ? by.some((r) => reviewed(r.step)) : visited(file.path, h);
-    });
+    if (!refs.every((r) => reviewed(r.step))) return false;
+    return (hunks.get(file.path) ?? []).every((h) => refs.some((r) => claims(r.ref, h)) || visited(file.path, h));
   });
 }
 
@@ -329,8 +328,33 @@ export interface TourStep {
   reviewed: boolean;
 }
 
-export function stopKey(step: string, entry: number): string {
-  return JSON.stringify([step, entry]);
+// A step's stops are keyed by their entry's file, lines and note, and which of the step's entries alike it is, so a
+// visit stays with its entry when the agent rewrites the step
+export function stopKeys(step: Step): string[] {
+  const seen = new Map<string, number>();
+  return step.code.map((c) => {
+    const entry = JSON.stringify([c.file, c.startLine, c.endLine, c.note]);
+    const same = seen.get(entry) ?? 0;
+    seen.set(entry, same + 1);
+    return JSON.stringify({ step: step.id, entry, same });
+  });
+}
+
+// Whether a key is one of the step's stops, also one from before the agent rewrote its entry
+export function isStopOf(step: Step, key: string): boolean {
+  return JSON.parse(key).step === step.id;
+}
+
+// Where the tour's current stop is: by its key, or once the agent rewrote its entry, by its step and entry
+export function currentStop(plan: TourStep[], at: { stop?: string; step?: string; entry?: number }): { step: TourStep; i: number; index: number } | undefined {
+  const find = (match: (stop: Stop) => boolean) => {
+    for (const [i, step] of plan.entries()) {
+      const index = step.stops.findIndex(match);
+      if (index >= 0) return { step, i, index };
+    }
+    return undefined;
+  };
+  return find((s) => s.key === at.stop) ?? (at.step === undefined ? undefined : find((s) => s.step === at.step && s.entry === at.entry));
 }
 
 // Changes no step claims are keyed by their path, their content and which of the file's hunks with that content they
@@ -368,6 +392,7 @@ export interface TourContext {
 export function tourSteps(steps: Step[], files: ChangedFile[], hunks: Map<string, Hunk[]> | undefined, context: TourContext): TourStep[] {
   const entries = steps.map((step, i): TourStep => {
     const since = context.since(step);
+    const keys = stopKeys(step);
     const stops = step.code.flatMap((ref, k): Stop[] => {
       const file = changedFileOf(ref.file, files);
       if (!file && !context.present.has(ref.file)) return [];
@@ -375,8 +400,8 @@ export function tourSteps(steps: Step[], files: ChangedFile[], hunks: Map<string
       const claimed = file && !file.generated ? (hunks?.get(file.path) ?? []).filter((h) => claims(ref, h)) : [];
       const place = file?.status === 'D' ? { note: 0, line: 1 } : notePlace(ref, claimed);
       const lines = ref.startLine === undefined ? undefined : { start: ref.startLine, end: ref.endLine ?? ref.startLine };
-      const whitespace = claimed.some((h) => h.whitespace) || undefined;
-      return [{ key: stopKey(step.id, k), step: step.id, entry: k, file: file?.path ?? ref.file, lines, ...place, since: !!since?.length || undefined, whitespace }];
+      const whitespace = (claimed.length > 0 && claimed.every((h) => h.whitespace)) || undefined;
+      return [{ key: keys[k], step: step.id, entry: k, file: file?.path ?? ref.file, lines, ...place, since: !!since?.length || undefined, whitespace }];
     });
     return { step, number: i + 1, stops, reviewed: context.reviewed(step) };
   });

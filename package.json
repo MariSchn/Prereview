@@ -732,12 +732,12 @@
         {
           "command": "prereview.previousStop",
           "group": "inline@1",
-          "when": "commentController == prereview-walkthrough"
+          "when": "commentController == prereview-walkthrough && commentThread == current"
         },
         {
           "command": "prereview.nextStop",
           "group": "inline@2",
-          "when": "commentController == prereview-walkthrough"
+          "when": "commentController == prereview-walkthrough && commentThread == current"
         },
         {
           "command": "prereview.markStepReviewed",

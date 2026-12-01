@@ -10,7 +10,7 @@ import { git, repoRoot } from '../git';
 import { AGENT_INSTRUCTIONS, REVIEWER, WALKTHROUGH_AGENT_INSTRUCTIONS } from '../model';
 import { Review, contentProvider, createReview, deleteReview } from '../review';
 import { ReviewsView, allReviews, listReviews, reviewRoot } from '../reviewsView';
-import { steps } from '../walkthrough';
+import { steps, stopKeys } from '../walkthrough';
 
 // A repository with `base` committed on main and the review folder ignored, as Prereview leaves it
 async function repo(base: Record<string, string>) {
@@ -1017,13 +1017,15 @@ test('marking a step reviewed ticks the files it completes, undo takes both back
     await until(() => !!review.coverage());
     const step = (id: string) => steps(review.data).find((s) => s.id === id)!;
     const viewed = () => review.files.filter((f) => review.viewState(f) === 'viewed').map((f) => f.path);
-    // The mark forgets the tour's visits to the step, so a later tour of it visits each stop again; undo brings them back
+    // The mark forgets the tour's visits to the step, also those from before the agent rewrote an entry, so a later
+    // tour of it visits each stop again; undo brings them back
     const visit = (await review.tourSteps())[0].stops[0].key;
-    await review.setTour({ stop: visit, visited: [visit] });
+    const rewritten = stopKeys({ ...step('a'), code: [{ file: 'cart.ts', note: 'old' }] })[0];
+    await review.setTour({ stop: visit, visited: [visit, rewritten] });
     await review.setStepReviewed(step('a'), true);
     assert.deepStrictEqual(review.tour.visited, []);
     await review.undo();
-    assert.deepStrictEqual([review.stepState(step('a')), review.tour.visited], ['unreviewed', [visit]]);
+    assert.deepStrictEqual([review.stepState(step('a')), review.tour.visited], ['unreviewed', [visit, rewritten]]);
     await review.setStepReviewed(step('a'), true);
     // cart.ts waits for step b
     assert.deepStrictEqual([review.stepState(step('a')), review.stepState(step('b')), viewed()], ['reviewed', 'unreviewed', []]);

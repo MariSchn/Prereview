@@ -387,6 +387,8 @@ export class WalkthroughNotes implements vscode.Disposable {
       // An undefined range puts the note above the file's first line
       const thread = this.controller.createCommentThread(note.uri, range as vscode.Range, []);
       thread.canReply = false;
+      // Next and Previous Stop move from the current stop, so only its note shows them
+      thread.contextValue = note.open ? 'current' : undefined;
       thread.label = step.step ? `Step ${step.number} of ${steps} · ${step.step.title}` : 'Not in the walkthrough';
       thread.collapsibleState = note.open ? vscode.CommentThreadCollapsibleState.Expanded : vscode.CommentThreadCollapsibleState.Collapsed;
       thread.comments = note.comments.map((c) => {

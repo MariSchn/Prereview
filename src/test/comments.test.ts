@@ -9,7 +9,7 @@ import { CommentsController, ReviewComment, WalkthroughNotes } from '../comments
 import { Controller } from '../controller';
 import { git } from '../git';
 import { Review, createReview } from '../review';
-import { stopKey, steps } from '../walkthrough';
+import { stopKeys, steps } from '../walkthrough';
 
 test('a review change redraws only the threads it changed, and an edit survives new replies', async () => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-')));
@@ -133,6 +133,8 @@ test("the tour's notes sit above their code without a reply box, link mentions t
     const [three, added]: any[] = fake.commentThreads.slice(before);
     assert.deepStrictEqual([three.range?.start.line, added.range], [1, undefined]);
     assert.deepStrictEqual([three.canReply, three.label, three.collapsibleState, added.collapsibleState], [false, 'Step 1 of 1 · Count', fake.CommentThreadCollapsibleState.Expanded, fake.CommentThreadCollapsibleState.Collapsed]);
+    // Next and Previous Stop show only on the current stop's note
+    assert.deepStrictEqual([three.contextValue, added.contextValue], ['current', undefined]);
     const [agent] = three.comments;
     assert.strictEqual(agent.label, '1 of 2');
     assert.match(agent.body.value, /^Counts to three\.\n\nHere: Adds three, used in \[`new\.ts:1`\]\(command:prereview\.openNoteLink\?.*\)\n\nLook closely: Off by one\?$/);
@@ -195,7 +197,12 @@ test('V on a stop walks the tour: a step is reviewed once each of its stops was 
     const notes = fake.commentThreads.filter((t) => !t.disposed && t.label === 'Step 1 of 2 · One');
     assert.deepStrictEqual(notes.map((t) => [t.range?.start.line, t.collapsibleState]), [[1, fake.CommentThreadCollapsibleState.Expanded], [1, fake.CommentThreadCollapsibleState.Collapsed]]);
     // Skipping the first stop, V at the step's last one goes back to it
-    await (controller as any).openStopByKey(stopKey('one', 1), 'b.ts');
+    await (controller as any).openStopByKey(stopKeys(step('one'))[1], 'b.ts');
+    // The agent rewriting the current entry's note keeps it the current stop
+    fs.writeFileSync(filePath, JSON.stringify({ ...data, walkthrough: { steps: [{ ...walkthrough.steps[0], code: ['a.ts:3', { file: 'b.ts', note: 'Clarified' }] }, walkthrough.steps[1]] } }));
+    await review.refresh();
+    await settled();
+    assert.strictEqual(fake.commentThreads.filter((t) => !t.disposed && t.label === 'Step 1 of 2 · One').length, 2);
     await run('nextStop');
     assert.deepStrictEqual(opened.slice(1), ['b.ts:3', 'a.ts:3']);
     assert.strictEqual(review.stepState(step('one')), 'unreviewed');
@@ -207,6 +214,9 @@ test('V on a stop walks the tour: a step is reviewed once each of its stops was 
     assert.deepStrictEqual([viewed(), opened.at(-1)], [['a.ts', 'b.ts'], 'promo.ts:3']);
     await run('nextStop');
     assert.deepStrictEqual(viewed(), ['a.ts', 'b.ts', 'promo.ts']);
+    // Undo takes back finishing the changes no step claims at once: its visits and the ticks
+    await review.undo();
+    assert.deepStrictEqual([viewed(), (await review.tourSteps()).find((t) => !t.step)?.reviewed], [['a.ts', 'b.ts'], false]);
     // Opening a file from Changed Files leaves the tour
     await run('openDiff');
     await settled();

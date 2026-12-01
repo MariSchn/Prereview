@@ -44,3 +44,8 @@ test('the task type checks run as is declared, with the properties that tell two
   assert.deepStrictEqual([definition.properties.review.type, definition.properties.command.type], ['string', 'string']);
   assert.ok(source.includes('{ type: TASK_TYPE, review: filePath, command }') && source.includes("const TASK_TYPE = 'prereview'"));
 });
+
+test("Next and Previous Stop show only on the current stop's note, as they move from the current stop", () => {
+  const notes = pkg.contributes.menus['comments/commentThread/title'].filter((m: { command: string }) => ['prereview.nextStop', 'prereview.previousStop'].includes(m.command));
+  assert.deepStrictEqual(notes.map((m: { when: string }) => m.when), Array(2).fill('commentController == prereview-walkthrough && commentThread == current'));
+});

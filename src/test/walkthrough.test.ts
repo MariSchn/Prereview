@@ -21,7 +21,7 @@ import {
   stepChange,
   stepHash,
   stepState,
-  stopKey,
+  stopKeys,
   threadInStep,
   tourSteps,
   unsafeNames,
@@ -220,7 +220,7 @@ test('the tour takes the steps in order, then the changes no step claims, then t
       ['rename', 1, [['c.ts', 0, 1]]],
     ],
   );
-  assert.deepStrictEqual([steps[0].stops[0].key, steps[2].stops[0].key], [stopKey('cart', 0), hunkKey('a.ts', hunks.get('a.ts')!, hunks.get('a.ts')![1])]);
+  assert.deepStrictEqual([steps[0].stops[0].key, steps[2].stops[0].key], [stopKeys(list[1])[0], hunkKey('a.ts', hunks.get('a.ts')!, hunks.get('a.ts')![1])]);
 });
 
 test("a note goes above the entry's first changed line, after the line a deletion follows, or above the entry without changes", () => {
@@ -274,4 +274,36 @@ test('a file is complete once a reviewed step claims each of its hunks, or no st
   assert.deepStrictEqual(done(['a', 'b'], []), []);
   assert.deepStrictEqual(done(['a', 'b'], [80]), ['cart.ts']);
   assert.deepStrictEqual(done([], [1]), ['promo.ts']);
+});
+
+test("a file waits for every step that names it, so marking one step never makes another reviewed", () => {
+  const files = [changed('a.ts'), changed('b.ts')];
+  const hunks = new Map([['a.ts', [lines(3, 1), lines(15, 1)]], ['b.ts', [lines(1, 1)]]]);
+  const list = [
+    entries('overview', [{ file: 'a.ts' }]),
+    entries('detail', [{ file: 'a.ts', startLine: 15, endLine: 15 }]),
+    // Lines that claim no hunk
+    entries('context', [{ file: 'b.ts', startLine: 9, endLine: 9 }]),
+  ];
+  const done = (reviewed: string[]) => completedFiles(list, (s) => reviewed.includes(s.id), files, hunks, () => true).map((f) => f.path);
+  assert.deepStrictEqual(done(['overview']), []);
+  assert.deepStrictEqual(done(['overview', 'detail']), ['a.ts']);
+  assert.deepStrictEqual(done([]), []);
+  assert.deepStrictEqual(done(['context']), ['b.ts']);
+  const twice = [entries('one', [{ file: 'a.ts' }]), entries('two', [{ file: 'a.ts' }])];
+  assert.deepStrictEqual(completedFiles(twice, (s) => s.id === 'one', files, hunks, () => false), []);
+});
+
+test("a visit stays with its entry when the agent rewrites the step, and a stop with real changes isn't whitespace-only", () => {
+  const files = [changed('a.ts'), changed('b.ts'), changed('c.ts')];
+  const hunks = new Map([['a.ts', [lines(3, 1)]], ['b.ts', [lines(1, 1), { ...lines(5, 1, 1), whitespace: true as const }]], ['c.ts', [lines(1, 1)]]]);
+  const before = tourSteps([entries('other', [{ file: 'b.ts' }, { file: 'c.ts' }])], files, hunks, tour())[0];
+  const visited = new Set([before.stops[0].key]);
+  const after = tourSteps([entries('other', [{ file: 'a.ts', startLine: 3, endLine: 3 }, { file: 'b.ts' }, { file: 'c.ts' }])], files, hunks, tour({ visited }))[0];
+  assert.deepStrictEqual(after.stops.map((s) => [s.file, visited.has(s.key), s.whitespace]), [['a.ts', false, undefined], ['b.ts', true, undefined], ['c.ts', false, undefined]]);
+  assert.strictEqual(after.stops[2].key, before.stops[1].key);
+  // Entries alike are stops of their own
+  assert.strictEqual(new Set(tourSteps([entries('s', [{ file: 'a.ts' }, { file: 'a.ts' }])], files, hunks, tour())[0].stops.map((s) => s.key)).size, 2);
+  const [only] = tourSteps([entries('w', [{ file: 'b.ts', startLine: 5, endLine: 5 }])], files, hunks, tour())[0].stops;
+  assert.strictEqual(only.whitespace, true);
 });

@@ -20,7 +20,7 @@ import {
   withoutSuggestion,
 } from './model';
 import { Position, Review } from './review';
-import { entryFlag, filesInSteps, fixRequest, hunkSpan, notInWalkthrough, stepFiles, stopKey, steps, threadInStep, walkthroughState } from './walkthrough';
+import { currentStop, entryFlag, filesInSteps, fixRequest, hunkSpan, notInWalkthrough, stepFiles, stopKeys, steps, threadInStep, walkthroughState } from './walkthrough';
 
 interface CommentView {
   id: string;
@@ -421,8 +421,9 @@ export class Overview implements vscode.Disposable {
     const counted = list.map((s) => stepFiles(s, files).length > 0);
     const stale = list.filter((_, i) => changes[i]?.kind === 'stale').map((s) => s.id);
     const plan = await review.tourSteps(present);
-    const current = plan.flatMap((t) => t.stops).find((s) => s.key === review.tour.stop);
-    const at = plan.find((t) => current && t.stops.includes(current));
+    const found = currentStop(plan, review.tour);
+    const current = found?.step.stops[found.index];
+    const at = found?.step;
     const next = at && !at.reviewed ? at : plan.find((t) => !t.reviewed && t.stops.length);
     const rest = plan.find((t) => !t.step);
     return {
@@ -447,6 +448,7 @@ export class Overview implements vscode.Disposable {
           const change = changes[i];
           const threads = review.data.threads.filter((t) => threadInStep(s, t, review.position(t), files));
           const flags = s.code.map((c) => entryFlag(c, files, present));
+          const keys = stopKeys(s);
           return {
             id: s.id,
             number: i + 1,
@@ -472,8 +474,8 @@ export class Overview implements vscode.Disposable {
             code: s.code.map((c, k) => {
               const claims = sizes?.claims[k] ?? 0;
               return {
-                key: stopKey(s.id, k),
-                current: current?.key === stopKey(s.id, k),
+                key: keys[k],
+                current: current?.key === keys[k],
                 // A renamed file named by its old path shows and opens at its new one
                 file: files.find((f) => f.oldPath === c.file && f.path !== c.file && !files.some((g) => g.path === c.file))?.path ?? c.file,
                 line: c.startLine,
