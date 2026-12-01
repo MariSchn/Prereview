@@ -199,7 +199,8 @@ test('changedFiles lists a hidden file even when the agent fakes a sparse checko
   }
 });
 
-test('changedFiles lists an edit that kept the size and time, whatever the repository configures', async () => {
+// Windows has no change time that an edit updates, so git can't see such an edit there whatever is configured
+test('changedFiles lists an edit that kept the size and time, whatever the repository configures', { skip: process.platform === 'win32' }, async () => {
   const r = await tempRepo({ 'a.txt': 'aaaa' });
   try {
     const file = path.join(r.root, 'a.txt');
