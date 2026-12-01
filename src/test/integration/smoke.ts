@@ -1,7 +1,10 @@
 // Runs inside VS Code, started by runTests.ts, against its one-file repository.
 import * as assert from 'assert';
+import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { Checks, checkTask, exitOutcome } from '../../checks';
 import { Controller } from '../../controller';
 import { Review, createReview } from '../../review';
 
@@ -28,6 +31,53 @@ async function settles(): Promise<boolean> {
 const root = () => vscode.workspace.workspaceFolders![0].uri.fsPath;
 let controller: Controller;
 let review: Review;
+const windows = process.platform === 'win32';
+// A command that runs until it is stopped
+const LONG = 'node -e "setTimeout(() => {}, 60000)"';
+
+// Runs a command as Prereview runs a check, and returns its process id and exit code. `started` is called when its
+// process starts, `executed` as soon as executeTask returns.
+async function runCheck(
+  command: string,
+  options: { dir?: string; label?: string; started?: (execution: vscode.TaskExecution, pid: number) => unknown; executed?: (execution: vscode.TaskExecution) => unknown } = {},
+): Promise<{ pid?: number; exitCode?: number; ms: number }> {
+  const task = checkTask('smoke', command, options.dir ?? root(), options.label ?? 'Smoke');
+  const mine = (e: vscode.TaskExecution) => e.task.definition.review === 'smoke' && e.task.definition.command === command;
+  const start = Date.now();
+  let pid: number | undefined;
+  const listeners: vscode.Disposable[] = [];
+  try {
+    return await new Promise((resolve, reject) => {
+      setTimeout(() => reject(new Error(`${command} didn't end within 60 seconds`)), 60_000);
+      listeners.push(
+        vscode.tasks.onDidStartTaskProcess((e) => {
+          if (!mine(e.execution)) return;
+          pid = e.processId;
+          void options.started?.(e.execution, e.processId);
+        }),
+        vscode.tasks.onDidEndTaskProcess((e) => {
+          if (mine(e.execution)) resolve({ pid, exitCode: e.exitCode, ms: Date.now() - start });
+        }),
+      );
+      vscode.tasks.executeTask(task).then((execution) => options.executed?.(execution), reject);
+    });
+  } finally {
+    for (const listener of listeners) listener.dispose();
+  }
+}
+
+async function terminalOf(pid: number): Promise<vscode.Terminal | undefined> {
+  for (const terminal of vscode.window.terminals) if ((await terminal.processId) === pid) return terminal;
+  return undefined;
+}
+
+// Types a key into a check's terminal once the command had time to start
+function press(key: string) {
+  return async (_: vscode.TaskExecution, pid: number) => {
+    await sleep(2000);
+    (await terminalOf(pid))?.sendText(key, false);
+  };
+}
 
 const tests: [string, () => Promise<void>][] = [
   [
@@ -116,6 +166,134 @@ const tests: [string, () => Promise<void>][] = [
       const open = () => vscode.window.tabGroups.all.some((g) => g.tabs.some((t) => t.input instanceof vscode.TabInputWebview && t.input.viewType.endsWith('prereview.overview')));
       await until(open);
       assert.ok(open(), 'the overview is open');
+    },
+  ],
+  [
+    'runs a check with the exit code of its command, from a subfolder too',
+    async () => {
+      fs.mkdirSync(path.join(root(), 'sub'), { recursive: true });
+      fs.writeFileSync(path.join(root(), 'sub', 'marker'), '');
+      assert.strictEqual((await runCheck('node -e "process.exit(0)"')).exitCode, 0);
+      assert.strictEqual((await runCheck('node -e "process.exit(1)"')).exitCode, 1);
+      assert.strictEqual((await runCheck('prereview-no-such-command')).exitCode, windows ? 9009 : 127);
+      assert.strictEqual((await runCheck('cd sub && node -e "process.exit(require(\'fs\').existsSync(\'marker\') ? 0 : 3)"')).exitCode, 0);
+    },
+  ],
+  [
+    'runs checks with CI=true, and npx refuses to install what is missing',
+    async () => {
+      assert.strictEqual((await runCheck('node -e "process.exit(process.env.CI === \'true\' ? 0 : 1)"')).exitCode, 0);
+      const npx = await runCheck('npx -p cowsay@1.6.0 cowsay hi');
+      assert.ok(npx.exitCode !== 0 && npx.exitCode !== undefined, `npx exited with ${npx.exitCode}`);
+    },
+  ],
+  [
+    'gives a signal as an exit code, and runs bash',
+    async () => {
+      if (windows) return;
+      assert.strictEqual((await runCheck("sh -c 'kill -9 $$'")).exitCode, 137);
+      assert.strictEqual((await runCheck('node -e "process.abort()"')).exitCode, 134);
+      assert.strictEqual((await runCheck('sleep 30', { started: press('\x03') })).exitCode, 130);
+      assert.strictEqual((await runCheck('sleep 31', { started: press('\x1c') })).exitCode, 131);
+      assert.strictEqual((await runCheck('[[ 1 == 1 ]] && source /dev/null')).exitCode, 0);
+    },
+  ],
+  [
+    'gives a Ctrl+C as no result on Windows, and runs no program the checkout adds in place of a tool',
+    async () => {
+      if (!windows) return;
+      const dir = path.join(root(), 'shadow');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'npm.cmd'), '@exit /b 42\r\n');
+      fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ scripts: { test: 'npm --version', wait: LONG } }));
+      assert.strictEqual((await runCheck('npm --version', { dir })).exitCode, 0);
+      assert.strictEqual((await runCheck('npm test', { dir })).exitCode, 0);
+      for (const command of ['npm run wait', LONG]) {
+        // cmd.exe may ask whether to end a batch file such as npm.cmd instead of ending
+        let hung = false;
+        const started = async (execution: vscode.TaskExecution, pid: number) => {
+          await press('\x03')(execution, pid);
+          await sleep(15_000);
+          hung = true;
+          execution.terminate();
+        };
+        const { exitCode } = await runCheck(command, { dir, started });
+        assert.ok(!hung && exitOutcome(exitCode, true).outcome === 'noResult', `${command} exited with ${exitCode}${hung ? ' after hanging' : ''}`);
+      }
+    },
+  ],
+  [
+    'ends a check without an exit code when it is terminated, its terminal is closed or its checkout is gone',
+    async () => {
+      const terminated = await runCheck(LONG, { started: async (execution) => (await sleep(1000), execution.terminate()) });
+      assert.strictEqual(terminated.exitCode, undefined);
+      const closed = await runCheck(LONG, { started: async (_, pid) => (await sleep(1000), (await terminalOf(pid))?.dispose()) });
+      assert.strictEqual(closed.exitCode, undefined);
+      // Stopped as soon as VS Code has it, and again when its process starts, as Prereview does
+      const stopped = await runCheck(LONG, { executed: (execution) => execution.terminate(), started: (execution) => execution.terminate() });
+      assert.ok(stopped.exitCode === undefined && stopped.ms < 30_000, `exit ${stopped.exitCode} after ${stopped.ms} ms`);
+      const gone = fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-gone-'));
+      fs.rmSync(gone, { recursive: true });
+      const removed = await runCheck('node -e "0"', { dir: gone });
+      assert.ok(removed.pid !== undefined && removed.exitCode === undefined, `pid ${removed.pid}, exit ${removed.exitCode}`);
+    },
+  ],
+  [
+    "reuses a check's terminal for its next run, found by the process id",
+    async () => {
+      const terminals: (vscode.Terminal | undefined)[] = [];
+      const started = async (_: vscode.TaskExecution, pid: number) => terminals.push(await terminalOf(pid));
+      const first = await runCheck('node -e "0"', { label: 'Reused', started });
+      const second = await runCheck('node -e "0"', { label: 'Reused', started });
+      assert.ok(terminals[0], 'the terminal is found by its process id');
+      assert.strictEqual(terminals[1], terminals[0]);
+      assert.notStrictEqual(second.pid, first.pid);
+    },
+  ],
+  [
+    'saves unsaved files before a task with task.saveBeforeRun always, and not with never',
+    async () => {
+      const file = path.join(root(), 'save.txt');
+      fs.writeFileSync(file, 'old');
+      const doc = await vscode.workspace.openTextDocument(file);
+      const edit = new vscode.WorkspaceEdit();
+      edit.replace(doc.uri, new vscode.Range(0, 0, 0, 3), 'new');
+      await vscode.workspace.applyEdit(edit);
+      const saved = 'node -e "process.exit(require(\'fs\').readFileSync(\'save.txt\', \'utf8\') === \'new\' ? 0 : 1)"';
+      const config = vscode.workspace.getConfiguration('task');
+      try {
+        await config.update('saveBeforeRun', 'never', vscode.ConfigurationTarget.Global);
+        assert.deepStrictEqual([(await runCheck(saved)).exitCode, doc.isDirty], [1, true]);
+        await config.update('saveBeforeRun', 'always', vscode.ConfigurationTarget.Global);
+        assert.deepStrictEqual([(await runCheck(saved)).exitCode, doc.isDirty], [0, false]);
+      } finally {
+        await config.update('saveBeforeRun', undefined, vscode.ConfigurationTarget.Global);
+      }
+    },
+  ],
+  [
+    'runs a reported check on a click, after its approval',
+    async () => {
+      const window = vscode.window as { showWarningMessage: unknown };
+      const ask = window.showWarningMessage;
+      window.showWarningMessage = async () => 'Run';
+      assert.notStrictEqual(window.showWarningMessage, ask, "the dialog can't be answered in this VS Code");
+      try {
+        const data = JSON.parse(fs.readFileSync(review.filePath, 'utf8'));
+        fs.writeFileSync(review.filePath, JSON.stringify({ ...data, checks: [{ name: 'Passes', command: 'node -e "0"', result: 'passed' }] }));
+        await until(() => review.data.checks?.length === 1);
+        const checks: Checks = (controller as any).checks;
+        const tone = async (wanted: string) => {
+          for (const end = Date.now() + 30_000; (await checks.view(review)).rows[0]?.tone !== wanted && Date.now() < end; ) await sleep(200);
+          return (await checks.view(review)).rows[0]?.tone;
+        };
+        // Stamped with the code it is about first
+        assert.strictEqual(await tone('reported'), 'reported');
+        await vscode.commands.executeCommand('prereview.runChecks');
+        assert.strictEqual(await tone('passed'), 'passed');
+      } finally {
+        window.showWarningMessage = ask;
+      }
     },
   ],
 ];

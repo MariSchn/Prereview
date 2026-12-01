@@ -785,10 +785,10 @@ test("Finish, and a new review at the path of one that ended without it, clear w
     const review = await Review.open(r.root, 'main', null, state);
     await review.setViewed(review.files, true);
     await review.handOff();
-    await state.update(`prereview.checkReports:${review.filePath}`, { x: 'v' });
+    for (const key of ['checkReports', 'checkRuns', 'checkApprovals']) await state.update(`prereview.${key}:${review.filePath}`, { x: 'v' });
     review.dispose();
     const kept = state.keys().filter((key) => key.endsWith(review.filePath));
-    assert.ok(kept.length >= 4 && kept.includes(`prereview.checkReports:${review.filePath}`));
+    assert.ok(kept.length >= 6 && kept.includes(`prereview.checkApprovals:${review.filePath}`));
     await deleteReview(review.filePath, state);
     assert.deepStrictEqual(state.keys(), []);
     // A review file deleted without Finish, such as with its worktree, leaves its keys behind

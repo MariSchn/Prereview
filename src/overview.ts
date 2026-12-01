@@ -54,7 +54,7 @@ interface ThreadView {
 }
 
 export const VIEW_TYPE = 'prereview.overview';
-const COMMANDS = ['openAllChanges', 'openAllSinceViewed', 'openSinceHandoff', 'openUnviewedChanges', 'finishReview', 'refresh', 'sendWalkthroughPromptToTerminal'];
+const COMMANDS = ['openAllChanges', 'openAllSinceViewed', 'openSinceHandoff', 'openUnviewedChanges', 'finishReview', 'refresh', 'sendWalkthroughPromptToTerminal', 'runChecks', 'stopChecks'];
 const CONTEXT = 2;
 
 export async function confirmDelete(): Promise<boolean> {
@@ -74,6 +74,8 @@ export class Overview implements vscode.Disposable {
     private readonly extensionUri: vscode.Uri,
     private readonly openThread: (thread: Thread) => Thenable<unknown>,
     private readonly checks: Checks,
+    // Stops the review's checks before it goes to the agent that made the change
+    private readonly stopChecks: (filePath: string) => Promise<void>,
   ) {}
 
   setReview(review: Review | undefined): void {
@@ -175,6 +177,7 @@ export class Overview implements vscode.Disposable {
       }
       case 'copyPrompt': {
         const text = review.prompt();
+        await this.stopChecks(review.filePath);
         await review.handOff();
         return vscode.env.clipboard.writeText(text);
       }
@@ -189,6 +192,7 @@ export class Overview implements vscode.Disposable {
         return vscode.commands.executeCommand('prereview.sendToReviewAgentTerminal');
       case 'copyWalkthroughPrompt': {
         const text = review.walkthroughPrompt();
+        await this.stopChecks(review.filePath);
         await review.handOffForWalkthrough();
         return vscode.env.clipboard.writeText(text);
       }
@@ -250,8 +254,16 @@ export class Overview implements vscode.Disposable {
         return;
       case 'copyPath':
         checkPastable(review.filePath);
+        await this.stopChecks(review.filePath);
         await review.handOff();
         return vscode.env.clipboard.writeText(review.filePath);
+      // The key only finds the row; what runs is the command of the row in the extension's own state
+      case 'runCheck':
+        if (typeof message.key === 'string') await this.checks.run(review, [message.key]);
+        return;
+      case 'showCheckOutput':
+        if (typeof message.key === 'string') await this.checks.showOutput(review.filePath, message.key);
+        return;
       case 'openReviewFile':
         return vscode.commands.executeCommand('prereview.openReviewFile');
       case 'openFile': {

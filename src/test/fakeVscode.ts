@@ -230,9 +230,15 @@ export class WorkspaceEdit {
   }
 }
 
+// Settings by section and name, such as settings.task.saveBeforeRun
+export const settings: Record<string, Record<string, unknown>> = {};
+
 export const workspace = {
   textDocuments: [] as FakeDocument[],
-  getConfiguration: () => ({ get: () => undefined }),
+  workspaceFolders: undefined as { uri: Uri }[] | undefined,
+  getConfiguration: (section = '') => ({ get: (name: string) => settings[section]?.[name] }),
+  registerTextDocumentContentProvider: () => ({ dispose() {} }),
+  onDidChangeWorkspaceFolders: never,
   openTextDocument: async (uri: Uri) => {
     const open = workspace.textDocuments.find((d) => d.uri.toString() === uri.toString());
     if (open) return open;
@@ -256,8 +262,40 @@ export const workspace = {
 };
 
 export const warnings: string[] = [];
+// What the next warnings with buttons answer, or a function that acts while the dialog is open and answers, and the
+// modal dialogs shown
+export const answers: (string | undefined | (() => Promise<string | undefined>))[] = [];
+export const dialogs: { message: string; detail?: string }[] = [];
+
+export class Terminal {
+  disposed = false;
+  shown = 0;
+  constructor(
+    readonly name: string,
+    public processId: Promise<number | undefined>,
+  ) {}
+  show(): void {
+    this.shown++;
+  }
+  sendText(_text: string, _execute?: boolean): void {}
+  dispose(): void {
+    this.disposed = true;
+    window.terminals.splice(window.terminals.indexOf(this), 1);
+  }
+}
 
 export const window = {
+  terminals: [] as Terminal[],
+  createTreeView: () => ({ dispose() {}, reveal: async () => {}, visible: false, onDidChangeCheckboxState: never }),
+  createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
+  registerFileDecorationProvider: () => ({ dispose() {} }),
+  registerWebviewPanelSerializer: () => ({ dispose() {} }),
+  onDidChangeActiveTextEditor: never,
+  showInformationMessage: async () => undefined,
+  showErrorMessage: (message: string) => {
+    warnings.push(message);
+    return Promise.resolve(undefined);
+  },
   state: { focused: true },
   onDidChangeWindowState: changeWindowState.event,
   activeColorTheme: { kind: ColorThemeKind.Dark },
@@ -267,11 +305,105 @@ export const window = {
   visibleTextEditors: [] as unknown[],
   tabGroups: { all: [] as { activeTab?: { input: unknown } }[], onDidChangeTabs: changeTabs.event, onDidChangeTabGroups: never },
   createTextEditorDecorationType: () => ({ dispose() {} }),
-  showWarningMessage: (message: string) => {
+  showWarningMessage: (message: string, options?: { modal?: boolean; detail?: string }, ...buttons: string[]) => {
     warnings.push(message);
-    return Promise.resolve(undefined);
+    if (options?.modal) dialogs.push({ message, detail: options.detail });
+    const answer = buttons.length ? answers.shift() : undefined;
+    return typeof answer === 'function' ? answer() : Promise.resolve(answer);
   },
 };
+
+export enum StatusBarAlignment {
+  Left = 1,
+  Right = 2,
+}
+
+export enum ViewColumn {
+  Active = -1,
+  Beside = -2,
+}
+
+const registered = new Map<string, (...args: any[]) => unknown>();
+
+export const commands = {
+  registerCommand: (id: string, fn: (...args: any[]) => unknown) => {
+    registered.set(id, fn);
+    return { dispose: () => registered.delete(id) };
+  },
+  executeCommand: async (id: string, ...args: unknown[]) => registered.get(id)?.(...args),
+};
+
+export const env = { sessionId: 'session', clipboard: { text: '', writeText: async (text: string) => void (env.clipboard.text = text) } };
+
+export enum TaskPanelKind {
+  Shared = 1,
+  Dedicated = 2,
+  New = 3,
+}
+
+export enum TaskRevealKind {
+  Always = 1,
+  Silent = 2,
+  Never = 3,
+}
+
+export class ShellExecution {
+  constructor(
+    readonly commandLine: string,
+    readonly options: { cwd?: string; executable?: string; shellArgs?: string[]; env?: Record<string, string> },
+  ) {}
+}
+
+export class Task {
+  presentationOptions?: unknown;
+  constructor(
+    readonly definition: { type: string; [key: string]: any },
+    readonly scope: unknown,
+    readonly name: string,
+    readonly source: string,
+    readonly execution: ShellExecution,
+  ) {}
+}
+
+// A task VS Code runs, which the test starts and ends
+export class TaskExecution {
+  terminated = 0;
+  constructor(readonly task: Task) {}
+  terminate(): void {
+    this.terminated++;
+  }
+}
+
+const taskStarts = new EventEmitter<{ execution: TaskExecution; processId: number }>();
+const taskEnds = new EventEmitter<{ execution: TaskExecution; exitCode: number | undefined }>();
+
+export const tasks = {
+  taskExecutions: [] as TaskExecution[],
+  // Every task asked to run, the last one at the end
+  executed: [] as TaskExecution[],
+  executeTask: async (task: Task) => {
+    const execution = new TaskExecution(task);
+    tasks.taskExecutions.push(execution);
+    tasks.executed.push(execution);
+    return execution;
+  },
+  onDidStartTaskProcess: taskStarts.event,
+  onDidEndTaskProcess: taskEnds.event,
+};
+
+// Starts a task's process, in a terminal of its own, or in the one given, as a rerun reuses its terminal
+export function startTask(execution: TaskExecution, processId: number, reused?: Terminal): Terminal {
+  const terminal = reused ?? new Terminal(execution.task.name, Promise.resolve(processId));
+  terminal.processId = Promise.resolve(processId);
+  if (!reused) window.terminals.push(terminal);
+  taskStarts.fire({ execution, processId });
+  return terminal;
+}
+
+export function endTask(execution: TaskExecution, exitCode: number | undefined): void {
+  tasks.taskExecutions.splice(tasks.taskExecutions.indexOf(execution), 1);
+  taskEnds.fire({ execution, exitCode });
+}
 
 // Test helpers
 export function editDocument(document: FakeDocument): void {

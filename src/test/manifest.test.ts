@@ -37,3 +37,10 @@ test('the prompt settings default to the prompts the extension falls back to', (
   const settings = pkg.contributes.configuration.properties;
   assert.deepStrictEqual([settings['prereview.agentPrompt'].default, settings['prereview.reviewAgentPrompt'].default], [AGENT_PROMPT, REVIEW_AGENT_PROMPT]);
 });
+
+test('the task type checks run as is declared, with the properties that tell two checks apart', () => {
+  const definition = pkg.contributes.taskDefinitions.find((d: { type: string }) => d.type === 'prereview');
+  assert.deepStrictEqual(definition.required, ['review', 'command']);
+  assert.deepStrictEqual([definition.properties.review.type, definition.properties.command.type], ['string', 'string']);
+  assert.ok(source.includes('{ type: TASK_TYPE, review: filePath, command }') && source.includes("const TASK_TYPE = 'prereview'"));
+});

@@ -357,12 +357,20 @@ test('checkDefinitions finds the files that define how checks run, also by an ol
 test('manifestChanges names the scripts, packageManager and test settings that changed', () => {
   const before = JSON.stringify({ version: '1', scripts: { test: 'vitest run', build: 'tsc' }, packageManager: 'pnpm@9.0.0', jest: {} });
   const after = JSON.stringify({ version: '2', scripts: { test: 'vitest run --exclude x', build: 'tsc', pretest: 'x' }, packageManager: 'pnpm@10.0.0', jest: { a: 1 } });
-  assert.deepStrictEqual(manifestChanges('package.json', before, after), { runs: true, keys: ['test', 'pretest', 'packageManager "pnpm@9.0.0" → "pnpm@10.0.0"', 'jest'] });
-  assert.deepStrictEqual(manifestChanges('package.json', '{"version":"1"}', '{"version":"2","eslintConfig":{}}'), { runs: false, keys: ['eslintConfig'] });
+  assert.deepStrictEqual(manifestChanges('package.json', before, after), {
+    runs: true,
+    keys: ['test', 'pretest', 'packageManager "pnpm@9.0.0" → "pnpm@10.0.0"', 'jest'],
+    values: [
+      ['test', '"vitest run"', '"vitest run --exclude x"'],
+      ['pretest', 'none', '"x"'],
+      ['packageManager', '"pnpm@9.0.0"', '"pnpm@10.0.0"'],
+    ],
+  });
+  assert.deepStrictEqual(manifestChanges('package.json', '{"version":"1"}', '{"version":"2","eslintConfig":{}}'), { runs: false, keys: ['eslintConfig'], values: [] });
   assert.strictEqual(manifestChanges('package.json', '{"version":"1"}', '{"version":"2"}'), undefined);
-  assert.deepStrictEqual(manifestChanges('sub/composer.json', '{"scripts":{"test":"phpunit"}}', ''), { runs: true, keys: ['test'] });
+  assert.deepStrictEqual(manifestChanges('sub/composer.json', '{"scripts":{"test":"phpunit"}}', ''), { runs: true, keys: ['test'], values: [['test', '"phpunit"', 'none']] });
   assert.strictEqual(manifestChanges('composer.json', '{"jest":1}', '{"jest":2}'), undefined);
-  assert.deepStrictEqual(manifestChanges('package.json', '{', '{}'), { runs: true, keys: [] });
+  assert.deepStrictEqual(manifestChanges('package.json', '{', '{}'), { runs: true, keys: [], values: [] });
 });
 
 test('hashObjects gives every file an id, even when some of them git cannot hash', async (t) => {

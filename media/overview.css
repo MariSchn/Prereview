@@ -561,6 +561,14 @@ kbd {
   color: var(--check-skipped);
 }
 
+.check.passed .check-icon {
+  color: var(--check-passed);
+}
+
+.check.running .check-icon {
+  color: var(--vscode-progressBar-background, var(--reviewer));
+}
+
 .check.outdated {
   color: var(--muted);
 }
@@ -580,10 +588,50 @@ kbd {
   font-size: 0.9em;
 }
 
-.check-note {
+.check-note,
+.check-detail {
   flex-basis: 100%;
   padding-left: 24px;
   color: var(--muted);
+}
+
+.check-detail {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+
+.check-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.check-actions button {
+  height: 24px;
+  padding: 0 8px;
+}
+
+.check-actions button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.check-actions button:disabled:hover {
+  background: none;
+}
+
+.checks-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.checks-buttons {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
 }
 
 /* Agent text keeps its own direction and spacing, so it can't reorder or blend into what is around it */
@@ -634,7 +682,8 @@ button.check-edit:hover .file-name {
 }
 
 .rail .check-command,
-.rail .check-status {
+.rail .check-status,
+.rail .check-actions {
   flex-basis: 100%;
   margin-left: 0;
   padding-left: 24px;

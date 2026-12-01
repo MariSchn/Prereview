@@ -497,6 +497,7 @@ test('parseReview reads checks under the names agents use, and counts the entrie
     { name: 'Again', command: 'npm test', result: 'passed' },
     { name: 'Wrong type', command: ['npm', 'test'], result: 'passed' },
     { name: 'Tried the UI', command: null, result: 'passed' },
+    { name: 'In sub', command: 'pytest', result: 'passed', cwd: 'sub', env: { CI: '1' } },
     'npm test',
   ];
   const data = parseReview(JSON.stringify({ base: 'main', threads: [], checks }));
@@ -509,6 +510,8 @@ test('parseReview reads checks under the names agents use, and counts the entrie
     { name: 'Odd', command: 'a\nb', result: 'not run', note: undefined, ranAt: undefined },
     ...['a\u2028b', 'a\u009bb', 'echo ${HOME}'].map((command) => ({ name: command, command, result: 'passed', note: undefined, ranAt: undefined })),
     { name: 'Tried the UI', command: undefined, result: 'passed', note: undefined, ranAt: undefined },
+    // Prereview wouldn't apply these keys, so it won't run the command
+    { name: 'In sub', command: 'pytest', result: 'passed', note: undefined, ranAt: undefined, unapplied: ['cwd', 'env'] },
   ]);
   assert.strictEqual(data.unreadableChecks, 5);
   assert.strictEqual(parseReview(JSON.stringify({ base: 'main', checks: { tests: 'passed' } })).unreadableChecks, 1);
