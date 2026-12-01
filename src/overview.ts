@@ -351,7 +351,8 @@ export class Overview implements vscode.Disposable {
           files: new Set(s.code.map((c) => c.file)).size,
           unreadable: s.unreadable,
           code: s.code.map((c) => ({
-            file: c.file,
+            // A renamed file named by its old path shows and opens at its new one
+            file: files.find((f) => f.oldPath === c.file && f.path !== c.file && !files.some((g) => g.path === c.file))?.path ?? c.file,
             line: c.startLine,
             lines: c.startLine === undefined ? undefined : c.startLine === c.endLine ? `${c.startLine}` : `${c.startLine}–${c.endLine}`,
             note: c.note,

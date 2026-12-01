@@ -24,7 +24,7 @@ export function steps(data: ReviewData): Step[] {
 
 // Where a file comes in the reading order: by first appearance in steps that aren't mechanical, then files in no step,
 // files only in mechanical steps, and generated files
-export function readingRank(steps: Step[]): (file: { path: string; generated?: boolean }) => number {
+export function readingRank(steps: Step[]): (file: { path: string; oldPath?: string; generated?: boolean }) => number {
   const order = new Map<string, number>();
   const mechanical = new Set<string>();
   for (const step of steps) {
@@ -33,21 +33,26 @@ export function readingRank(steps: Step[]): (file: { path: string; generated?: b
       else if (!order.has(ref.file)) order.set(ref.file, order.size);
     }
   }
-  return (file) => (file.generated ? order.size + 2 : (order.get(file.path) ?? (mechanical.has(file.path) ? order.size + 1 : order.size)));
+  // An agent may name a renamed file by its old path
+  const named = (file: { path: string; oldPath?: string }, names: { has(p: string): boolean }) => names.has(file.path) || (!!file.oldPath && names.has(file.oldPath));
+  return (file) =>
+    file.generated
+      ? order.size + 2
+      : (order.get(file.path) ?? (file.oldPath !== undefined ? order.get(file.oldPath) : undefined) ?? (named(file, mechanical) ? order.size + 1 : order.size));
 }
 
 // Changed files no step names, apart from lock and generated files, which need no step
-export function notInWalkthrough<T extends { path: string; generated?: boolean }>(steps: Step[], files: T[]): T[] {
+export function notInWalkthrough<T extends { path: string; oldPath?: string; generated?: boolean }>(steps: Step[], files: T[]): T[] {
   const named = new Set(steps.flatMap((s) => s.code.map((c) => c.file)));
-  return files.filter((f) => !f.generated && !named.has(f.path));
+  return files.filter((f) => !f.generated && !named.has(f.path) && !(f.oldPath && named.has(f.oldPath)));
 }
 
 export type EntryFlag = 'context' | 'generated' | 'not found';
 
 // What Prereview can say about an entry: in a generated file, in an unchanged file (context), or in no file at all.
 // `present` holds the unchanged files that are there.
-export function entryFlag(ref: CodeRef, files: { path: string; generated?: boolean }[], present: Set<string>): EntryFlag | undefined {
-  const changed = files.find((f) => f.path === ref.file);
+export function entryFlag(ref: CodeRef, files: { path: string; oldPath?: string; generated?: boolean }[], present: Set<string>): EntryFlag | undefined {
+  const changed = files.find((f) => f.path === ref.file || f.oldPath === ref.file);
   if (changed) return changed.generated ? 'generated' : undefined;
   return present.has(ref.file) ? 'context' : 'not found';
 }

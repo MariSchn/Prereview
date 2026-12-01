@@ -29,6 +29,14 @@ test('entries are flagged in generated, unchanged and missing files', () => {
   assert.deepStrictEqual(['a.ts', 'yarn.lock', 'README.md', 'gone.ts'].map(flag), [undefined, 'generated', 'context', 'not found']);
 });
 
+test('a renamed file named by its old path counts as named', () => {
+  const files = [{ path: 'b.ts' }, { path: 'new.ts', oldPath: 'old.ts' }];
+  const steps = [step('one', ['old.ts'])];
+  assert.deepStrictEqual(notInWalkthrough(steps, files).map((f) => f.path), ['b.ts']);
+  assert.deepStrictEqual(orderFiles(files, readingRank(steps)).map((f) => f.path), ['new.ts', 'b.ts']);
+  assert.strictEqual(entryFlag({ file: 'old.ts' }, files, new Set()), undefined);
+});
+
 test('only files count as there, in a checkout and at a commit, not folders', async () => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-')));
   try {

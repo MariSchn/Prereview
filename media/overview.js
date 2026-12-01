@@ -910,12 +910,14 @@
           : w.asked
             ? 'Asked the agent for a walkthrough.'
             : 'No walkthrough. For a large change, the agent that made it can write one.';
-      return part('walkthrough-row', [w.state, w.asked], () =>
+      // While the file can't be read, the prompt couldn't add the skeleton, so it isn't offered
+      const offer = w.state === 'none' && !state.fileError;
+      return part('walkthrough-row', [w.state, w.asked, offer], () =>
         h(
           'div',
           { class: 'walkthrough-row', 'data-flip': 'walkthrough' },
           h('span', { class: 'muted' }, text),
-          w.state === 'none'
+          offer
             ? h(
                 'span',
                 { class: 'handoff' },
