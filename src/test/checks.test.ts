@@ -222,6 +222,7 @@ test('a command runs only if it runs as it reads and its exit code is the result
   }
   assert.match(refused('npm test\u2028rm -rf ~')!, /hidden character/);
   assert.match(refused('npm test\u009B')!, /hidden character/);
+  assert.match(refused('npm\u00a0test')!, /not a plain space/);
   assert.match(refused('echo ${command:workbench.action.reloadWindow}')!, /\$\{/);
   assert.match(refused(`npm test ${'x'.repeat(500)}`)!, /500/);
   for (const command of ['cd sub && npm test', 'npm test 2>&1', 'grep "a|b" x', "echo 'a;b'", 'npm test > out.log', 'npm run exec-tests']) assert.strictEqual(refused(command), undefined, command);
@@ -525,6 +526,28 @@ test('two quick Run checks queue each check once, a hand-off keeps the result of
     assert.match((await t.rows())[0][3]!, /^Your run failed on this code · exit 1/);
     assert.strictEqual(await t.checks.isCheckTerminal(broken as any), false);
   } finally {
+    t.done();
+  }
+});
+
+test('an edit to a script while the save question is open asks for the approval again', async () => {
+  const t = await running([{ name: 'Tests', command: 'npm test', result: 'passed' }]);
+  try {
+    const doc = await fake.workspace.openTextDocument(fake.Uri.file(path.join(t.root, 'a.ts')));
+    const edit = new fake.WorkspaceEdit();
+    edit.replace(doc.uri, new fake.Range(0, 0, 0, 1), 'c');
+    await fake.workspace.applyEdit(edit);
+    fake.settings.task = { saveBeforeRun: 'prompt' };
+    fake.answers.push('Run', async () => {
+      t.write('package.json', '{"scripts":{"test":"node t --skip"}}\n');
+      return 'Save';
+    });
+    await t.checks.run(t.review);
+    await until(() => !t.checks['jobs'].length);
+    assert.deepStrictEqual((await t.rows())[0].slice(2), ['neutral', 'Needs approval again']);
+    assert.strictEqual(fake.tasks.executed.length, 0);
+  } finally {
+    fake.settings.task = {};
     t.done();
   }
 });

@@ -314,6 +314,7 @@ Line numbers cited in sections 1 to 7 aren't repeated here.
 
 ## 10. Limits
 
+- **Windows:** a missing command exits with 1 when cmd.exe runs it as a VS Code task, so it shows as failed rather than couldn't run; a Ctrl+C in an npm script waits at cmd.exe's "Terminate batch job (Y/N)?" until answered or stopped.
 - **CI-only steps:** secrets and OIDC roles, services nobody started locally (start them and Run works), other operating systems and matrix entries, GPUs, deploy and preview environments. They stay Not run here with the agent's reason; CI on the real pull request stays the merge gate.
 - **CI parity.** Green here doesn't promise green in CI: tool versions, OS, caches and network access differ, and `CI=true` makes Jest, Vitest and react-scripts act as in CI, not every tool.
 - **Proof.** It can't prove the agent ran what it reports, or ran it on the code you see, only that the code hasn't changed since it saw the report; an agent that doesn't report leaves the card empty. Only your run is evidence; a manual verification stays a claim.

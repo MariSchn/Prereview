@@ -342,12 +342,12 @@ test('checkDefinitions finds the files that define how checks run, also by an ol
   const runs = [
     ...['sub/.npmrc', 'gradlew', 'mvnw.cmd', 'gradle/wrapper/gradle-wrapper.jar', '.mvn/wrapper/maven-wrapper.jar', 'gradle/wrapper/gradle-wrapper.properties'],
     ...['gradle.properties', '.mvn/maven.config', 'rust-toolchain', '.cargo/config', '.cargo/config.toml', 'JustFile', 'sub/.vscode/settings.json'],
-    ...['scripts/ci.sh', 'sub/bin/test'],
+    ...['scripts/ci.sh', 'sub/bin/test', 'tools/check.py'],
   ].map((p) => file(p));
   const covers = ['tests/conftest.py', '.babelrc', 'src/App.csproj', 'tsconfig.build.json', '.github/workflows/ci.yml'].map((p) => file(p));
   const others = ['src/cart.ts', 'sub/.github/workflows/ci.yml', '.vscode/settings.json', 'npm.bat'].map((p) => file(p));
   const files = [...runs, ...covers, ...others, file('pytest.ini.bak', 'R', 'pytest.ini'), file('npm.cmd', 'A'), file('npm.exe', 'R', 'tools/npm.exe'), file('package.json'), file('a/package.json.bak', 'R', 'a/package.json')];
-  const found = checkDefinitions(files, ['./scripts/ci.sh', 'cd sub && bin/test', 'npm test'], 'sub/.vscode/settings.json');
+  const found = checkDefinitions(files, ['./scripts/ci.sh', 'cd sub && bin/test', 'npm test', 'python3 -u tools/check.py --all'], 'sub/.vscode/settings.json');
   assert.deepStrictEqual(
     found.map((d) => [d.file.path, d.kind]),
     [...runs.map((f) => [f.path, 'runs']), ...covers.map((f) => [f.path, 'covers']), ['pytest.ini.bak', 'covers'], ['npm.cmd', 'runs'], ['npm.exe', 'runs'], ['package.json', 'manifest'], ['a/package.json.bak', 'runs']],

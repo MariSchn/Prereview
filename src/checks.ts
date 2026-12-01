@@ -258,6 +258,8 @@ export function taskLabel(name: string, index: number): string {
 export function refusal(check: Check, windows: boolean): string | undefined {
   const command = check.command ?? '';
   if (HIDDEN.test(command)) return 'It has a line break or hidden character, so it would run differently from how it reads';
+  // A non-breaking or other wide space reads like a space but isn't one to the shell
+  if (/(?! )\p{Zs}/u.test(command)) return 'It has a space that is not a plain space, so it would run differently from how it reads';
   if (command.includes('${')) return 'It has ${, which VS Code would replace before running it';
   if ([...command].length > MAX_COMMAND) return `It is longer than ${MAX_COMMAND} characters`;
   const found = scan(command, windows);
@@ -656,6 +658,8 @@ export class Checks implements vscode.Disposable {
   // Stops a review's running check, which closes its terminal, and drops its queued ones. A check whose process ended
   // keeps its result.
   async stop(filePath: string): Promise<void> {
+    // A Run click still being worked out would otherwise queue its checks after this
+    await this.asks.catch(() => {});
     const runs = this.runs(filePath);
     for (const job of this.jobs.filter((j) => j.filePath === filePath && !j.stopped && j.state !== 'ending')) {
       if (job.state === 'queued') this.jobs.splice(this.jobs.indexOf(job), 1);
@@ -791,17 +795,28 @@ export class Checks implements vscode.Disposable {
     if (job) void this.start(job);
   }
 
-  // Checks the approval again, since the agent may have changed a script meanwhile, saves the checkout's files as
-  // task.saveBeforeRun says, takes the version of the code and asks VS Code to run the task
+  // Saves the checkout's files as task.saveBeforeRun says, takes the version of the code, checks the approval again,
+  // since the agent may have changed a script meanwhile, and asks VS Code to run the task. The approval is checked
+  // after the version is taken, so an edit before it asks again and one after it shows as a change during the run.
   private async start(job: Job): Promise<void> {
     job.state = 'starting';
     this.changed.fire();
     try {
-      const approval = this.approval(job.filePath);
       const data = this.pairs.get(job.filePath) ?? job.data;
+      if (vscode.tasks.taskExecutions.some((e) => isDefinition(e.task.definition, job.filePath, job.command))) return this.remove(job);
+      if (!existsSync(job.dir)) {
+        this.errors.set(job.filePath, `The checkout ${tildify(job.dir)} is gone.`);
+        return this.remove(job);
+      }
+      const unsaved = await this.save(job.dir);
+      if (job.stopped) return;
+      // git failing here, like the approval's own check failing, asks again
+      const before = await codeState(job.root, data, await this.git).catch(() => undefined);
+      if (job.stopped) return;
+      const approval = this.approval(job.filePath);
       const scope = approval && (await this.scope(job.root, data, approval.commands).then((of) => of(approval.commands).scope, () => undefined));
       if (job.stopped) return;
-      if (!approval || !scope || !sameScope(approval, scope) || !approval.commands.includes(job.command) || scope.dir !== job.dir) {
+      if (!before || !approval || !scope || !sameScope(approval, scope) || !approval.commands.includes(job.command) || scope.dir !== job.dir) {
         const left = this.jobs.filter((j) => j.filePath === job.filePath && j.state !== 'running');
         const set = this.unapproved.get(job.filePath) ?? new Set();
         for (const j of left) set.add(j.command);
@@ -810,15 +825,7 @@ export class Checks implements vscode.Disposable {
         this.changed.fire();
         return;
       }
-      if (vscode.tasks.taskExecutions.some((e) => isDefinition(e.task.definition, job.filePath, job.command))) return this.remove(job);
-      if (!existsSync(job.dir)) {
-        this.errors.set(job.filePath, `The checkout ${tildify(job.dir)} is gone.`);
-        return this.remove(job);
-      }
-      const unsaved = await this.save(job.dir);
-      if (job.stopped) return;
-      job.before = await codeState(job.root, data, await this.git);
-      if (job.stopped) return;
+      job.before = before;
       const prior = this.runs(job.filePath)[job.command];
       job.run = { outcome: 'running', start: Date.now(), before: job.before.version, unsaved: unsaved || undefined, previous: prior?.outcome === 'running' ? undefined : prior };
       await this.store(job.filePath, job.command, job.run);
