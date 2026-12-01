@@ -20,7 +20,7 @@ import {
   withoutSuggestion,
 } from './model';
 import { Position, Review } from './review';
-import { entryFlag, notInWalkthrough, steps, walkthroughState } from './walkthrough';
+import { entryFlag, filesInSteps, fixRequest, hunkSpan, notInWalkthrough, stepFiles, steps, threadInStep, walkthroughState } from './walkthrough';
 
 interface CommentView {
   id: string;
@@ -49,8 +49,8 @@ interface ThreadView {
   unread: number;
   canApply: boolean;
   sinceComment: boolean;
-  // The step a thread without a file is about
-  step?: { id: string; label: string };
+  // The step a thread without a file is about, with no id once the step is gone
+  step?: { id?: string; label: string };
 }
 
 export const VIEW_TYPE = 'prereview.overview';
@@ -211,9 +211,34 @@ export class Overview implements vscode.Disposable {
         return review.setResolved(message.id, message.resolved === true);
       case 'undo':
         return review.undo();
-      case 'comment':
-        if (body) await review.addThread({}, body);
+      case 'comment': {
+        if (!body) return;
+        const step = message.step === undefined ? undefined : steps(review.data).find((s) => s.id === message.step);
+        if (message.step !== undefined && !step) throw new Error('This step is no longer in the walkthrough.');
+        await review.addThread(step ? { step: step.id } : {}, body);
         return;
+      }
+      case 'openStep': {
+        const list = steps(review.data);
+        const i = list.findIndex((s) => s.id === message.id);
+        const files = i < 0 ? [] : stepFiles(list[i], review.files);
+        if (!files.length) return;
+        const dir = review.targetDir ?? review.root;
+        const resources = files.map((f) => [vscode.Uri.file(path.join(dir, f.path)), ...review.diffUris(f)]);
+        await vscode.commands.executeCommand('vscode.changes', `Step ${i + 1}/${list.length} · ${list[i].title}`, resources);
+        return;
+      }
+      case 'stepSinceHandoff': {
+        const step = steps(review.data).find((s) => s.id === message.id);
+        const change = step && review.stepChange(step);
+        if (!step || change?.kind !== 'stale') return;
+        const resources = review.changedSinceHandoff().flatMap((f) => {
+          const uris = change.files.includes(f.path) && review.sinceHandoffUris(f);
+          return uris ? [[uris[1], ...uris]] : [];
+        });
+        if (resources.length) await vscode.commands.executeCommand('vscode.changes', `Since hand-off: ${step.title}`, resources);
+        return;
+      }
       case 'edit':
         if (body) await review.editComment(message.id, message.commentId, body);
         return;
@@ -300,10 +325,12 @@ export class Overview implements vscode.Disposable {
         unread: review.unread(t),
         canApply: review.canApply(t),
         sinceComment: !!review.sinceCommentUris(t),
-        step: stepLabel(stepList, t),
+        step: stepLabel(review, stepList, t),
       });
     }
     const { data } = review;
+    const inSteps = filesInSteps(stepList, review.files);
+    const changedSinceHandoff = review.changedSinceHandoff();
     return {
       reviewId: review.filePath,
       title: data.title || review.title,
@@ -319,6 +346,7 @@ export class Overview implements vscode.Disposable {
         deleted: f.deleted,
         viewed: review.viewState(f),
         open: review.data.threads.filter((t) => t.file === f.path && !t.resolved).length,
+        steps: inSteps.get(f.path)?.steps,
       })),
       added: review.files.reduce((n, f) => n + (f.added ?? 0), 0),
       deleted: review.files.reduce((n, f) => n + (f.deleted ?? 0), 0),
@@ -329,7 +357,11 @@ export class Overview implements vscode.Disposable {
       description: data.description ? await this.markdown(data.description) : undefined,
       walkthrough: await this.walkthrough(review),
       checks: await this.checks.view(review),
-      handoff: review.handedOff && { at: review.handedOff, changed: review.changedSinceHandoff().length },
+      handoff: review.handedOff && {
+        at: review.handedOff,
+        changed: changedSinceHandoff.length,
+        steps: stepList.filter((s) => stepFiles(s, changedSinceHandoff).length).length,
+      },
       threads,
     };
   }
@@ -340,30 +372,74 @@ export class Overview implements vscode.Disposable {
     if (state !== 'steps') return { state, asked: !!review.data.walkthrough };
     const { files } = review;
     const present = await review.filesAt(list.flatMap((s) => s.code.map((c) => c.file)).filter((file) => !files.some((f) => f.path === file)));
+    const covered = review.coverage();
+    const unnamed = new Set(notInWalkthrough(list, files).map((f) => f.path));
+    const span = (s: { start: number; end: number }, dash: string) => (s.start === s.end ? `${s.start}` : `${s.start}${dash}${s.end}`);
+    // Without hunks, the changed files no step names
+    const uncovered = (covered?.uncovered ?? review.ordered([...files].filter((f) => unnamed.has(f.path))).map((file) => ({ file, hunks: [] }))).map(({ file, hunks }) => {
+      const spans = hunks.flatMap((h) => hunkSpan(h) ?? []);
+      const shown = unnamed.has(file.path) ? [] : spans;
+      return {
+        path: file.path,
+        line: shown[0]?.start,
+        lines: shown.map((s) => span(s, '–')).join(', ') || undefined,
+        added: covered ? hunks.reduce((n, h) => n + h.added, 0) : file.added,
+        deleted: covered ? hunks.reduce((n, h) => n + h.deleted, 0) : file.deleted,
+        mentions: spans.length ? spans.map((s) => `${file.path}:${span(s, '-')}`) : [file.path],
+      };
+    });
+    const changes = list.map((s) => review.stepChange(s));
+    const reviewed = list.map((s) => review.stepReviewed(s));
+    const stale = list.filter((_, i) => changes[i]?.kind === 'stale').map((s) => s.id);
     return {
       state,
       unreadable: (review.data.walkthrough as Walkthrough).unreadable,
+      budget: covered
+        ? `Read ${covered.read} line${covered.read === 1 ? '' : 's'}${covered.generated ? ` · ${covered.generated} generated` : ''}`
+        : review.coverageError && `Prereview can't work out which changes the steps cover: ${review.coverageError}`,
+      progress: { reviewed: reviewed.filter((r) => r).length, total: reviewed.filter((r) => r !== undefined).length },
+      fix: fixRequest(stale, uncovered.flatMap((u) => u.mentions)),
       steps: await Promise.all(
-        list.map(async (s, i) => ({
-          id: s.id,
-          number: i + 1,
-          title: s.title,
-          body: s.body ? await this.markdown(s.body) : undefined,
-          attention: s.attention ? await this.markdown(s.attention) : undefined,
-          mechanical: !!s.mechanical,
-          files: new Set(s.code.map((c) => c.file)).size,
-          unreadable: s.unreadable,
-          code: s.code.map((c) => ({
-            // A renamed file named by its old path shows and opens at its new one
-            file: files.find((f) => f.oldPath === c.file && f.path !== c.file && !files.some((g) => g.path === c.file))?.path ?? c.file,
-            line: c.startLine,
-            lines: c.startLine === undefined ? undefined : c.startLine === c.endLine ? `${c.startLine}` : `${c.startLine}–${c.endLine}`,
-            note: c.note,
-            flag: entryFlag(c, files, present),
-          })),
-        })),
+        list.map(async (s, i) => {
+          const sizes = covered?.steps[i];
+          const change = changes[i];
+          const threads = review.data.threads.filter((t) => threadInStep(s, t, review.position(t), files));
+          const flags = s.code.map((c) => entryFlag(c, files, present));
+          return {
+            id: s.id,
+            number: i + 1,
+            title: s.title,
+            body: s.body ? await this.markdown(s.body) : undefined,
+            attention: s.attention ? await this.markdown(s.attention) : undefined,
+            mechanical: !!s.mechanical,
+            files: new Set(s.code.map((c) => c.file)).size,
+            unreadable: s.unreadable,
+            reviewed: reviewed[i],
+            added: sizes?.added,
+            deleted: sizes?.deleted,
+            large: !!sizes?.large,
+            nothing: !!sizes && flags.some((f) => f === undefined) && sizes.claims.every((n, k) => flags[k] !== undefined || !n),
+            change: change?.kind,
+            changedFiles: change?.kind === 'stale' ? change.files : undefined,
+            canOpen: stepFiles(s, files).length > 0,
+            open: threads.filter((t) => !t.resolved).length,
+            threads: threads.map((t) => ({ id: t.id, status: threadStatus(t), author: authorName(t.comments[0]?.author ?? ''), text: excerpt(t.comments[0]?.body ?? '') })),
+            code: s.code.map((c, k) => {
+              const claims = sizes?.claims[k] ?? 0;
+              return {
+                // A renamed file named by its old path shows and opens at its new one
+                file: files.find((f) => f.oldPath === c.file && f.path !== c.file && !files.some((g) => g.path === c.file))?.path ?? c.file,
+                line: c.startLine,
+                lines: c.startLine === undefined ? undefined : c.startLine === c.endLine ? `${c.startLine}` : `${c.startLine}–${c.endLine}`,
+                note: c.note,
+                flag: flags[k] ?? (sizes && !claims ? 'points at unchanged lines' : undefined),
+                claims: claims > 1 ? `${c.startLine === undefined ? 'all ' : ''}${claims} changes` : undefined,
+              };
+            }),
+          };
+        }),
       ),
-      uncovered: review.ordered(notInWalkthrough(list, files)).map((f) => ({ path: f.path, added: f.added, deleted: f.deleted })),
+      uncovered: uncovered.map(({ mentions, ...u }) => u),
     };
   }
 
@@ -415,9 +491,18 @@ function replaced(review: Review, thread: Thread, pos: Position | undefined): st
   return lines ?? thread.snippet?.split('\n') ?? [];
 }
 
-function stepLabel(list: Step[], thread: Thread): ThreadView['step'] {
-  const i = thread.file ? -1 : list.findIndex((s) => s.id === thread.step);
-  return i < 0 ? undefined : { id: list[i].id, label: `Step ${i + 1} · ${list[i].title}` };
+function stepLabel(review: Review, list: Step[], thread: Thread): ThreadView['step'] {
+  // While the walkthrough can't be read, its steps aren't known to be gone
+  if (thread.file || thread.step === undefined || review.data.walkthrough === 'unreadable') return undefined;
+  const i = list.findIndex((s) => s.id === thread.step);
+  if (i < 0) return { label: `About a removed step: ${review.handedOffTitle(thread.step) ?? thread.step}` };
+  return { id: list[i].id, label: `Step ${i + 1} · ${list[i].title}` };
+}
+
+// The start of a comment, on one line
+function excerpt(text: string): string {
+  const line = text.replace(/\s+/g, ' ').trim();
+  return line.length > 120 ? `${line.slice(0, 119)}…` : line;
 }
 
 function where(thread: Thread, pos: Position | undefined): string {

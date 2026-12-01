@@ -2,7 +2,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { orderFiles } from './fileTree';
-import { ChangedFile, catBlob, changedFiles, generatedPaths, git, hashObjects, ignoredPaths, mergeBase, revParse, show, worktreeList, worktrees } from './git';
+import { ChangedFile, Hunk, catBlob, changedFiles, changedHunks, generatedPaths, git, hashObjects, ignoredPaths, mergeBase, revParse, show, worktreeList, worktrees } from './git';
 import { listReviews } from './reviewsView';
 import {
   AGENT_PROMPT,
@@ -14,6 +14,7 @@ import {
   WALKTHROUGH_PROMPT,
   agentPrompt,
   ReviewDocument,
+  Step,
   Thread,
   describeFileError,
   fileError,
@@ -29,7 +30,19 @@ import {
   suggestions,
   unlinked,
 } from './model';
-import { existingFiles, readingRank, steps, walkthroughState } from './walkthrough';
+import {
+  Coverage,
+  StepChange,
+  StepRecord,
+  coverage,
+  existingFiles,
+  readingRank,
+  stepChange,
+  stepFiles,
+  stepHash,
+  steps,
+  walkthroughState,
+} from './walkthrough';
 
 export const SCHEME = 'prereview';
 const DELETED = 'deleted';
@@ -209,13 +222,20 @@ export class Review implements vscode.Disposable {
   private looked: Record<string, string>;
   // The version of a thread's file when the reviewer last commented in it
   private commented: Record<string, { file: string; id: string }>;
-  // The version of each file when the review was last handed to the agent
-  private handoff?: { at: string; ids: Record<string, string> };
+  // The version of each file when the review was last handed to the agent, and what each step said then
+  private handoff?: { at: string; ids: Record<string, string>; steps?: Record<string, StepRecord> };
   private generated = new Set<string>();
   private generatedFor?: string;
   // What takes back each resolve, reopen and viewed tick of the reviewer, the last one at the end
   private undos: (() => Promise<void>)[] = [];
+  // What the hunks were worked out for, and a count of the times that changed
+  private hunksFor?: string;
+  private hunksVersion = 0;
+  private covered?: { data: ReviewData; files: ChangedFile[]; hunks: Map<string, Hunk[]>; coverage: Coverage };
   files: ChangedFile[] = [];
+  // The hunks of each changed file, worked out while the walkthrough has steps
+  hunks?: Map<string, Hunk[]>;
+  coverageError?: string;
   changesError?: string;
   // Set while the review file can't be read; `data` then still holds what was last read from it
   fileError?: FileError;
@@ -315,6 +335,8 @@ export class Review implements vscode.Disposable {
       warnings.push((e as Error).message);
       this.files = [];
       this.changesError = (e as Error).message;
+      this.hunks = undefined;
+      this.hunksFor = undefined;
     }
     // Absolute paths into the target's worktree can only be made relative once it is known
     if (text !== undefined && this.targetDir !== targetDir) this.read(text);
@@ -337,6 +359,7 @@ export class Review implements vscode.Disposable {
       const text = await fs.readFile(this.filePath, 'utf8').catch(() => undefined);
       if (text === undefined) return;
       this.read(text);
+      this.coverSteps();
       await this.reanchor(new Set());
       this.remember();
       this.announce(true);
@@ -357,6 +380,8 @@ export class Review implements vscode.Disposable {
       this.viewed(),
       this.looked,
       this.handoff?.at,
+      this.hunksVersion,
+      this.coverageError,
       [...this.blobs],
       [...this.pendingViewed],
       [...this.positions],
@@ -368,12 +393,12 @@ export class Review implements vscode.Disposable {
     this.changed.fire({ external });
   }
 
-  async addThread(location: { file?: string; side?: 'base'; startLine?: number; endLine?: number }, body: string): Promise<void> {
-    const { file, side, startLine, endLine } = location;
+  async addThread(location: { file?: string; side?: 'base'; startLine?: number; endLine?: number; step?: string }, body: string): Promise<void> {
+    const { file, side, startLine, endLine, step } = location;
     const text = file && startLine !== undefined ? await this.text(file, side) : undefined;
     const snippet = text?.split(/\r?\n/).slice(startLine! - 1, endLine).join('\n');
     let id = '';
-    await this.update((doc) => (id = doc.addThread({ file, side, startLine, endLine, snippet }, newComment(body))));
+    await this.update((doc) => (id = doc.addThread({ file, side, startLine, endLine, snippet, step }, newComment(body))));
     await this.noteCommented(id, file, side);
   }
 
@@ -522,7 +547,11 @@ export class Review implements vscode.Disposable {
     const files = this.files;
     const ids = await this.blobsOf(files, true);
     files.forEach((f, i) => ids[i] && this.blobs.set(f.path, ids[i]!));
-    this.handoff = { at: new Date().toISOString(), ids: Object.fromEntries(files.map((f, i) => [f.path, ids[i] ?? ''])) };
+    this.handoff = {
+      at: new Date().toISOString(),
+      ids: Object.fromEntries(files.map((f, i) => [f.path, ids[i] ?? ''])),
+      steps: Object.fromEntries(steps(this.data).map((s) => [s.id, { hash: stepHash(s), title: s.title }])),
+    };
     await this.state.update(handoffKey(this.filePath), this.handoff);
     this.announce(false);
   }
@@ -542,6 +571,32 @@ export class Review implements vscode.Disposable {
 
   get handedOff(): string | undefined {
     return this.handoff?.at;
+  }
+
+  // Which hunks the walkthrough's steps claim, once the hunks are worked out
+  coverage(): Coverage | undefined {
+    const { data, files, hunks } = this;
+    if (!hunks) return undefined;
+    if (this.covered?.data !== data || this.covered.files !== files || this.covered.hunks !== hunks) {
+      this.covered = { data, files, hunks, coverage: coverage(steps(data), files, hunks) };
+    }
+    return this.covered.coverage;
+  }
+
+  // Whether the agent rewrote a step since the hand-off, or left it as it was while files it names changed
+  stepChange(step: Step): StepChange | undefined {
+    return stepChange(step, this.handoff?.steps, this.changedSinceHandoff());
+  }
+
+  // The title a step had at the hand-off, for threads about a step that is gone since
+  handedOffTitle(id: string): string | undefined {
+    return this.handoff?.steps?.[id]?.title;
+  }
+
+  // Whether every changed file a step names is viewed, or undefined for a step that names none
+  stepReviewed(step: Step): boolean | undefined {
+    const files = stepFiles(step, this.files);
+    return files.length ? files.every((f) => this.viewState(f) === 'viewed') : undefined;
   }
 
   // Files the agent changed since the review was last handed to it, also ones it changed back to their base
@@ -802,10 +857,12 @@ export class Review implements vscode.Disposable {
       this.generatedFor = paths.join('\n');
     }
     for (const f of this.files) if (this.generated.has(f.path)) f.generated = true;
-    // Versions are only needed of viewed files, files with threads to compare, and after a hand-off, of all
+    // Versions are only needed of viewed files, files with threads to compare, and after a hand-off or with a
+    // walkthrough, of all
     const viewed = this.viewed();
     const commented = new Set(Object.values(this.commented).map((c) => c.file));
-    const tracked = this.files.filter((f) => viewed[f.path] || commented.has(f.path) || this.handoff);
+    const walkthrough = steps(this.data).length > 0;
+    const tracked = this.files.filter((f) => viewed[f.path] || commented.has(f.path) || this.handoff || walkthrough);
     const blobs = new Map<string, string>();
     if (this.targetDir) {
       const present = tracked.filter((f) => f.status !== 'D');
@@ -817,6 +874,37 @@ export class Review implements vscode.Disposable {
       else if (!this.targetDir && f.blob) blobs.set(f.path, f.blob);
     }
     this.blobs = blobs;
+    await this.loadHunks(walkthrough);
+  }
+
+  // Works out the hunks while the walkthrough has steps, unless no file, mode, version or merge-base changed. A failure
+  // leaves the rest of the review as it is.
+  private async loadHunks(walkthrough: boolean): Promise<void> {
+    const key = walkthrough
+      ? JSON.stringify([this.baseSha, this.targetSha, this.targetDir, this.files.map((f) => [f.path, f.oldPath, f.status, f.mode, this.blobs.get(f.path) ?? f.blob])])
+      : undefined;
+    // After an error, git is asked again
+    if (key === this.hunksFor && !this.coverageError) return;
+    // The last hunks stay until these replace them, so the views keep showing coverage while git runs
+    let hunks: Map<string, Hunk[]> | undefined;
+    let error: string | undefined;
+    if (key) {
+      try {
+        hunks = await changedHunks(this.root, this.baseSha, { ref: this.targetDir ? undefined : this.targetSha, dir: this.targetDir }, this.files);
+      } catch (e) {
+        error = (e as Error).message;
+      }
+    }
+    if (key !== this.hunksFor) this.hunksVersion++;
+    this.hunksFor = key;
+    this.hunks = hunks;
+    this.coverageError = error;
+  }
+
+  // Steps read from a write to the review file alone get their hunks from a full refresh, which isn't awaited, as this
+  // runs in the queue the refresh joins
+  private coverSteps(): void {
+    if (steps(this.data).length && !this.hunks && !this.coverageError) void this.queueRefresh();
   }
 
   private read(text: string): void {
@@ -876,6 +964,7 @@ export class Review implements vscode.Disposable {
       const next = doc.toString();
       await fs.writeFile(this.filePath, next);
       this.read(next);
+      this.coverSteps();
       await this.reanchor(new Set());
       this.remember();
       // The file watcher reports this write too; by then there is nothing new to show

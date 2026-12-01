@@ -44,9 +44,13 @@ export interface CodeRef {
 export interface Step {
   id: string;
   title: string;
+  // Whether Prereview filled in the title, which then depends on the step's place
+  untitled?: boolean;
   body?: string;
   attention?: string;
   mechanical?: boolean;
+  // Identifiers a mechanical step renames, old name to new
+  renames?: Record<string, string>;
   code: CodeRef[];
   // Entries in `code` that could not be read
   unreadable?: number;
@@ -501,9 +505,11 @@ export class ReviewDocument {
       steps.push({
         id,
         title,
+        ...(title === s.title ? {} : { untitled: true }),
         body: typeof s.body === 'string' ? s.body : undefined,
         attention: typeof s.attention === 'string' ? s.attention : undefined,
         mechanical: s.mechanical === true || undefined,
+        renames: s.renames && typeof s.renames === 'object' && !Array.isArray(s.renames) && Object.values(s.renames).every((v) => typeof v === 'string') ? s.renames : undefined,
         code,
         ...(code.length < entries.length ? { unreadable: entries.length - code.length } : {}),
       });
@@ -516,11 +522,11 @@ export class ReviewDocument {
     if (!('walkthrough' in this.raw)) this.raw.walkthrough = { steps: [] };
   }
 
-  addThread(location: Pick<Thread, 'file' | 'side' | 'startLine' | 'endLine' | 'snippet'>, comment: Comment): string {
-    const { file, side, startLine, endLine, snippet } = location;
+  addThread(location: Pick<Thread, 'file' | 'side' | 'startLine' | 'endLine' | 'snippet' | 'step'>, comment: Comment): string {
+    const { file, side, startLine, endLine, snippet, step } = location;
     const id = newId();
     if (!Array.isArray(this.raw.threads)) this.raw.threads = [];
-    this.raw.threads.push({ id, file, side, startLine, endLine, snippet, resolved: false, comments: [comment] });
+    this.raw.threads.push({ id, file, side, startLine, endLine, snippet, step, resolved: false, comments: [comment] });
     return id;
   }
 

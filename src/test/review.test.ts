@@ -5,10 +5,12 @@ import * as os from 'os';
 import * as path from 'path';
 import { test } from 'node:test';
 import * as fake from './fakeVscode';
+import * as gitModule from '../git';
 import { git, repoRoot } from '../git';
 import { AGENT_INSTRUCTIONS, REVIEWER, WALKTHROUGH_AGENT_INSTRUCTIONS } from '../model';
 import { Review, contentProvider, createReview, deleteReview } from '../review';
 import { ReviewsView, allReviews, listReviews, reviewRoot } from '../reviewsView';
+import { steps } from '../walkthrough';
 
 // A repository with `base` committed on main and the review folder ignored, as Prereview leaves it
 async function repo(base: Record<string, string>) {
@@ -793,6 +795,186 @@ test("Finish, and a new review at the path of one that ended without it, clear w
     for (const key of kept) await state.update(key, 'old');
     assert.strictEqual(await createReview(r.root, 'main', null, state), review.filePath);
     assert.deepStrictEqual(state.keys(), []);
+  } finally {
+    r.cleanup();
+  }
+});
+
+// Writes the review file as an agent would, and lets Prereview notice
+function agentWrites(review: Review, change: (data: any) => void): void {
+  const data = onDisk(review);
+  change(data);
+  fs.writeFileSync(review.filePath, JSON.stringify(data));
+  fake.touch(review.filePath);
+}
+
+const numbered = (n: number) => Array.from({ length: n }, (_, i) => `line ${i + 1}`);
+
+test('a walkthrough written into the file alone gets its hunks, and the views hear when they arrive', async () => {
+  const r = await repo({ 'a.ts': lines(...numbered(30)) });
+  try {
+    const edited = numbered(30);
+    edited[4] = 'five';
+    edited[24] = 'twenty-five';
+    r.write('a.ts', lines(...edited));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    assert.strictEqual(review.hunks, undefined);
+    let withHunks = 0;
+    review.onDidChange(() => review.coverage() && withHunks++);
+    agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'top', title: 'Top', code: ['a.ts:3-6'] }] }));
+    await until(() => !!review.coverage());
+    const covered = review.coverage()!;
+    assert.deepStrictEqual(covered.steps[0].claims, [1]);
+    assert.deepStrictEqual(covered.uncovered.map((u) => [u.file.path, u.hunks.map((h) => h.start)]), [['a.ts', [25]]]);
+    assert.strictEqual(withHunks, 1);
+    review.dispose();
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('while git works the hunks out again, the views keep the last ones and hear when the new ones arrive', async () => {
+  const r = await repo({ 'a.ts': lines(...numbered(30)) });
+  const original = gitModule.changedHunks;
+  try {
+    r.write('a.ts', lines('new', ...numbered(30)));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'top', title: 'Top', code: ['a.ts:1'] }] }));
+    await until(() => !!review.coverage());
+    const before = review.hunks;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let waiting = false;
+    (gitModule as any).changedHunks = async (...args: Parameters<typeof original>) => ((waiting = true), await gate, original(...args));
+    const seen: unknown[] = [];
+    review.onDidChange(() => seen.push(review.hunks));
+    r.write('a.ts', lines('newer', 'new', ...numbered(30)));
+    const refreshed = review.refresh();
+    await until(() => waiting);
+    await review.undo();
+    assert.strictEqual(review.hunks, before);
+    release();
+    await refreshed;
+    assert.notStrictEqual(review.hunks, before);
+    assert.strictEqual(seen.at(-1), review.hunks);
+    review.dispose();
+  } finally {
+    (gitModule as any).changedHunks = original;
+    r.cleanup();
+  }
+});
+
+test('a change of mode alone works the hunks out again', { skip: process.platform === 'win32' }, async () => {
+  const r = await repo({ 'old.sh': lines('echo') });
+  try {
+    await git(r.root, ['mv', 'old.sh', 'run.sh']);
+    r.write('.prereview/main...worktree.json', JSON.stringify({ base: 'main', target: null, threads: [], walkthrough: { steps: [{ id: 'a', title: 'A', code: ['run.sh'] }] } }));
+    const review = await Review.load(path.join(r.root, '.prereview', 'main...worktree.json'), new fake.Memento());
+    const before = review.hunks;
+    assert.deepStrictEqual(before?.get('run.sh'), [{ start: 0, added: 0, deleted: 0 }]);
+    fs.chmodSync(path.join(r.root, 'run.sh'), 0o755);
+    await review.refresh();
+    assert.notStrictEqual(review.hunks, before);
+    assert.strictEqual(review.files[0].mode, '100755');
+    review.dispose();
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('a step goes stale when the agent changes its files without updating it, for one round', async () => {
+  const r = await repo({ 'a.ts': lines(...numbered(20)), 'b.ts': lines('b') });
+  try {
+    r.write('a.ts', lines('new', ...numbered(20)));
+    r.write('b.ts', lines('b', 'c'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    agentWrites(review, (data) => {
+      data.walkthrough = {
+        steps: [
+          { id: 'a', title: 'A', body: 'About a', code: ['a.ts:1'] },
+          { id: 'b', title: 'B', code: ['b.ts'] },
+        ],
+      };
+    });
+    await until(() => !!review.coverage());
+    const change = (id: string) => review.stepChange(steps(review.data).find((s) => s.id === id)!);
+    // Before the first hand-off nothing is flagged, also after the reviewer edits a file
+    r.write('a.ts', lines('newer', ...numbered(20)));
+    await review.refresh();
+    assert.deepStrictEqual([change('a'), change('b')], [undefined, undefined]);
+    await review.handOff();
+    assert.deepStrictEqual([change('a'), change('b')], [undefined, undefined]);
+    // The agent edits both files, only moves the lines of step a, and rewrites step b
+    r.write('a.ts', lines('x', 'newer', ...numbered(20)));
+    r.write('b.ts', lines('b', 'd'));
+    agentWrites(review, (data) => {
+      data.walkthrough.steps[0].code = ['a.ts:1-2'];
+      data.walkthrough.steps[1].body = 'Now with d';
+    });
+    await until(() => steps(review.data)[1].body === 'Now with d');
+    await review.refresh();
+    assert.deepStrictEqual([change('a'), change('b')], [{ kind: 'stale', files: ['a.ts'] }, { kind: 'rewritten' }]);
+    // The next hand-off keeps the steps as they are now
+    await review.handOff();
+    assert.deepStrictEqual([change('a'), change('b')], [undefined, undefined]);
+    // A step gone since keeps its title for the threads about it
+    agentWrites(review, (data) => (data.walkthrough.steps = [data.walkthrough.steps[0]]));
+    await until(() => steps(review.data).length === 1);
+    assert.strictEqual(review.handedOffTitle('b'), 'B');
+    review.dispose();
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('a scripted round 2 flags the steps the per-file rule predicts, lists the new file, and nothing a fresh step claims', async () => {
+  const r = await repo({ 'cart.ts': lines(...numbered(30)), 'api.ts': lines(...numbered(30)) });
+  try {
+    const cart = numbered(30);
+    cart[9] = 'ten';
+    const api = numbered(30);
+    api[19] = 'twenty';
+    r.write('cart.ts', lines(...cart));
+    r.write('api.ts', lines(...api));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    agentWrites(review, (data) => {
+      data.walkthrough = {
+        steps: [
+          { id: 'cart', title: 'Cart', code: ['cart.ts:8-12'] },
+          { id: 'api', title: 'API', code: ['api.ts:20'] },
+        ],
+      };
+    });
+    await until(() => !!review.coverage());
+    assert.deepStrictEqual(review.coverage()!.uncovered, []);
+    await review.handOff();
+    // Round 2: an edit inside the cart step's range, a rewritten API step with an edit in its own file, and a new file
+    cart[10] = 'eleven';
+    api[21] = 'twenty-two';
+    r.write('cart.ts', lines(...cart));
+    r.write('api.ts', lines(...api));
+    r.write('fixtures.ts', lines('a', 'b'));
+    agentWrites(review, (data) => (data.walkthrough.steps[1] = { id: 'api', title: 'API, with retries', code: ['api.ts:20-22'] }));
+    await until(() => steps(review.data)[1].title === 'API, with retries');
+    await review.refresh();
+    const list = steps(review.data);
+    assert.deepStrictEqual(list.map((s) => review.stepChange(s)), [{ kind: 'stale', files: ['cart.ts'] }, { kind: 'rewritten' }]);
+    assert.deepStrictEqual(review.coverage()!.uncovered.map((u) => u.file.path), ['fixtures.ts']);
+    review.dispose();
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('a comment on a step is a thread about it, without a file', async () => {
+  const r = await repo({ 'a.ts': lines('old') });
+  try {
+    r.write('a.ts', lines('new'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    await review.addThread({ step: 'cart' }, 'question: why one code?');
+    const [thread] = onDisk(review).threads;
+    assert.deepStrictEqual([thread.step, thread.file, review.data.threads[0].step], ['cart', undefined, 'cart']);
+    review.dispose();
   } finally {
     r.cleanup();
   }
