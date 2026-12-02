@@ -296,7 +296,9 @@ export function unlinked(text: string): string {
 // A path with the home folder shortened to ~
 export function tildify(dir: string): string {
   const home = os.homedir();
-  return dir.startsWith(home + path.sep) ? `~${dir.slice(home.length)}` : dir;
+  // git gives paths with forward slashes on Windows too
+  const native = path.normalize(dir);
+  return native.startsWith(home + path.sep) ? `~${native.slice(home.length)}` : dir;
 }
 
 export function reviewFileName(base: string, target: string | null): string {
