@@ -52,6 +52,14 @@ export function notInWalkthrough<T extends { path: string; oldPath?: string; gen
   return files.filter((f) => !f.generated && !named.has(f.path) && !(f.oldPath && named.has(f.oldPath)));
 }
 
+// The changes no step claims, by file in the reading order, with their lines in files a step names; without hunks, the
+// changed files no step names
+export function uncoveredChanges(steps: Step[], files: ChangedFile[], covered: Coverage | undefined): { file: string; lines: Span[] }[] {
+  const unnamed = new Set(notInWalkthrough(steps, files).map((f) => f.path));
+  if (!covered) return orderFiles(files.filter((f) => unnamed.has(f.path)), readingRank(steps)).map((f) => ({ file: f.path, lines: [] }));
+  return covered.uncovered.map(({ file, hunks }) => ({ file: file.path, lines: unnamed.has(file.path) ? [] : hunks.flatMap((h) => hunkSpan(h) ?? []) }));
+}
+
 export type EntryFlag = 'context' | 'generated' | 'not found';
 
 // What Prereview can say about an entry: in a generated file, in an unchanged file (context), or in no file at all.
@@ -1393,6 +1401,39 @@ export function tourSteps(steps: Step[], files: ChangedFile[], hunks: Map<string
   const stops = uncoveredStops(steps, files, hunks);
   const rest = stops.length ? [{ stops, reviewed: stops.every((s) => context.visited.has(s.key)) }] : [];
   return [...entries.filter((t) => !t.step!.mechanical), ...rest, ...entries.filter((t) => t.step!.mechanical)];
+}
+
+export interface Hint {
+  file: string;
+  line: number;
+  text: string;
+}
+
+// One-line hints in review diffs, on the first changed line of each entry, naming its step and note, and of each change
+// no step claims, except where the tour's `current` step shows its notes: a step's id, or null for the changes no step
+// claims. Hints on one line are joined.
+// `shown` holds the places, as hintPlace gives them, where the tour shows a note instead
+export function walkthroughHints(steps: Step[], files: ChangedFile[], hunks: Map<string, Hunk[]> | undefined, shown = new Set<string>()): Hint[] {
+  if (!steps.length) return [];
+  const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
+  const plan = tourSteps(steps, files, hunks, { present: new Set(), visited: new Set(), reviewed: () => false, since: () => undefined });
+  const found = new Map<string, { file: string; line: number; texts: Set<string> }>();
+  for (const t of plan) {
+    for (const stop of t.stops) {
+      const key = hintPlace(stop);
+      if (shown.has(key)) continue;
+      const note = t.step?.code[stop.entry!].note;
+      const hint = found.get(key) ?? { file: stop.file, line: stop.line, texts: new Set<string>() };
+      hint.texts.add(t.step ? `Step ${t.number}${t.step.untitled ? '' : ` · ${oneLine(t.step.title)}`}${note ? `: ${oneLine(note)}` : ''}` : 'Not in the walkthrough');
+      found.set(key, hint);
+    }
+  }
+  return [...found.values()].map(({ file, line, texts }) => ({ file, line, text: [...texts].join('; ') }));
+}
+
+// A stop's place for a hint: its file and line
+export function hintPlace(stop: { file: string; line: number }): string {
+  return JSON.stringify([stop.file, stop.line]);
 }
 
 // The tour's stops for the changes no step claims: one per hunk, or without hunks, one per file no step names

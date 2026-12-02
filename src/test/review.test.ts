@@ -945,6 +945,67 @@ test('a file whose changes look mechanical stays in the tree, outside the group 
   }
 });
 
+test('grouped by step, a file is under each step naming it, with ids of its own, and the changes no step claims and generated files after them', async () => {
+  const r = await repo({ 'src/a.ts': lines(...numbered(30)), 'src/b.ts': lines('b'), 'c.ts': lines('c'), 'yarn.lock': lines('a') });
+  try {
+    const edited = numbered(30);
+    edited[4] = 'five';
+    edited[24] = 'twenty-five';
+    r.write('src/a.ts', lines(...edited));
+    r.write('src/b.ts', lines('B'));
+    r.write('c.ts', lines('C'));
+    r.write('yarn.lock', lines('b'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    // The second step's id is what the first step's src/b.ts would get, joining ids with a slash, and it has no title
+    const walkthrough = { steps: [{ id: 'one', title: 'One', code: ['src/a.ts:5', 'src/b.ts'] }, { id: 'one/file:src/b.ts', code: ['src/b.ts'] }] };
+    agentWrites(review, (data) => (data.walkthrough = walkthrough));
+    await until(() => !!review.coverage());
+    const view = new FilesView();
+    view.review = review;
+    view.refresh();
+    // The folder tree stays the default
+    assert.deepStrictEqual(view.getChildren().map((n) => (n.kind === 'file' ? n.file.path : n.name)), ['src', 'c.ts', 'Generated and lock files']);
+    view.grouping = 'step';
+    view.refresh();
+    const shown = (nodes: ReturnType<FilesView['getChildren']>): unknown[] =>
+      nodes.map((n) => (n.kind === 'file' ? n.file.path : [n.name, shown(n.children)]));
+    assert.deepStrictEqual(shown(view.getChildren()), [
+      ['Step 1 · One', [['src', ['src/a.ts', 'src/b.ts']]]],
+      ['Step 2', [['src', ['src/b.ts']]]],
+      ['Not in the walkthrough', [['src', ['src/a.ts']], 'c.ts']],
+      ['Generated and lock files', ['yarn.lock']],
+    ]);
+    const all = (nodes: ReturnType<FilesView['getChildren']>): ReturnType<FilesView['getChildren']> => nodes.flatMap((n) => [n, ...(n.kind === 'folder' ? all(n.children) : [])]);
+    const ids = all(view.getChildren()).map((n) => view.getTreeItem(n).id);
+    assert.strictEqual(new Set(ids).size, ids.length);
+    const top = (node: ReturnType<FilesView['getChildren']>[number]) => {
+      let up = node;
+      while (view.getParent(up)) up = view.getParent(up)!;
+      return up.kind === 'folder' ? up.name : undefined;
+    };
+    // A file is revealed under the step asked for, or for none, under the changes no step claims, and else under its first
+    assert.deepStrictEqual(
+      [view.nodeOf('src/b.ts', 'one/file:src/b.ts'), view.nodeOf('src/a.ts', null), view.nodeOf('src/b.ts'), view.nodeOf('src/b.ts', 'gone')].map((n) => top(n!)),
+      ['Step 2', 'Not in the walkthrough', 'Step 1 · One', 'Step 1 · One'],
+    );
+    // Steps, their folders and the changes no step claims have no box, as their files can have changes elsewhere
+    const boxes = (nodes: ReturnType<FilesView['getChildren']>) => nodes.map((n) => view.getTreeItem(n).checkboxState !== undefined);
+    assert.deepStrictEqual(boxes(view.getChildren()), [false, false, false, true]);
+    const one = view.getChildren()[0];
+    assert.deepStrictEqual(boxes(one.kind === 'folder' ? one.children : []), [false]);
+    const uncovered = view.getChildren().find((n) => n.kind === 'folder' && n.name === 'Not in the walkthrough');
+    assert.ok(uncovered?.kind === 'folder' && uncovered.children.length);
+    // Its folders have no box either; its files do, one by one
+    const folders = uncovered.kind === 'folder' ? uncovered.children.filter((n) => n.kind === 'folder') : [];
+    assert.ok(folders.length);
+    assert.deepStrictEqual(boxes(folders), folders.map(() => false));
+    review.dispose();
+    await review.idle();
+  } finally {
+    r.cleanup();
+  }
+});
+
 test('a file whose text on disk differs from what git stored, as with ident from .git/info/attributes, is not read', async () => {
   const r = await repo({ 'a.js': lines('function f() {', '  run();', '  return 0; /* $Id$ */', '}') });
   try {

@@ -4,7 +4,7 @@ import { Comment, KIND_LABELS, REVIEWER, STATUS_LABELS, Thread, authorName, comm
 // A fenced code block, left alone, or a file mention in inline code such as `src/a.ts:12`
 const MENTION = /(^(`{3,})[^\n]*\n[\s\S]*?^\2[^\S\n]*$)|`([^`\s:]+)(?::(\d+)(?:-\d+)?)?`/gm;
 import { Review, SCHEME } from './review';
-import { Stop, TourStep } from './walkthrough';
+import { Hint, Stop, TourStep, walkthroughHints } from './walkthrough';
 
 export interface AuthorIcons {
   reviewer: vscode.Uri;
@@ -72,6 +72,13 @@ export class CommentsController implements vscode.Disposable {
   private readonly hintDecoration = vscode.window.createTextEditorDecorationType({
     after: { color: new vscode.ThemeColor('prereview.collapsedThreadForeground'), margin: '0 0 0 2em' },
   });
+  private readonly stepDecoration = vscode.window.createTextEditorDecorationType({
+    after: { color: new vscode.ThemeColor('prereview.walkthroughHintForeground'), margin: '0 0 0 2em' },
+  });
+  // The step whose notes the tour shows, null for the changes no step claims, and the hints at the other steps' code
+  // Where the tour shows notes, so the code there gets no hints
+  private noted = new Set<string>();
+  private stepHints: Hint[] = [];
   private readonly listeners: vscode.Disposable[];
   private review?: Review;
   private icons: AuthorIcons;
@@ -86,7 +93,10 @@ export class CommentsController implements vscode.Disposable {
         this.forget();
         this.render();
       }),
-      vscode.window.onDidChangeVisibleTextEditors(() => this.decorateThreads()),
+      vscode.window.onDidChangeVisibleTextEditors(() => {
+        this.decorateThreads();
+        this.decorateSteps();
+      }),
       vscode.window.tabGroups.onDidChangeTabs(() => this.updateCommentingRanges()),
       vscode.window.tabGroups.onDidChangeTabGroups(() => this.updateCommentingRanges()),
       vscode.window.onDidChangeTextEditorSelection((e) => this.decorateSelection(e.textEditor)),
@@ -136,7 +146,10 @@ export class CommentsController implements vscode.Disposable {
     this.diffsShown = undefined;
     this.updateCommentingRanges();
     this.render();
-    if (!review) this.decorateThreads();
+    if (!review) {
+      this.decorateThreads();
+      this.decorateSteps();
+    }
     for (const editor of vscode.window.visibleTextEditors) this.decorateSelection(editor);
   }
 
@@ -189,6 +202,15 @@ export class CommentsController implements vscode.Disposable {
       }
     }
     this.decorateThreads();
+    this.stepHints = walkthroughHints(review.placedSteps(), review.files, review.hunks, this.noted);
+    this.decorateSteps();
+  }
+
+  // The tour shows notes at these places, as hintPlace gives them, so the code there gets no hints
+  showTourStops(places: Set<string>): void {
+    if ([...places].join('\n') === [...this.noted].join('\n')) return;
+    this.noted = places;
+    this.render();
   }
 
   // The comment object last given to VS Code, while it still shows the same comment or is being edited
@@ -251,6 +273,25 @@ export class CommentsController implements vscode.Disposable {
         });
       }
       editor.setDecorations(this.hintDecoration, hints);
+    }
+  }
+
+  // A hint after the first changed line of each walkthrough entry and each change no step claims, in review diffs
+  private decorateSteps(): void {
+    const review = this.review;
+    for (const editor of vscode.window.visibleTextEditors) {
+      const { uri } = editor.document;
+      const file = review && this.inReviewDiff(uri) ? review.fileOf(uri) : undefined;
+      // The new version of the file, or the old one of a deleted file, as the notes are
+      const side = file && (file.status === 'D' ? review!.baseUri(file.path) : review!.diffUris(file)[1]);
+      const hints = side?.toString() === uri.toString() ? this.stepHints.filter((h) => h.file === file!.path) : [];
+      editor.setDecorations(
+        this.stepDecoration,
+        hints.map((h) => ({
+          range: new vscode.Range(h.line - 1, Number.MAX_SAFE_INTEGER, h.line - 1, Number.MAX_SAFE_INTEGER),
+          renderOptions: { after: { contentText: h.text } },
+        })),
+      );
     }
   }
 
@@ -335,6 +376,7 @@ export class CommentsController implements vscode.Disposable {
     for (const listener of this.listeners) listener.dispose();
     this.selectionDecoration.dispose();
     this.hintDecoration.dispose();
+    this.stepDecoration.dispose();
     this.controller.dispose();
   }
 

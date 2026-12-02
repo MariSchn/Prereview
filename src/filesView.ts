@@ -1,9 +1,9 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { FileNode, TreeNode, buildTree, flatten } from './fileTree';
+import { FileNode, FolderNode, TreeNode, buildTree, flatten } from './fileTree';
 import { ChangedFile, Status } from './git';
 import { Review } from './review';
-import { FileInSteps, filesInSteps } from './walkthrough';
+import { FileInSteps, filesInSteps, stepFiles, uncoveredChanges } from './walkthrough';
 
 export const DECORATION_SCHEME = 'prereview-file';
 
@@ -18,42 +18,91 @@ export type FileItem = FileNode<ChangedFile>;
 
 const GENERATED = 'Generated and lock files';
 
+// How Changed Files groups the files: in their folders, or under the walkthrough's steps
+export type Grouping = 'folder' | 'step';
+
+// A group at the top of the tree that isn't a folder: a step, the changes no step claims, or lock and generated files
+interface Group {
+  // For a group whose files can be in other groups too, its id, which goes in front of theirs
+  id?: string;
+  // The step's id, null for the changes no step claims
+  step?: string | null;
+  icon: string;
+  tooltip: string;
+  collapsed?: boolean;
+}
+
 export class FilesView implements vscode.TreeDataProvider<TreeNode<ChangedFile>>, vscode.FileDecorationProvider {
   private readonly changed = new vscode.EventEmitter<void>();
   readonly onDidChangeTreeData = this.changed.event;
   private roots: TreeNode<ChangedFile>[] = [];
   private parents = new Map<TreeNode<ChangedFile>, TreeNode<ChangedFile>>();
-  private nodes = new Map<string, FileItem>();
+  private groups = new Map<TreeNode<ChangedFile>, Group>();
+  private ids = new Map<TreeNode<ChangedFile>, string>();
+  // Each file's nodes: grouped by step, a file is under every step naming it
+  private nodes = new Map<string, FileItem[]>();
   private inSteps = new Map<string, FileInSteps>();
   review?: Review;
   hideViewed = false;
+  grouping: Grouping = 'folder';
 
   refresh(): void {
     const review = this.review;
     const files = review ? review.files.filter((f) => !this.hideViewed || review.viewState(f) !== 'viewed') : [];
     const generated = files.filter((f) => f.generated);
     const covered = review?.coverage();
-    this.inSteps = review ? filesInSteps(review.placedSteps(), review.files, covered && new Set(covered.uncovered.map((u) => u.file.path)), covered?.checked) : new Map();
-    this.roots = buildTree(files.filter((f) => !f.generated));
+    const list = review?.placedSteps() ?? [];
+    this.inSteps = review ? filesInSteps(list, review.files, covered && new Set(covered.uncovered.map((u) => u.file.path)), covered?.checked) : new Map();
+    this.groups.clear();
+    const group = (name: string, children: TreeNode<ChangedFile>[], info: Group): FolderNode<ChangedFile> => {
+      const node: FolderNode<ChangedFile> = { kind: 'folder', name, path: info.id ?? name, children };
+      this.groups.set(node, info);
+      return node;
+    };
+    if (this.grouping === 'step' && list.length) {
+      const steps = list.flatMap((step, i) => {
+        const own = stepFiles(step, files);
+        const name = `Step ${i + 1}${step.untitled ? '' : ` · ${step.title}`}`;
+        return own.length ? [group(name, buildTree(own), { id: `step:${JSON.stringify(step.id)}`, step: step.id, icon: 'list-ordered', tooltip: name })] : [];
+      });
+      const unclaimed = new Set(uncoveredChanges(list, review!.files, covered).map((u) => u.file));
+      const rest = files.filter((f) => !f.generated && unclaimed.has(f.path));
+      const tooltip = 'Files with changes no step explains';
+      this.roots = [...steps, ...(rest.length ? [group('Not in the walkthrough', buildTree(rest), { id: 'uncovered', step: null, icon: 'warning', tooltip })] : [])];
+    } else {
+      this.roots = buildTree(files.filter((f) => !f.generated));
+    }
     // Lock files and generated files go in one group at the end, closed, so they don't get in the way
     if (generated.length) {
-      this.roots.push({ kind: 'folder', name: GENERATED, path: GENERATED, children: generated.map((file) => ({ kind: 'file', file })) });
+      const tooltip = 'Lock files, and files .gitattributes marks as linguist-generated';
+      this.roots.push(group(GENERATED, generated.map((file) => ({ kind: 'file', file })), { icon: 'lock', tooltip, collapsed: true }));
     }
     this.parents.clear();
+    this.ids.clear();
     this.nodes.clear();
-    const index = (nodes: TreeNode<ChangedFile>[], parent?: TreeNode<ChangedFile>) => {
+    const index = (nodes: TreeNode<ChangedFile>[], parent?: TreeNode<ChangedFile>, prefix = '') => {
       for (const node of nodes) {
         if (parent) this.parents.set(node, parent);
-        if (node.kind === 'file') this.nodes.set(node.file.path, node);
-        else index(node.children, node);
+        const own = this.groups.get(node)?.id;
+        this.ids.set(node, own ?? `${prefix}${node.kind === 'file' ? `file:${node.file.path}` : `folder:${node.path}`}`);
+        if (node.kind === 'file') this.nodes.set(node.file.path, [...(this.nodes.get(node.file.path) ?? []), node]);
+        else index(node.children, node, own ? `${own}/` : prefix);
       }
     };
     index(this.roots);
     this.changed.fire();
   }
 
-  nodeOf(file: string): FileItem | undefined {
-    return this.nodes.get(file);
+  // A file's node, under the given step if it is there, or for null, under the changes no step claims
+  nodeOf(file: string, step?: string | null): FileItem | undefined {
+    const nodes = this.nodes.get(file) ?? [];
+    return nodes.find((n) => step !== undefined && this.stepOf(n) === step) ?? nodes[0];
+  }
+
+  private stepOf(node: TreeNode<ChangedFile>): string | null | undefined {
+    let top = node;
+    for (let up = this.parents.get(top); up; up = this.parents.get(top)) top = up;
+    return this.groups.get(top)?.step;
   }
 
   getParent(node: TreeNode<ChangedFile>): TreeNode<ChangedFile> | undefined {
@@ -67,17 +116,20 @@ export class FilesView implements vscode.TreeDataProvider<TreeNode<ChangedFile>>
 
   getTreeItem(node: TreeNode<ChangedFile>): vscode.TreeItem {
     if (node.kind === 'folder') {
-      const group = node.path === GENERATED;
-      const item = new vscode.TreeItem(node.name, group ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.Expanded);
-      item.id = `folder:${node.path}`;
+      const group = this.groups.get(node);
+      const item = new vscode.TreeItem(node.name, group?.collapsed ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.Expanded);
+      item.id = this.ids.get(node);
       if (group) {
-        item.description = `${node.children.length}`;
-        item.tooltip = 'Lock files, and files .gitattributes marks as linguist-generated';
-        item.iconPath = new vscode.ThemeIcon('lock');
+        item.description = `${flatten(node.children).length}`;
+        item.tooltip = group.tooltip;
+        item.iconPath = new vscode.ThemeIcon(group.icon);
       } else {
         item.resourceUri = vscode.Uri.from({ scheme: DECORATION_SCHEME, path: '/' + node.path });
         item.iconPath = vscode.ThemeIcon.Folder;
       }
+      // A step's files are ticked one by one or with the step, as a file can have changes in other steps too; so are
+      // the folders in it
+      if (group?.id || /^(step:|uncovered\/)/.test(this.ids.get(node) ?? '')) return item;
       const viewed = flatten(node.children).every((f) => this.review!.viewState(f) === 'viewed');
       item.checkboxState = {
         state: viewed ? vscode.TreeItemCheckboxState.Checked : vscode.TreeItemCheckboxState.Unchecked,
@@ -91,7 +143,7 @@ export class FilesView implements vscode.TreeDataProvider<TreeNode<ChangedFile>>
     const open = review.data.threads.filter((t) => t.file === file.path && !t.resolved).length;
     const stats = file.added === undefined ? 'binary' : `+${file.added} −${file.deleted}`;
     const item = new vscode.TreeItem(path.posix.basename(file.path));
-    item.id = `file:${file.path}`;
+    item.id = this.ids.get(node);
     item.resourceUri = vscode.Uri.from({ scheme: DECORATION_SCHEME, path: '/' + file.path, query: file.status });
     const inSteps = this.inSteps.get(file.path);
     // Step numbers first and the agent's note last, so a narrow view cuts the note first

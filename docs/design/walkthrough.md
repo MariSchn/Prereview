@@ -650,9 +650,9 @@ It can ship as two PRs, coverage and stale steps first. Without hunk coverage (s
 - **Value:** a 10-file rename comes with hints on which changes look like only the rename and which don't, so the reader knows where to look hardest; nothing is skipped on a hint, since agents hide behavior changes in mechanical steps and the rule can't rule them out.
 
 **Stage 5: Polish (pick as needed)**
-- **Group by Step** toggle in Changed Files, the folder tree staying default. It needs several nodes per path, unique ids and reveal under the current step; the toggle follows the `setHideViewed` pattern (src/controller.ts:319-324).
-- **Copy Review as Markdown** includes the walkthrough (src/model.ts:123-139); with checks stage 3, which adds the checks, it makes a ready pull request description.
-- **Hints:** one-line hints after other steps' entries and after uncovered hunks, following `decorateThreads` (src/comments.ts:229-248), with a new color (package.json:390-411).
+- **Group by Step** toggle in Changed Files, the folder tree staying default. It needs several nodes per path, unique ids and reveal under the current step; the toggle follows the `setHideViewed` pattern (src/controller.ts:319-324). Each step's files show as a folder tree, then Not in the walkthrough, then the generated group.
+- **Copy Review as Markdown** includes the walkthrough (src/model.ts:123-139); with checks stage 3, which adds the checks, it makes a ready pull request description. Agent text goes in code spans, bodies in fenced blocks, as GitHub links nothing there; Not in the walkthrough only for the open review, whose hunks are known.
+- **Hints:** one-line hints after other steps' entries and after uncovered hunks, following `decorateThreads` (src/comments.ts:229-248), with a new color (package.json:390-411). A hint goes on the first changed line and names the step and note; without the tour's notes, every step gets them.
 - **Identical edits:** "15 call sites make this same change; 3 differ".
 - **Moved code:** hints, across hunks, for code that was only moved.
 - **Line write-back at hand-off,** if wanted (open question 5).
