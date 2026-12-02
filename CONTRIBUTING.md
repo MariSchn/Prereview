@@ -26,7 +26,7 @@ code --install-extension prereview-0.1.0.vsix
 npm test
 ```
 
-The unit tests use `node:test`. They cover git commands and their parsing, the review file format, the file tree, and `Review`, which runs against a small stand-in for the `vscode` module (`src/test/fakeVscode.ts`; import `./stubVscode` first in a test that needs it). Tests that need git create a throwaway repository in the temp folder.
+The unit tests use `node:test`. They cover git commands and their parsing, the review file format, the file tree, and `Review`, which runs against a small stand-in for the `vscode` module (`src/test/fakeVscode.ts`; import `./stubVscode` first in a test that needs it). Tests that need git create a throwaway repository in the temp folder. Make and remove temp folders with `tempDir` and `removeDir` from `src/test/temp.ts`, which handle Windows' short temp paths and folders git still holds.
 
 `npm run test:integration` runs a few smoke tests inside a real VS Code, which it downloads into `.vscode-test/` the first time. On Linux without a display, run it under `xvfb-run -a`. CI runs it on Ubuntu, macOS and Windows.
 

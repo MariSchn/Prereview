@@ -1,3 +1,4 @@
+import { removeDir, tempDir } from './temp';
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -61,7 +62,7 @@ test('parseNumstat handles renames and binary files', () => {
 });
 
 test('revisions that look like options are rejected before git sees them', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-'));
+  const root = tempDir();
   const evil = `--output=${path.join(root, 'out')}`;
   await assert.rejects(show(root, evil, 'a.txt'), /Invalid revision/);
   await assert.rejects(revParse(root, evil), /Invalid revision/);
@@ -69,11 +70,11 @@ test('revisions that look like options are rejected before git sees them', async
   await assert.rejects(catBlob(root, evil), /Invalid revision/);
   await assert.rejects(changedFiles(root, evil, { dir: root }), /Invalid revision/);
   assert.deepStrictEqual(fs.readdirSync(root), []);
-  fs.rmSync(root, { recursive: true, force: true });
+  removeDir(root);
 });
 
 test('changedFiles covers committed, working tree and worktree changes', async () => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-')));
+  const root = tempDir();
   try {
   const run = (...args: string[]) => git(root, args);
   const write = (file: string, text: string) => fs.writeFileSync(path.join(root, file), text);
@@ -113,12 +114,12 @@ test('changedFiles covers committed, working tree and worktree changes', async (
     ['agent.txt', 'edit.txt', 'gone.txt'],
   );
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDir(root);
   }
 });
 
 async function tempRepo(files: Record<string, string>) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-')));
+  const root = tempDir();
   const write = (file: string, text: string) => {
     fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
     fs.writeFileSync(path.join(root, file), text);
@@ -130,7 +131,7 @@ async function tempRepo(files: Record<string, string>) {
   await git(root, ['add', '.']);
   await git(root, ['commit', '-qm', 'base']);
   // On Windows a process git started can keep the folder busy for a moment after git itself has stopped
-  const cleanup = () => fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
+  const cleanup = () => removeDir(root);
   return { root, write, base: (await git(root, ['rev-parse', 'HEAD'])).trim(), cleanup };
 }
 
@@ -250,7 +251,7 @@ test('changedFiles works in a worktree that has no index yet', async () => {
     await git(r.root, ['worktree', 'add', '-q', '--no-checkout', '-b', 'nc', dir]);
     await changedFiles(dir, r.base, { dir });
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
+    removeDir(dir);
     r.cleanup();
   }
 });
@@ -334,7 +335,7 @@ test("with the options for a checkout, git runs no filter the checkout's attribu
     await hashObjects(wt, ['a.txt'], false);
     assert.ok(fs.existsSync(ran));
   } finally {
-    for (const dir of [wt, evil, ran]) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
+    for (const dir of [wt, evil, ran]) removeDir(dir);
     r.cleanup();
   }
 });
@@ -468,7 +469,7 @@ test("generatedPaths takes no linguist-generated mark when .git/info/attributes 
 
 test("generatedPaths takes no linguist-generated mark from the user's attributes file, wherever the config points it", async () => {
   const r = await tempRepo({ '.gitattributes': 'gen/** linguist-generated\n', 'a.ts': 'a\n' });
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-'));
+  const home = tempDir();
   const xdg = process.env.XDG_CONFIG_HOME;
   try {
     fs.writeFileSync(path.join(home, 'attributes'), 'src/auth.ts linguist-generated\n');
@@ -482,7 +483,7 @@ test("generatedPaths takes no linguist-generated mark from the user's attributes
   } finally {
     if (xdg === undefined) delete process.env.XDG_CONFIG_HOME;
     else process.env.XDG_CONFIG_HOME = xdg;
-    fs.rmSync(home, { recursive: true, force: true });
+    removeDir(home);
     r.cleanup();
   }
 });

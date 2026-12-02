@@ -1,6 +1,6 @@
+import { removeDir, tempDir } from './temp';
 import * as assert from 'assert';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import { test } from 'node:test';
 import {
@@ -145,7 +145,7 @@ test('reviewFileName is filesystem safe', () => {
 });
 
 test('reviewFilePath skips a file that belongs to another pair, and stops at one it cannot read', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-'));
+  const root = tempDir();
   try {
     const dir = path.join(root, '.prereview');
     fs.mkdirSync(dir);
@@ -158,7 +158,7 @@ test('reviewFilePath skips a file that belongs to another pair, and stops at one
     assert.strictEqual(path.basename(await reviewFilePath(root, 'main', 'feature-foo')), 'main...feature-foo-2.json');
     assert.strictEqual(path.basename(await reviewFilePath(root, 'main', 'feature/foo')), 'main...feature-foo.json');
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDir(root);
   }
 });
 
