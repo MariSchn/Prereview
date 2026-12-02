@@ -1394,13 +1394,14 @@
 
   // A step's changes that make the same edit, as a hint: the edit once, and the changes that differ as diffs
   function sameEdit(c) {
-    const differ = c.differ.length;
+    const differ = c.differing;
     return h(
       'div',
       { class: 'step-hints' },
       hintFact(differ ? `${c.count} changes are the same edit; ${differ} ${differ === 1 ? 'differs' : 'differ'}.` : `All ${c.count} changes are the same edit.`),
       hunkDiff(c.edit),
       c.differ.map((d) => hunkDiff(d)),
+      differ > c.differ.length ? hintFact(`And ${differ - c.differ.length} more that differ, each a stop in the tour.`) : null,
     );
   }
 

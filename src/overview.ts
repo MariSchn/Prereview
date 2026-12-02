@@ -22,6 +22,9 @@ import {
 import { Position, Review } from './review';
 import { Claim, checkLabel, currentStop, entryFlag, filesInSteps, fixRequest, hunkSpan, moveLabel, notInWalkthrough, stepFiles, stopKeys, steps, threadInStep, walkthroughState } from './walkthrough';
 
+// How many of a step's changes that aren't its common edit the card shows
+const SHOWN_DIFFERENT = 10;
+
 // Lines of each side a change shows in a step's card
 const MINI_DIFF = 12;
 
@@ -502,7 +505,9 @@ export class Overview implements vscode.Disposable {
             same: sizes?.same && {
               count: sizes.same.edit.length,
               edit: hunkView(sizes.same.edit[0], `The same edit, also at ${sizes.same.edit.length - 1} other places`),
-              differ: sizes.same.differ.map((c) => hunkView(c, 'Not the same edit')),
+              // The first ones that differ, as a step can have thousands; the tour stops at all of them
+              differ: sizes.same.differ.slice(0, SHOWN_DIFFERENT).map((c) => hunkView(c, 'Not the same edit')),
+              differing: sizes.same.differ.length,
             },
             // Its changes that look moved, as hints
             moved: sizes?.moved.length ? sizes.moved.map((c) => hunkLink(c, moveLabel(c.move).replace(/`/g, ''))) : undefined,

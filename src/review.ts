@@ -672,8 +672,10 @@ export class Review implements vscode.Disposable {
   // in the form the agent wrote them in, and goes on following their steps from their records. Only before an agent
   // reads the file, as other writes would race the agent's edits of its walkthrough.
   private async writeEntryLines(): Promise<void> {
-    // The tour's stops by their keys before and after, which hold the lines as written
+    // The tour's stops by their keys before and after, which hold the lines as written, and the lines now written,
+    // kept in the record only once the file is written
     const keys = new Map<string, string>();
+    const records = new Map<string, string>();
     await this.update((doc) => {
       const placed = new Map(this.placedSteps().map((s) => [s.id, s]));
       for (const step of steps(doc.data)) {
@@ -686,13 +688,15 @@ export class Review implements vscode.Disposable {
           return { ...c, written: undefined };
         });
         const written = { ...at, code };
-        const record = this.handoff!.steps![step.id] as StepRecord;
-        this.handoff = { ...this.handoff!, steps: { ...this.handoff!.steps, [step.id]: { ...record, written: writtenEntries(written) } } };
+        records.set(step.id, writtenEntries(written));
         const now = stopKeys(written);
         stopKeys(at).forEach((key, k) => keys.set(key, now[k]));
       }
     });
     if (!keys.size) return;
+    const kept = { ...this.handoff!.steps };
+    for (const [id, written] of records) kept[id] = { ...(kept[id] as StepRecord), written };
+    this.handoff = { ...this.handoff!, steps: kept };
     this.keyChanges.push(keys);
     await this.state.update(handoffKey(this.filePath), this.handoff);
     const { stop, visited } = this.tourState;

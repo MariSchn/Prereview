@@ -291,13 +291,15 @@ export interface MoveCheck {
 }
 
 // Moves found in the hunks of these files, as the tour and hints work out the coverage again and again
-const knownMoves = new WeakMap<Map<string, Hunk[]>, { files: ChangedFile[]; moves: Map<Hunk, MoveCheck> }>();
+const knownMoves = new WeakMap<Map<string, Hunk[]>, { files: string; moves: Map<Hunk, MoveCheck> }>();
 
 // The hunks of files that aren't generated whose lines, MOVED or more in a row and apart from indentation, match lines
 // another hunk removes or adds. Within a hunk, as when code is indented into a block, that isn't a move.
 export function moves(files: ChangedFile[], hunks: Map<string, Hunk[]>): Map<Hunk, MoveCheck> {
+  // Refreshes give new file objects, so the files are compared by what moves depend on
+  const signature = files.map((f) => `${f.generated ? '!' : ''}${f.path}`).join('\n');
   const known = knownMoves.get(hunks);
-  if (known?.files === files) return known.moves;
+  if (known?.files === signature) return known.moves;
   const changes = files.filter((f) => !f.generated).flatMap((f) => (hunks.get(f.path) ?? []).filter((h) => h.lines).map((hunk) => ({ file: f.path, hunk })));
   // Each run of MOVED lines, by its trimmed text, where it starts
   const runs = (lines: string[]) => {
@@ -319,6 +321,8 @@ export function moves(files: ChangedFile[], hunks: Map<string, Hunk[]>): Map<Hun
   changes.forEach(({ file, hunk }, at) => {
     const ours = hunk.lines!.added.map((line) => line.trim());
     for (const { i, key } of runs(hunk.lines!.added)) {
+      // A run inside a block already matched needs no matching again, which keeps a long moved block linear
+      if (marks[at].added[i]) continue;
       const sources = removed.get(key) ?? [];
       // Lines a change removes and adds back, as when it indents them, are still in place, so a copy isn't a move
       const source = sources.find((r) => !adds[r.at].has(key));
@@ -345,7 +349,7 @@ export function moves(files: ChangedFile[], hunks: Map<string, Hunk[]>): Map<Hun
     const blankOr = (lines: string[], moved: boolean[]) => lines.every((line, i) => moved[i] || !line.trim());
     result.set(hunk, { only: blankOr(hunk.lines!.removed, gone) && blankOr(hunk.lines!.added, added), from: [...from], to: [...to].map(([file, line]) => ({ file, line })) });
   });
-  knownMoves.set(hunks, { files, moves: result });
+  knownMoves.set(hunks, { files: signature, moves: result });
   return result;
 }
 
