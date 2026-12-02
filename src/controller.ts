@@ -802,12 +802,15 @@ export class Controller implements vscode.Disposable {
       command('prereview.approvePlan', () => this.review?.approvePlan()),
       command('prereview.reopenPlan', async () => {
         const review = this.review;
-        if (!review?.approval) return;
-        const choice = await vscode.window.showWarningMessage(
-          'Reopen the plan?',
-          { modal: true, detail: 'It goes back to a draft, and Prereview forgets what you approved, so it no longer shows how the agent built it differently.' },
-          'Reopen',
-        );
+        if (review?.planPhase !== 'approved') return;
+        // What would be lost is the approval this window kept
+        const choice = review.approval
+          ? await vscode.window.showWarningMessage(
+              'Reopen the plan?',
+              { modal: true, detail: 'It goes back to a draft, and Prereview forgets what you approved, so it no longer shows how the agent built it differently.' },
+              'Reopen',
+            )
+          : 'Reopen';
         if (choice === 'Reopen') await review.reopenPlan();
       }),
       command('prereview.runChecks', () => this.review && this.checks.run(this.review)),

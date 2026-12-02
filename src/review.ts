@@ -825,14 +825,12 @@ export class Review implements vscode.Disposable {
   // Writes the review file before the agent plans the change in it: as a draft plan, with an empty walkthrough to write
   // it in, the instructions on how, and a comment asking for it, which the agent's reply to ends the round. Nothing is
   // noted to compare with later, as the agent doesn't change the code yet.
-  async handOffForPlan(): Promise<void> {
-    const asked = this.planRecord?.thread;
-    let thread = asked;
-    await this.update((doc) => {
+  handOffForPlan(): Promise<void> {
+    return this.updatePlan((doc, record) => {
       doc.addPlan();
-      if (!asked || !doc.data.threads.some((t) => t.id === asked && !t.resolved)) thread = doc.addThread({}, newComment(PLAN_REQUEST));
+      const asked = record?.thread;
+      return asked && doc.data.threads.some((t) => t.id === asked && !t.resolved) ? record : { ...record, thread: doc.addThread({}, newComment(PLAN_REQUEST)) };
     });
-    if (thread !== asked) this.savePlan({ ...this.planRecord, thread });
   }
 
   // Whether the review starts from the agent's plan, and whether it is approved, as the file says. Without the key, which
@@ -861,26 +859,33 @@ export class Review implements vscode.Disposable {
     files.forEach((f, i) => ids[i] && this.setBlob(f.path, ids[i]!));
     const blobs = Object.fromEntries(files.flatMap((f, i) => (ids[i] ? [[f.path, ids[i]!]] : [])));
     const approval = { at: new Date().toISOString(), steps: list.map(approvedStep), blobs, viewed };
-    const asked = this.planRecord?.thread;
-    let thread = asked;
-    await this.update((doc) => {
+    await this.updatePlan((doc, record) => {
       doc.setPlan('approved');
-      if (asked && doc.data.threads.some((t) => t.id === asked && !t.resolved)) doc.addComment(asked, newComment(PLAN_APPROVED));
-      else thread = doc.addThread({}, newComment(PLAN_APPROVED));
+      const asked = record?.thread;
+      if (!asked || !doc.data.threads.some((t) => t.id === asked && !t.resolved)) return { thread: doc.addThread({}, newComment(PLAN_APPROVED)), approval };
+      doc.addComment(asked, newComment(PLAN_APPROVED));
+      return { thread: asked, approval };
     });
-    this.savePlan({ thread, approval });
   }
 
   // Takes the approval back: the plan is a draft again, and what Prereview kept of it is forgotten
-  async reopenPlan(): Promise<void> {
-    await this.update((doc) => doc.setPlan('draft'));
-    this.savePlan({ thread: this.planRecord?.thread });
+  reopenPlan(): Promise<void> {
+    return this.updatePlan((doc, record) => {
+      doc.setPlan('draft');
+      return { thread: record?.thread };
+    });
   }
 
-  private savePlan(record: PlanRecord): void {
-    this.planRecord = record;
-    void this.state.update(planKey(this.filePath), record);
-    this.announce(false);
+  // Edits the review file and what Prereview keeps of the plan together, so the views never show one without the other
+  private async updatePlan(edit: (doc: ReviewDocument, record: PlanRecord | undefined) => PlanRecord | undefined): Promise<void> {
+    const before = this.planRecord;
+    try {
+      await this.update((doc) => (this.planRecord = edit(doc, before)));
+    } catch (e) {
+      this.planRecord = before;
+      throw e;
+    }
+    void this.state.update(planKey(this.filePath), this.planRecord);
   }
 
   get handedOff(): string | undefined {
