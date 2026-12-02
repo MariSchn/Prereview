@@ -1,5 +1,5 @@
-import { removeDir, tempDir } from './temp';
 import './stubVscode';
+import { removeDir, tempDir } from './temp';
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as os from 'os';
