@@ -1,3 +1,4 @@
+import { removeDir, tempDir } from './temp';
 import './stubVscode';
 import * as assert from 'assert';
 import * as fs from 'fs';
@@ -35,7 +36,7 @@ const GIT = [2, 54];
 // A repository with `base` committed on main and the review folder ignored, as Prereview leaves it
 async function repo(base: Record<string, string>) {
   // The native realpath expands Windows' short names (RUNNER~1), as git does
-  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-')));
+  const root = tempDir();
   const write = (file: string, text: string) => fs.writeFileSync(path.join(root, file), text);
   await git(root, ['init', '-q', '-b', 'main']);
   await git(root, ['config', 'user.email', 't@t']);
@@ -45,7 +46,7 @@ async function repo(base: Record<string, string>) {
   await git(root, ['commit', '-qm', 'base']);
   fs.mkdirSync(path.join(root, '.prereview'));
   write('.prereview/.gitignore', '*\n');
-  return { root, write, cleanup: () => fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 }) };
+  return { root, write, cleanup: () => removeDir(root) };
 }
 
 // Symlinks and the executable bit need a system that has them
@@ -135,7 +136,7 @@ test('reports are stamped with the code on disk when first read, in every review
     opened.dispose();
     open.dispose();
   } finally {
-    fs.rmSync(wt, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
+    removeDir(wt);
     r.cleanup();
   }
 });
@@ -646,7 +647,7 @@ test('an approval is for one review, its base, target and checkout, and the bran
       assert.match((await t.checks.view(target)).runError!, /path has a hidden character or \$\{/);
       target.dispose();
     } finally {
-      for (const dir of [wt, `${wt}-\${x}`]) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
+      for (const dir of [wt, `${wt}-\${x}`]) removeDir(dir);
     }
 
     // A review file gone from disk loses its approvals, but not its runs and stamps
@@ -852,7 +853,7 @@ test('every path that sends a review to the agent that made it stops its checks,
   } finally {
     for (const t of [...fake.window.terminals]) t.dispose();
     fake.workspace.workspaceFolders = undefined;
-    fs.rmSync(wt, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
+    removeDir(wt);
     r.cleanup();
   }
 });

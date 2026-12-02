@@ -1,6 +1,6 @@
+import { removeDir, tempDir } from './temp';
 import * as assert from 'assert';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import { test } from 'node:test';
 import { orderFiles } from '../fileTree';
@@ -71,7 +71,7 @@ test('a renamed file named by its old path counts as named', () => {
 });
 
 test('only files count as there, in a checkout and at a commit, not folders', async () => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-')));
+  const root = tempDir();
   try {
     fs.mkdirSync(path.join(root, 'src'));
     fs.writeFileSync(path.join(root, 'src', 'a.ts'), 'a\n');
@@ -84,7 +84,7 @@ test('only files count as there, in a checkout and at a commit, not folders', as
     const head = (await git(root, ['rev-parse', 'HEAD'])).trim();
     assert.deepStrictEqual([...(await existingFiles(root, { ref: head }, asked))].sort(), ['src/a.ts', 'x blob 1']);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDir(root);
   }
 });
 
@@ -385,7 +385,7 @@ test("Prereview can't tell about a hunk with the old name of a rename it can't c
 });
 
 test('a rename is checked only when the new name is new and the old one is gone, at a commit and in a checkout', async () => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-')));
+  const root = tempDir();
   try {
     const write = (file: string, text: string) => fs.writeFileSync(path.join(root, file), text);
     await git(root, ['init', '-q', '-b', 'main']);
@@ -412,7 +412,7 @@ test('a rename is checked only when the new name is new and the old one is gone,
     write('b.ts', 'export function cents() {}\nexport function formatMoney() { return 2; }\n');
     assert.deepStrictEqual([...(await checkableRenames(root, base, { dir: root }, renames, await hunksOf({ dir: root })))], [renameKey('sum', 'add')]);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDir(root);
   }
 });
 
@@ -931,7 +931,7 @@ test("C's assert and lowercase macros are macros, and a C function's declaration
 });
 
 test('valueRenames finds an old name used other than called, declared or imported, and reflection what reaches names by their spelling', async () => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-')));
+  const root = tempDir();
   try {
     const write = (file: string, text: string) => {
       fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
@@ -954,6 +954,6 @@ test('valueRenames finds an old name used other than called, declared or importe
     write('cli.js', 'const m = await import(`./cmds/${name}.js`);\n');
     assert.ok((await reflection(root, base, { dir: root })).has('js:*'));
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDir(root);
   }
 });

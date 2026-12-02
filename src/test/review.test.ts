@@ -1,7 +1,7 @@
+import { removeDir, tempDir } from './temp';
 import './stubVscode';
 import * as assert from 'assert';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import { test } from 'node:test';
 import * as fake from './fakeVscode';
@@ -16,7 +16,7 @@ import { steps, stopKeys } from '../walkthrough';
 
 // A repository with `base` committed on main and the review folder ignored, as Prereview leaves it
 async function repo(base: Record<string, string>) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-')));
+  const root = tempDir();
   const write = (file: string, text: string) => {
     fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
     fs.writeFileSync(path.join(root, file), text);
@@ -29,7 +29,7 @@ async function repo(base: Record<string, string>) {
   await git(root, ['commit', '-qm', 'base']);
   write('.prereview/.gitignore', '*\n');
   // On Windows a process git started can keep the folder busy for a moment after git itself has stopped
-  return { root, write, cleanup: () => fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 }) };
+  return { root, write, cleanup: () => removeDir(root) };
 }
 
 const lines = (...l: string[]) => l.join('\n') + '\n';
@@ -451,7 +451,7 @@ test('a review opened from a linked worktree notices branches move, though their
     review.dispose();
   } finally {
     await git(r.root, ['worktree', 'remove', '--force', linked]).catch(() => undefined);
-    fs.rmSync(linked, { recursive: true, force: true });
+    removeDir(linked);
     r.cleanup();
   }
 });
@@ -551,7 +551,7 @@ test("a review of a worktree's branch is kept in that worktree, and found from t
     assert.deepStrictEqual((await listReviews(worktree)).map((e) => e.filePath), [filePath, theirs]);
   } finally {
     await git(root, ['worktree', 'remove', '--force', worktree]).catch(() => undefined);
-    fs.rmSync(worktree, { recursive: true, force: true });
+    removeDir(worktree);
     r.cleanup();
   }
 });
@@ -609,7 +609,7 @@ test('a review kept in another checkout reads the replies written there', async 
     review.dispose();
   } finally {
     await git(root, ['worktree', 'remove', '--force', worktree]).catch(() => undefined);
-    fs.rmSync(worktree, { recursive: true, force: true });
+    removeDir(worktree);
     r.cleanup();
   }
 });
@@ -630,7 +630,7 @@ test('worktrees without a review are suggested, except the one with the default 
   } finally {
     view.dispose();
     await git(root, ['worktree', 'remove', '--force', worktree]).catch(() => undefined);
-    fs.rmSync(worktree, { recursive: true, force: true });
+    removeDir(worktree);
     r.cleanup();
   }
 });

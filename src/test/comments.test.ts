@@ -1,7 +1,7 @@
+import { removeDir, tempDir } from './temp';
 import './stubVscode';
 import * as assert from 'assert';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import { test } from 'node:test';
 import * as fake from './fakeVscode';
@@ -12,7 +12,7 @@ import { Review, createReview } from '../review';
 import { stopKeys, steps } from '../walkthrough';
 
 test('a review change redraws only the threads it changed, and an edit survives new replies', async () => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-')));
+  const root = tempDir();
   try {
     await git(root, ['init', '-q', '-b', 'main']);
     await git(root, ['config', 'user.email', 't@t']);
@@ -59,12 +59,12 @@ test('a review change redraws only the threads it changed, and an edit survives 
     controller.dispose();
     review.dispose();
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDir(root);
   }
 });
 
 test('offers comments on a changed file while its review diff is on show, and sets them again only when review diff tabs change', async () => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-')));
+  const root = tempDir();
   try {
     await git(root, ['init', '-q', '-b', 'main']);
     await git(root, ['config', 'user.email', 't@t']);
@@ -104,12 +104,12 @@ test('offers comments on a changed file while its review diff is on show, and se
     controller.dispose();
     review.dispose();
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDir(root);
   }
 });
 
 test("the tour's notes sit above their code without a reply box, link mentions to the tour, and are made anew when the stop changes", async () => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-')));
+  const root = tempDir();
   try {
     await git(root, ['init', '-q', '-b', 'main']);
     await git(root, ['config', 'user.email', 't@t']);
@@ -149,12 +149,12 @@ test("the tour's notes sit above their code without a reply box, link mentions t
     notes.dispose();
     review.dispose();
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDir(root);
   }
 });
 
 test('V on a stop walks the tour: a step is reviewed once each of its stops was visited, then come the changes no step claims', async () => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-')));
+  const root = tempDir();
   const numbered = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`);
   const write = (file: string, lines: string[]) => fs.writeFileSync(path.join(root, file), lines.join('\n') + '\n');
   try {
@@ -229,6 +229,6 @@ test('V on a stop walks the tour: a step is reviewed once each of its stops was 
     controller.dispose();
   } finally {
     fake.workspace.workspaceFolders = undefined;
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDir(root);
   }
 });
