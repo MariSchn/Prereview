@@ -76,6 +76,8 @@ export interface CheckRow {
   run?: 'Run' | 'Run again';
   // Why Prereview won't run the command
   refusal?: string;
+  // Whether the reviewer pinned the command in the repository
+  pinned?: boolean;
   // When the run going on started, in ms since the epoch
   started?: number;
   // Whether Stop stops it
@@ -400,7 +402,7 @@ async function settingsPath(root: string): Promise<string> {
 // changes to how checks run and the commands. Agent text shares one budget, in which files that decide what a command
 // runs come first, keeping room for one command; at most 10 commands are asked, and the next Run checks asks the rest.
 export function approvalDialog(
-  asks: { command: string; reason?: string }[],
+  asks: { command: string; reason?: string; unreported?: boolean }[],
   dir: string,
   edits: DefinitionEdit[],
   workingTree: boolean,
@@ -449,7 +451,8 @@ export function approvalDialog(
     ['Commands:', ...commandLines, ...(rest ? [`  The next Run checks asks for ${rest} more.`] : [])].join('\n'),
   ].join('\n\n');
   const n = commands.length;
-  return { message: `Run ${n === 1 ? '1 check' : `${n} checks`} the agent reported, in ${text(tildify(dir))}?`, detail, commands };
+  const reported = asks.slice(0, n).every((a) => !a.unreported) ? ' the agent reported,' : '';
+  return { message: `Run ${n === 1 ? '1 check' : `${n} checks`}${reported} in ${text(tildify(dir))}?`, detail, commands };
 }
 
 // A changed value, old → new, whole when both fit, else only the span that differs, with the length of the common start
@@ -497,6 +500,11 @@ interface Job {
   run?: Run;
 }
 
+// The commands the reviewer pinned in a repository, which every review of it shows and Run checks runs
+function checkPinsKey(root: string): string {
+  return `prereview.checkPins:${root}`;
+}
+
 function isInside(file: string, dir: string): boolean {
   const rel = path.relative(dir, file);
   return !rel.startsWith('..') && !path.isAbsolute(rel);
@@ -511,9 +519,13 @@ export class Checks implements vscode.Disposable {
   private queue: Promise<unknown> = Promise.resolve();
   // Run requests, one at a time, so two quick clicks neither queue a check twice nor ask twice
   private asks: Promise<void> = Promise.resolve();
+  // Runs being started, which ask git for the code's version before VS Code has the task
+  private readonly starting = new Set<Promise<void>>();
   private started = false;
   // The open review's version, or why it couldn't be taken
   private current?: { filePath: string; version?: string; error?: string };
+  // The review whose version was last taken, which is the open one
+  private taken?: string;
   private jobs: Job[] = [];
   // Commands whose queue stopped because their approval no longer held, per review
   private unapproved = new Map<string, Set<string>>();
@@ -583,10 +595,12 @@ export class Checks implements vscode.Disposable {
   async view(review: Review) {
     const current = this.current?.filePath === review.filePath ? this.current : undefined;
     const hint = this.hint(review);
-    const rows = this.rows(review.filePath, review.data.checks ?? [], current?.version).map(({ check, row, run }) => {
+    const pins = this.pins(review.root);
+    const rows = this.rows(review.filePath, review.root, review.data.checks ?? [], current?.version).map(({ check, row, run }) => {
       const command = check.command;
       if (command === undefined) return row;
-      row.refusal = refusal(check, this.windows);
+      // A pin runs as you pinned it, whatever the agent attached to its report of the same command
+      row.refusal = refusal(pins.includes(command) ? commandCheck(command) : check, this.windows);
       if (row.refusal) row.run = undefined;
       if (run?.outcome === 'failed' && current?.version !== undefined && run.after === current.version && review.targetDir) row.draft = failureDraft(command, review.targetDir, run.exitCode);
       return row;
@@ -611,21 +625,22 @@ export class Checks implements vscode.Disposable {
     const checks = data.checks ?? [];
     let version = this.current?.filePath === filePath ? this.current.version : undefined;
     const git = await this.git;
-    if (this.current?.filePath !== filePath && root && (checks.length || Object.keys(this.runs(filePath)).length) && hasAttrSource(git)) {
+    if (this.current?.filePath !== filePath && root && (checks.length || this.unreported(filePath, root, checks).length) && hasAttrSource(git)) {
       version = await codeVersion(root, data, git).catch(() => undefined);
     }
-    const rows = this.rows(filePath, checks, version).map((r) => r.row);
+    const rows = this.rows(filePath, root, checks, version).map((r) => r.row);
     return { summary: checksSummary(rows.map((r) => r.tone), data.unreadableChecks ?? 0), rows };
   }
 
   // How many of the open review's checks fail on the code now
   failing(review: Review): number {
     const version = this.current?.filePath === review.filePath ? this.current.version : undefined;
-    return this.rows(review.filePath, review.data.checks ?? [], version).filter((r) => r.row.tone === 'failing').length;
+    return this.rows(review.filePath, review.root, review.data.checks ?? [], version).filter((r) => r.row.tone === 'failing').length;
   }
 
   // Runs the checks of these rows, or with none given, of every row whose command hasn't passed on this code, apart from
-  // checks the agent couldn't run here. Commands not yet approved for this review are asked about first.
+  // checks the agent couldn't run here that you didn't pin. Commands not yet approved for this review are asked about
+  // first.
   run(review: Review, keys?: string[]): Promise<void> {
     return (this.asks = this.asks.then(() => this.queueRuns(review, keys)));
   }
@@ -643,7 +658,8 @@ export class Checks implements vscode.Disposable {
       const asks = commands.filter((c) => !approved.includes(c.command));
       if (asks.length) {
         const { edits } = scope([...approved, ...asks.map((c) => c.command)]);
-        const dialog = approvalDialog(asks.map((c) => ({ command: c.command, reason: c.result === 'not run' ? c.note : undefined })), dir, edits, !review.data.target);
+        const reported = review.data.checks ?? [];
+        const dialog = approvalDialog(asks.map((c) => ({ command: c.command, reason: c.result === 'not run' ? c.note : undefined, unreported: !reported.some((r) => r.command === c.command) })), dir, edits, !review.data.target);
         if ((await vscode.window.showWarningMessage(dialog.message, { modal: true, detail: dialog.detail }, 'Run')) !== 'Run') return;
         approved = [...approved, ...dialog.commands];
         // As the code was when the dialog was built, so the check before the first run catches an edit made meanwhile
@@ -710,6 +726,25 @@ export class Checks implements vscode.Disposable {
     void vscode.window.showInformationMessage("The check's terminal is closed.");
   }
 
+  // Pins the command of a row, or with none given one you type, in the review's repository. A typed command is refused
+  // as a reported one would be, and a pin is run only with the review's approval, as the agent's commands are.
+  async pin(review: Review, key?: string): Promise<void> {
+    const prompt = 'A command to run as a check, from the root of the checkout, in every review of this repository';
+    const validateInput = (value: string) => refusal(commandCheck(value.trim()), this.windows);
+    const command = key === undefined ? (await vscode.window.showInputBox({ prompt, placeHolder: 'npm test', validateInput }))?.trim() : this.commands(review).find((c) => checkKey(c) === key)?.command;
+    if (!command || refusal(commandCheck(command), this.windows)) return;
+    const pins = this.pins(review.root);
+    if (!pins.includes(command)) await this.state.update(checkPinsKey(review.root), [...pins, command]);
+    // A review without reports has no version until it has a command to run; only the open review's is taken
+    if (this.taken === review.filePath) await this.update(review);
+    this.changed.fire();
+  }
+
+  async unpin(review: Review, key: string): Promise<void> {
+    await this.state.update(checkPinsKey(review.root), this.pins(review.root).filter((command) => checkKey(commandCheck(command)) !== key));
+    this.changed.fire();
+  }
+
   // Whether a terminal is a check's, which isn't where an agent runs
   async isCheckTerminal(terminal: vscode.Terminal): Promise<boolean> {
     if ([...this.terminals.values()].some((map) => map.has(terminal))) return true;
@@ -738,41 +773,52 @@ export class Checks implements vscode.Disposable {
     return pathRefusal(review.targetDir, this.windows);
   }
 
-  // A review's rows on the code of this version: the reported entries, then commands you ran that the agent no longer
-  // reports, each with the run it counts
-  private rows(filePath: string, checks: Check[], version: string | undefined): { check: Check; row: CheckRow; run?: Run }[] {
+  // A review's rows on the code of this version: the reported entries, then commands pinned in the repository or run by
+  // you that the agent doesn't report, each with the run it counts
+  private rows(filePath: string, root: string | undefined, checks: Check[], version: string | undefined): { check: Check; row: CheckRow; run?: Run }[] {
     const stamps = this.stamps(filePath);
     const runs = this.runs(filePath);
+    const pins = root ? this.pins(root) : [];
     return [
       ...checks.map((check) => ({ check, row: checkRow(check, stamps[stampKey(check)], version) })),
-      ...Object.keys(runs)
-        .filter((command) => !checks.some((c) => c.command === command))
-        .map((command) => ({ check: { name: command, command, result: 'passed' } as Check, row: unreportedRow(command) })),
+      ...this.unreported(filePath, root, checks).map((command) => ({ check: commandCheck(command), row: unreportedRow(command) })),
     ].map(({ check, row }) => {
       const command = check.command;
       if (command === undefined) return { check, row };
       const activity = this.activity(filePath, command);
-      return { check, row: withRun(row, checks.includes(check) ? check.result : undefined, runs[command], version, activity), run: countedRun(runs[command], activity) };
+      const out = withRun(row, checks.includes(check) ? check.result : undefined, runs[command], version, activity);
+      if (pins.includes(command)) out.pinned = true;
+      return { check, row: out, run: countedRun(runs[command], activity) };
     });
   }
 
-  // The review's commands, reported or only run by you, that Prereview would run
+  // The commands pinned in the repository, then those you ran, that the agent doesn't report
+  private unreported(filePath: string, root: string | undefined, checks: Check[]): string[] {
+    const commands = new Set([...(root ? this.pins(root) : []), ...Object.keys(this.runs(filePath))]);
+    return [...commands].filter((command) => !checks.some((c) => c.command === command));
+  }
+
+  // The review's commands, reported, pinned or only run by you, that Prereview would run
   private commands(review: Review): (Check & { command: string })[] {
     const checks = review.data.checks ?? [];
-    const reported = checks.filter((c): c is Check & { command: string } => c.command !== undefined);
-    const extra = Object.keys(this.runs(review.filePath)).filter((command) => !reported.some((c) => c.command === command));
-    return [...reported, ...extra.map((command) => ({ name: command, command, result: 'passed' as const }))].filter((c) => !refusal(c, this.windows));
+    const pins = this.pins(review.root);
+    const reported = checks
+      .filter((c): c is Check & { command: string } => c.command !== undefined)
+      .map((c) => (pins.includes(c.command) ? { ...c, unapplied: undefined } : c));
+    const extra = this.unreported(review.filePath, review.root, checks).map((command) => commandCheck(command));
+    return [...reported, ...extra].filter((c) => !refusal(c, this.windows));
   }
 
   // What Run checks runs: every command that hasn't passed on this code and isn't running, apart from those the agent
-  // couldn't run here
+  // couldn't run here that you didn't pin
   private selected(review: Review): (Check & { command: string })[] {
     const runs = this.runs(review.filePath);
+    const pins = this.pins(review.root);
     const current = this.current?.filePath === review.filePath ? this.current.version : undefined;
     return this.commands(review).filter((c) => {
       const run = runs[c.command];
       const passed = run?.outcome === 'passed' && current !== undefined && run.after === current;
-      return c.result !== 'not run' && !passed && !this.busy(review.filePath, c.command);
+      return (c.result !== 'not run' || pins.includes(c.command)) && !passed && !this.busy(review.filePath, c.command);
     });
   }
 
@@ -819,7 +865,10 @@ export class Checks implements vscode.Disposable {
   private next(dir: string): void {
     if (this.jobs.some((j) => j.dir === dir && j.state !== 'queued' && !j.stopped)) return;
     const job = this.jobs.find((j) => j.dir === dir && j.state === 'queued');
-    if (job) void this.start(job);
+    if (!job) return;
+    const started = this.start(job);
+    this.starting.add(started);
+    void started.finally(() => this.starting.delete(started));
   }
 
   // Saves the checkout's files as task.saveBeforeRun says, takes the version of the code, checks the approval again,
@@ -984,6 +1033,10 @@ export class Checks implements vscode.Disposable {
     return this.state.get<Approval>(checkApprovalsKey(filePath));
   }
 
+  private pins(root: string): string[] {
+    return this.state.get<string[]>(checkPinsKey(root)) ?? [];
+  }
+
   private runs(filePath: string): Record<string, Run> {
     return this.state.get<Record<string, Run>>(checkRunsKey(filePath)) ?? {};
   }
@@ -994,7 +1047,7 @@ export class Checks implements vscode.Disposable {
   }
 
   private async edits(review: Review): Promise<DefinitionEdit[]> {
-    const commands = (review.data.checks ?? []).flatMap((c) => (c.command === undefined ? [] : [c.command]));
+    const commands = [...(review.data.checks ?? []).flatMap((c) => (c.command === undefined ? [] : [c.command])), ...this.pins(review.root)];
     return definitionEdits(review.files, commands, await settingsPath(review.root), (file, side) => review.text(file.path, side === 'base' ? 'base' : undefined));
   }
 
@@ -1002,10 +1055,11 @@ export class Checks implements vscode.Disposable {
   // started, which the first read decides. Returns whether anything the card shows changed.
   private async take(review: Review | undefined, checks = review?.data.checks ?? []): Promise<boolean> {
     const before = JSON.stringify(this.current);
+    this.taken = review?.filePath;
     let stamped = false;
     // The card shows the old version until the new one is known
     // A check reported as not run needs a version once you run it
-    if (!review || (!checks.some((c) => c.result !== 'not run' || c.command !== undefined) && !Object.keys(this.runs(review.filePath)).length)) this.current = undefined;
+    if (!review || (!checks.some((c) => c.result !== 'not run' || c.command !== undefined) && !this.unreported(review.filePath, review.root, checks).length)) this.current = undefined;
     else {
       try {
         const version = await codeVersion(review.root, review.data, await this.git);
@@ -1033,6 +1087,13 @@ export class Checks implements vscode.Disposable {
     return this.state.get<Record<string, string>>(checkReportsKey(filePath)) ?? {};
   }
 
+  // Resolves once the work queued so far, such as stamping, the run requests and the runs being started are done
+  async idle(): Promise<void> {
+    await this.asks.catch(() => {});
+    await this.queue;
+    while (this.starting.size) await Promise.all(this.starting);
+  }
+
   private enqueue(fn: () => Promise<void>): Promise<void> {
     const next = this.queue.then(fn);
     this.queue = next.catch(() => undefined);
@@ -1058,6 +1119,11 @@ function sameScope(a: ApprovalScope, b: ApprovalScope): boolean {
 // VS Code tells tasks apart by the properties their type declares, so each review's command is a task of its own
 function isDefinition(definition: vscode.TaskDefinition, filePath: string, command: string): boolean {
   return definition.type === TASK_TYPE && definition.review === filePath && definition.command === command;
+}
+
+// A command pinned or run by you, as a check the agent doesn't report
+function commandCheck(command: string): Check & { command: string } {
+  return { name: command, command, result: 'passed' };
 }
 
 // A report is stamped by its content, `ranAt` included, so a check run again gets a new stamp and one copied unchanged

@@ -285,6 +285,12 @@ export class Overview implements vscode.Disposable {
       case 'showCheckOutput':
         if (typeof message.key === 'string') await this.checks.showOutput(review.filePath, message.key);
         return;
+      // Without a key, the reviewer types the command
+      case 'pinCheck':
+        return this.checks.pin(review, typeof message.key === 'string' ? message.key : undefined);
+      case 'unpinCheck':
+        if (typeof message.key === 'string') await this.checks.unpin(review, message.key);
+        return;
       case 'openReviewFile':
         return vscode.commands.executeCommand('prereview.openReviewFile');
       case 'openFile': {

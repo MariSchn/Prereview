@@ -58,6 +58,7 @@ test('a review change redraws only the threads it changed, and an edit survives 
     assert.strictEqual(one.comments[0].mode, fake.CommentMode.Preview);
     controller.dispose();
     review.dispose();
+    await review.idle();
   } finally {
     removeDir(root);
   }
@@ -103,6 +104,7 @@ test('offers comments on a changed file while its review diff is on show, and se
     assert.strictEqual(comments.rangeUpdates, updates);
     controller.dispose();
     review.dispose();
+    await review.idle();
   } finally {
     removeDir(root);
   }
@@ -148,6 +150,7 @@ test("the tour's notes sit above their code without a reply box, link mentions t
     assert.deepStrictEqual([three.disposed, added.disposed, next.collapsibleState], [true, true, fake.CommentThreadCollapsibleState.Expanded]);
     notes.dispose();
     review.dispose();
+    await review.idle();
   } finally {
     removeDir(root);
   }
