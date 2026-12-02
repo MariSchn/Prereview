@@ -657,18 +657,28 @@ function worktreeDiff(run: Git, cwd: string, global: string[], args: string[], e
 const indexes = new Map<string, Promise<string>>();
 let links = 0;
 
+// The index file of a checkout, as git names it with these global options, asked once
+export function indexFile(cwd: string, global: string[] = []): Promise<string> {
+  const key = [cwd, ...global].join('\0');
+  let found = indexes.get(key);
+  if (!found) {
+    found = git(cwd, [...global, 'rev-parse', '--git-path', 'index']).then((out) => path.resolve(cwd, out.trim()));
+    indexes.set(key, found);
+    // Asked again after a failure
+    found.catch(() => indexes.get(key) === found && indexes.delete(key));
+  }
+  return found;
+}
+
 // Runs git on a hard link to the worktree's index, or a copy if the link fails. A working-tree diff writes refreshed
 // file stats to the index it reads, which takes index.lock and can make an agent's `git add` or `git commit` fail at
 // that moment. Git replaces the index file rather than writing into it, so the link stays a snapshot.
 async function withOwnIndex<T>(cwd: string, global: string[], run: (env?: Record<string, string>) => Promise<T>): Promise<T> {
   let index: string;
-  // Global options, such as a git dir, can say where the index is
-  const key = [cwd, ...global].join('\0');
   try {
-    if (!indexes.has(key)) indexes.set(key, git(cwd, [...global, 'rev-parse', '--git-path', 'index']).then((out) => path.resolve(cwd, out.trim())));
-    index = await indexes.get(key)!;
+    // Global options, such as a git dir, can say where the index is
+    index = await indexFile(cwd, global);
   } catch {
-    indexes.delete(key);
     return run();
   }
   const own = path.join(path.dirname(index), `prereview-index-${process.pid}-${++links}`);

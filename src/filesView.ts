@@ -46,19 +46,24 @@ export class FilesView implements vscode.TreeDataProvider<TreeNode<ChangedFile>>
   hideViewed = false;
   grouping: Grouping = 'folder';
 
+  // What the tree shows, so a refresh that changes nothing on screen isn't sent to VS Code
+  private shown?: string;
+
+  // Builds the tree again, and has VS Code show it if anything on it changed
   refresh(): void {
     const review = this.review;
     const files = review ? review.files.filter((f) => !this.hideViewed || review.viewState(f) !== 'viewed') : [];
     const generated = files.filter((f) => f.generated);
     const covered = review?.coverage();
     const list = review?.placedSteps() ?? [];
-    this.inSteps = review ? filesInSteps(list, review.files, covered) : new Map();
-    this.groups.clear();
+    const inSteps = review ? filesInSteps(list, review.files, covered) : new Map<string, FileInSteps>();
+    const groups = new Map<TreeNode<ChangedFile>, Group>();
     const group = (name: string, children: TreeNode<ChangedFile>[], info: Group): FolderNode<ChangedFile> => {
       const node: FolderNode<ChangedFile> = { kind: 'folder', name, path: info.id ?? name, children };
-      this.groups.set(node, info);
+      groups.set(node, info);
       return node;
     };
+    let roots: TreeNode<ChangedFile>[];
     if (this.grouping === 'step' && list.length) {
       const steps = list.flatMap((step, i) => {
         const own = stepFiles(step, files);
@@ -68,15 +73,28 @@ export class FilesView implements vscode.TreeDataProvider<TreeNode<ChangedFile>>
       const unclaimed = new Set(uncoveredChanges(list, review!.files, covered).map((u) => u.file));
       const rest = files.filter((f) => !f.generated && unclaimed.has(f.path));
       const tooltip = 'Files with changes no step explains';
-      this.roots = [...steps, ...(rest.length ? [group('Not in the walkthrough', buildTree(rest), { id: 'uncovered', step: null, icon: 'warning', tooltip })] : [])];
+      roots = [...steps, ...(rest.length ? [group('Not in the walkthrough', buildTree(rest), { id: 'uncovered', step: null, icon: 'warning', tooltip })] : [])];
     } else {
-      this.roots = buildTree(files.filter((f) => !f.generated));
+      roots = buildTree(files.filter((f) => !f.generated));
     }
     // Lock files and generated files go in one group at the end, closed, so they don't get in the way
     if (generated.length) {
       const tooltip = 'Lock files, and files .gitattributes marks as linguist-generated';
-      this.roots.push(group(GENERATED, generated.map((file) => ({ kind: 'file', file })), { icon: 'lock', tooltip, collapsed: true }));
+      roots.push(group(GENERATED, generated.map((file) => ({ kind: 'file', file })), { icon: 'lock', tooltip, collapsed: true }));
     }
+    // Everything getTreeItem reads, node by node
+    const open = new Map<string, number>();
+    for (const t of review?.data.threads ?? []) if (t.file && !t.resolved) open.set(t.file, (open.get(t.file) ?? 0) + 1);
+    const shown = (nodes: TreeNode<ChangedFile>[]): unknown[] =>
+      nodes.map((n) =>
+        n.kind === 'file' ? [n.file, review!.viewState(n.file), open.get(n.file.path), inSteps.get(n.file.path)] : [n.name, n.path, groups.get(n), shown(n.children)],
+      );
+    const key = JSON.stringify(shown(roots));
+    if (key === this.shown) return;
+    this.shown = key;
+    this.roots = roots;
+    this.groups = groups;
+    this.inSteps = inSteps;
     this.parents.clear();
     this.ids.clear();
     this.nodes.clear();
@@ -91,6 +109,12 @@ export class FilesView implements vscode.TreeDataProvider<TreeNode<ChangedFile>>
     };
     index(this.roots);
     this.changed.fire();
+  }
+
+  // Shows the tree again even if nothing on it changed, such as after a click on a checkbox that didn't take
+  redraw(): void {
+    this.shown = undefined;
+    this.refresh();
   }
 
   // A file's node, under the given step if it is there, or for null, under the changes no step claims
