@@ -10,6 +10,7 @@ import {
   TourContext,
   Checking,
   Coverage,
+  MoveCheck,
   checkHunk,
   checkLabel,
   checkableRenames,
@@ -23,6 +24,9 @@ import {
   fixRequest,
   mechanicalNeeds,
   hunkKey,
+  hunkSpan,
+  moveLabel,
+  moves,
   notInWalkthrough,
   notePlace,
   readingRank,
@@ -194,7 +198,7 @@ test('threads are listed under the steps whose entries their lines overlap, and 
 test('Changed Files gives each file its steps, its first note and what the walkthrough leaves out', () => {
   const files = [changed('a.ts'), changed('b.ts'), changed('c.ts'), changed('d.ts'), changed('yarn.lock', true)];
   const steps = [entries('one', [{ file: 'a.ts', note: 'The type' }, { file: 'b.ts', startLine: 3, endLine: 4 }]), entries('two', [{ file: 'b.ts', note: 'Its use' }]), entries('rename', [{ file: 'c.ts' }], true)];
-  const found = filesInSteps(steps, files, new Set(['b.ts']));
+  const found = filesInSteps(steps, files, { ...coverage([], files, new Map()), uncovered: [{ file: files[1], hunks: [] }] });
   assert.deepStrictEqual(
     files.map((f) => [found.get(f.path)?.steps, found.get(f.path)?.label, found.get(f.path)?.note]),
     [
@@ -603,7 +607,7 @@ test('in the example, receipt.ts:18 has more than the declared renames, the othe
   );
   // Changes only a mechanical step claims are read like any other, also those that look mechanical
   assert.deepStrictEqual([result.read, coverage(list, files, hunks).read], [58 + 2 + 8, 58 + 2 + 8]);
-  const found = filesInSteps(list, files, new Set(), result.checked);
+  const found = filesInSteps(list, files, result);
   assert.deepStrictEqual(files.map((f) => found.get(f.path)?.label), [
     'mechanical, looks like it',
     'mechanical, looks like it',
@@ -627,8 +631,8 @@ test('a mechanical step stops at each of its entries, as other steps do, with th
   // A change another step also claims is read there and not checked
   assert.strictEqual(covered.checks.has(hunks.get('c.ts')![0]), false);
   assert.deepStrictEqual(covered.uncovered, []);
-  const stops = (hunks: Map<string, Hunk[]>, checks: Coverage['checks']) => tourSteps(list, files, hunks, tour({ checks })).find((t) => t.step?.id === 'rename')!.stops;
-  const plan = stops(hunks, covered.checks);
+  const stops = (hunks: Map<string, Hunk[]>, covered: Coverage) => tourSteps(list, files, hunks, tour({ covered })).find((t) => t.step?.id === 'rename')!.stops;
+  const plan = stops(hunks, covered);
   assert.deepStrictEqual(
     plan.map((s) => [s.file, s.line, s.entry, s.hints]),
     [
@@ -641,13 +645,90 @@ test('a mechanical step stops at each of its entries, as other steps do, with th
   // Also once every change looks mechanical
   const fine = new Map([...hunks, ['a.ts', [hunks.get('a.ts')![0]]], ['b.ts', [diff(5, ['x = formatPrice'], ['x = formatMoney'])]]]);
   assert.deepStrictEqual(
-    stops(fine, coverage(list, files, fine, checking(fine, RENAME)).checks).map((s) => [s.file, s.hints]),
+    stops(fine, coverage(list, files, fine, checking(fine, RENAME))).map((s) => [s.file, s.hints]),
     [
       ['a.ts', ['Looks like only the declared renames']],
       ['b.ts', ['Looks like only the declared renames']],
       ['c.ts', undefined],
     ],
   );
+});
+
+test('a step whose changes mostly make the same edit, apart from indentation, says so, and each change stays a stop counted under Read', () => {
+  const files = [changed('a.ts'), changed('b.ts')];
+  const call = (start: number, indent = '') => diff(start, [`${indent}log(x);`], [`${indent}logger.info(x);`]);
+  const odd = diff(30, ['log(y);'], ['logger.warn(y);']);
+  const hunks = new Map([
+    ['a.ts', [call(3), call(10, '  '), odd]],
+    ['b.ts', [call(5, '    '), call(8, '\t')]],
+  ]);
+  const list = [entries('log', [{ file: 'a.ts' }, { file: 'b.ts' }])];
+  const covered = coverage(list, files, hunks);
+  const { edit, differ } = covered.steps[0].same!;
+  const where = (claims: { file: string; hunk: Hunk }[]) => claims.map((c) => `${c.file}:${c.hunk.start}`);
+  assert.deepStrictEqual([where(edit), where(differ), covered.read], [['a.ts:3', 'a.ts:10', 'b.ts:5', 'b.ts:8'], ['a.ts:30'], 10]);
+  const [step] = tourSteps(list, files, hunks, tour({ covered }));
+  assert.deepStrictEqual(
+    step.stops.map((s) => [s.file, s.hints]),
+    [
+      ['a.ts', ['The same edit as 3 other changes in this step', 'Not the same edit as 4 other changes in this step (line 30)']],
+      ['b.ts', ['The same edit as 3 other changes in this step']],
+    ],
+  );
+  // Not for fewer than three alike, as many alike as not, or blank lines alone
+  const blank = (start: number) => diff(start, [], ['', '  ']);
+  for (const few of [[call(3), call(10), odd], [call(3), call(10), call(20), odd, diff(40, ['a'], ['b']), diff(50, ['c'], ['d'])], [blank(3), blank(10), blank(20)]]) {
+    assert.strictEqual(coverage(list, files, new Map([['a.ts', few]])).steps[0].same, undefined);
+  }
+});
+
+test('code one change removes and another adds, apart from indentation, looks moved, and the rest of a change is not only moved', () => {
+  const files = [changed('a.ts'), changed('b.ts'), changed('c.ts'), changed('yarn.lock', true)];
+  const wrap = (start: number) => diff(start, ['a();', 'b();', 'c();'], ['if (x) {', '  a();', '  b();', '  c();', '}']);
+  const fn = ['function total(cart) {', '  let sum = 0;', '  for (const line of cart) sum += line.price;', '  return sum;', '}'];
+  const hunks = new Map([
+    ['a.ts', [diff(10, fn, [])]],
+    // Into a class, with a line of its own after it
+    ['b.ts', [diff(3, [], [...fn.map((line) => `  ${line}`), '  audit();'])]],
+    // Indented into a block within one change, also when other changes do the same, or only braces alike, isn't a move
+    ['c.ts', [wrap(5), diff(20, ['}', '}', '}'], []), diff(40, [], ['  }', '  }', '  }']), wrap(60)]],
+    // Nor lines of generated files
+    ['yarn.lock', [diff(1, [], fn)]],
+  ]);
+  const list = [entries('total', [{ file: 'a.ts' }])];
+  const covered = coverage(list, files, hunks);
+  const labels = (found: Map<Hunk, MoveCheck>) => [...found].map(([h, move]) => moveLabel(move, hunkSpan(h)?.start));
+  assert.deepStrictEqual(labels(covered.moves), ['Looks moved to `b.ts:3`', 'Not only moved (line 3): some of it looks moved from `a.ts`']);
+  // Up to the closing braces of a nested block
+  const nested = ['function f(x) {', '  if (x) {', '    a(x);', '  }', '}'];
+  const pair = [changed('a.ts'), changed('b.ts')];
+  assert.deepStrictEqual(labels(moves(pair, new Map([['a.ts', [diff(10, nested, [])]], ['b.ts', [diff(40, [], nested)]]]))), [
+    'Looks moved to `b.ts:40`',
+    'Looks moved from `a.ts`',
+  ]);
+  // Lines a change indents into a block are still in place, so another change adding them copies them
+  const copy = diff(20, [], ['a();', 'b();', 'c();']);
+  assert.strictEqual(moves(pair, new Map([['a.ts', [wrap(5)]], ['b.ts', [copy]]])).size, 0);
+  assert.deepStrictEqual(covered.steps[0].moved.map((c) => c.file), ['a.ts']);
+  // Every change is still read
+  assert.strictEqual(covered.read, 5 + 6 + 8 + 3 + 3 + 8);
+  // In the tour's notes, also of the changes no step claims, and in Changed Files
+  const plan = tourSteps(list, files, hunks, tour({ covered }));
+  assert.deepStrictEqual(
+    plan.map((t) => t.stops.map((s) => [s.file, s.hints])),
+    [
+      [['a.ts', ['Looks moved to `b.ts:3`']]],
+      [
+        ['b.ts', ['Not only moved (line 3): some of it looks moved from `a.ts`']],
+        ['c.ts', undefined],
+        ['c.ts', undefined],
+        ['c.ts', undefined],
+        ['c.ts', undefined],
+      ],
+    ],
+  );
+  const found = filesInSteps(list, files, covered);
+  assert.deepStrictEqual(files.map((f) => found.get(f.path)?.moved), ['looks moved', 'not only moved', undefined, undefined]);
 });
 
 test("a rename where Prereview can't tell strings from code is never disproved", () => {

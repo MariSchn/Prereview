@@ -1306,6 +1306,8 @@
         s.open ? h('span', { class: 'step-open', title: plural(s.open, 'open thread') }, icon('comment'), s.open) : null,
       ),
       s.checked ? mechanicalChecks(s.checked) : null,
+      s.same ? sameEdit(s.same) : null,
+      s.moved ? movedChanges(s.moved) : null,
       expanded
         ? h(
             'div',
@@ -1381,31 +1383,53 @@
 
   // What Prereview made of a mechanical step's changes, as hints, with the ones that need reading most as diffs
   function mechanicalChecks(c) {
-    const fact = (...children) => h('div', { class: 'entry fact' }, icon('prereview', 'mark'), ...children);
     return h(
       'div',
-      { class: 'mechanical-checks' },
-      fact(h('span', {}, `${c.looks} of ${plural(c.total, 'change')} look mechanical.`)),
-      c.shown.map((d) =>
-        h(
-          'div',
-          { class: 'suggestion' },
-          h(
-            'div',
-            { class: 'suggestion-head' },
-            h(
-              'button',
-              { class: 'plain entry-link', type: 'button', title: 'Open in diff', 'data-key': d.key, onclick: () => post({ type: 'openStop', key: d.key, path: d.path, line: d.line, at: d.line }) },
-              filePath(d.path),
-              d.lines ? h('span', { class: 'entry-lines' }, d.lines) : null,
-            ),
-            h('span', { class: 'muted' }, d.text),
-          ),
-          miniDiff(d.removed, d.added, d.more),
-        ),
-      ),
-      c.others ? fact(h('span', {}, `Can't tell for ${plural(c.others, 'other change')}.`)) : null,
+      { class: 'step-hints' },
+      hintFact(`${c.looks} of ${plural(c.total, 'change')} look mechanical.`),
+      c.shown.map((d) => hunkDiff(d)),
+      c.others ? hintFact(`Can't tell for ${plural(c.others, 'other change')}.`) : null,
     );
+  }
+
+  // A step's changes that make the same edit, as a hint: the edit once, and the changes that differ as diffs
+  function sameEdit(c) {
+    const differ = c.differ.length;
+    return h(
+      'div',
+      { class: 'step-hints' },
+      hintFact(differ ? `${c.count} changes are the same edit; ${differ} ${differ === 1 ? 'differs' : 'differ'}.` : `All ${c.count} changes are the same edit.`),
+      hunkDiff(c.edit),
+      c.differ.map((d) => hunkDiff(d)),
+    );
+  }
+
+  // A step's changes that look moved, as hints, each opening at its stop
+  function movedChanges(list) {
+    return h(
+      'div',
+      { class: 'step-hints' },
+      list.map((d) => hintFact(hunkLink(d), h('span', { class: 'muted' }, d.text))),
+    );
+  }
+
+  function hintFact(...children) {
+    return h('div', { class: 'entry fact' }, icon('prereview', 'mark'), ...children.map((c) => (typeof c === 'string' ? h('span', {}, c) : c)));
+  }
+
+  function hunkLink(d) {
+    return h(
+      'button',
+      // Keyed by the change, as several of an entry's changes can be listed, so focus comes back to the one clicked
+      { class: 'plain entry-link', type: 'button', title: 'Open in diff', 'data-key': `hunk:${d.path}:${d.line}`, onclick: () => post({ type: 'openStop', key: d.key, path: d.path, line: d.line, at: d.line }) },
+      filePath(d.path),
+      d.lines ? h('span', { class: 'entry-lines' }, d.lines) : null,
+    );
+  }
+
+  // A change with its label, as a mini-diff whose head opens it in its diff
+  function hunkDiff(d) {
+    return h('div', { class: 'suggestion' }, h('div', { class: 'suggestion-head' }, hunkLink(d), h('span', { class: 'muted' }, d.text)), miniDiff(d.removed, d.added, d.more));
   }
 
   function toggleReviewed(s) {

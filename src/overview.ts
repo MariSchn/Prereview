@@ -20,9 +20,9 @@ import {
   withoutSuggestion,
 } from './model';
 import { Position, Review } from './review';
-import { checkLabel, currentStop, entryFlag, filesInSteps, fixRequest, hunkSpan, notInWalkthrough, stepFiles, stopKeys, steps, threadInStep, walkthroughState } from './walkthrough';
+import { Claim, checkLabel, currentStop, entryFlag, filesInSteps, fixRequest, hunkSpan, moveLabel, notInWalkthrough, stepFiles, stopKeys, steps, threadInStep, walkthroughState } from './walkthrough';
 
-// Lines of each side a change of a mechanical step shows in the card
+// Lines of each side a change shows in a step's card
 const MINI_DIFF = 12;
 
 interface CommentView {
@@ -467,6 +467,20 @@ export class Overview implements vscode.Disposable {
           const keys = stopKeys(s);
           const checked = sizes?.checks ?? [];
           const shown = checked.filter((c) => c.check.diff);
+          // A change as a link to its stop, the first of an entry claiming it, with its label, and also as a mini-diff
+          const hunkLink = ({ file, entry, hunk }: Claim, text: string) => {
+            const at = hunkSpan(hunk);
+            return { key: keys[entry], path: file, line: at?.start, lines: at && span(at, '–'), text };
+          };
+          const hunkView = (c: Claim, text: string) => {
+            const lines = c.hunk.lines ?? { removed: [], added: [] };
+            return {
+              ...hunkLink(c, text),
+              removed: lines.removed.slice(0, MINI_DIFF),
+              added: lines.added.slice(0, MINI_DIFF),
+              more: Math.max(lines.removed.length - MINI_DIFF, 0) + Math.max(lines.added.length - MINI_DIFF, 0),
+            };
+          };
           return {
             id: s.id,
             number: i + 1,
@@ -481,23 +495,17 @@ export class Overview implements vscode.Disposable {
                   looks: checked.filter((c) => c.check.result === 'looks mechanical').length,
                   total: checked.length,
                   others: checked.filter((c) => c.check.result !== 'looks mechanical' && !shown.includes(c)).length,
-                  shown: shown.map(({ file, entry, hunk, check }) => {
-                    const at = hunkSpan(hunk);
-                    const lines = hunk.lines ?? { removed: [], added: [] };
-                    return {
-                      // The stop of the first entry claiming it
-                      key: keys[entry],
-                      path: file,
-                      line: at?.start,
-                      lines: at && span(at, '–'),
-                      text: checkLabel(check),
-                      removed: lines.removed.slice(0, MINI_DIFF),
-                      added: lines.added.slice(0, MINI_DIFF),
-                      more: Math.max(lines.removed.length - MINI_DIFF, 0) + Math.max(lines.added.length - MINI_DIFF, 0),
-                    };
-                  }),
+                  shown: shown.map((c) => hunkView(c, checkLabel(c.check))),
                 }
               : undefined,
+            // Its changes that make the same edit, shown once, and those that differ, as hints
+            same: sizes?.same && {
+              count: sizes.same.edit.length,
+              edit: hunkView(sizes.same.edit[0], `The same edit, also at ${sizes.same.edit.length - 1} other places`),
+              differ: sizes.same.differ.map((c) => hunkView(c, 'Not the same edit')),
+            },
+            // Its changes that look moved, as hints
+            moved: sizes?.moved.length ? sizes.moved.map((c) => hunkLink(c, moveLabel(c.move).replace(/`/g, ''))) : undefined,
             files: new Set(s.code.map((c) => c.file)).size,
             unreadable: s.unreadable,
             state: states[i],

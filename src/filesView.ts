@@ -52,7 +52,7 @@ export class FilesView implements vscode.TreeDataProvider<TreeNode<ChangedFile>>
     const generated = files.filter((f) => f.generated);
     const covered = review?.coverage();
     const list = review?.placedSteps() ?? [];
-    this.inSteps = review ? filesInSteps(list, review.files, covered && new Set(covered.uncovered.map((u) => u.file.path)), covered?.checked) : new Map();
+    this.inSteps = review ? filesInSteps(list, review.files, covered) : new Map();
     this.groups.clear();
     const group = (name: string, children: TreeNode<ChangedFile>[], info: Group): FolderNode<ChangedFile> => {
       const node: FolderNode<ChangedFile> = { kind: 'folder', name, path: info.id ?? name, children };
@@ -147,7 +147,7 @@ export class FilesView implements vscode.TreeDataProvider<TreeNode<ChangedFile>>
     item.resourceUri = vscode.Uri.from({ scheme: DECORATION_SCHEME, path: '/' + file.path, query: file.status });
     const inSteps = this.inSteps.get(file.path);
     // Step numbers first and the agent's note last, so a narrow view cuts the note first
-    item.description = [inSteps?.steps.join(', '), inSteps?.label, state === 'updated' ? 'changed since viewed' : '', stats, open ? `${open} open` : '', inSteps?.note]
+    item.description = [inSteps?.steps.join(', '), inSteps?.label, inSteps?.moved, state === 'updated' ? 'changed since viewed' : '', stats, open ? `${open} open` : '', inSteps?.note]
       .filter(Boolean)
       .join(' · ');
     const tooltip = [
