@@ -564,7 +564,7 @@ export class Checks implements vscode.Disposable {
       for (const key of this.state.keys()) {
         const filePath = key.slice(prefix.length);
         if (!key.startsWith(prefix) || existsSync(filePath)) continue;
-        await this.state.update(key, undefined);
+        void this.state.update(key, undefined);
         this.forget(filePath);
       }
       for (const entry of entries) {
@@ -663,7 +663,7 @@ export class Checks implements vscode.Disposable {
         if ((await vscode.window.showWarningMessage(dialog.message, { modal: true, detail: dialog.detail }, 'Run')) !== 'Run') return;
         approved = [...approved, ...dialog.commands];
         // As the code was when the dialog was built, so the check before the first run catches an edit made meanwhile
-        await this.state.update(checkApprovalsKey(review.filePath), { ...scope(approved).scope, commands: approved });
+        void this.state.update(checkApprovalsKey(review.filePath), { ...scope(approved).scope, commands: approved });
       }
       const unapproved = this.unapproved.get(review.filePath);
       const rows = this.commands(review);
@@ -696,7 +696,7 @@ export class Checks implements vscode.Disposable {
         this.next(job.dir);
       }
     }
-    await this.state.update(checkRunsKey(filePath), runs);
+    void this.state.update(checkRunsKey(filePath), runs);
     this.changed.fire();
   }
 
@@ -734,14 +734,14 @@ export class Checks implements vscode.Disposable {
     const command = key === undefined ? (await vscode.window.showInputBox({ prompt, placeHolder: 'npm test', validateInput }))?.trim() : this.commands(review).find((c) => checkKey(c) === key)?.command;
     if (!command || refusal(commandCheck(command), this.windows)) return;
     const pins = this.pins(review.root);
-    if (!pins.includes(command)) await this.state.update(checkPinsKey(review.root), [...pins, command]);
+    if (!pins.includes(command)) void this.state.update(checkPinsKey(review.root), [...pins, command]);
     // A review without reports has no version until it has a command to run; only the open review's is taken
     if (this.taken === review.filePath) await this.update(review);
     this.changed.fire();
   }
 
   async unpin(review: Review, key: string): Promise<void> {
-    await this.state.update(checkPinsKey(review.root), this.pins(review.root).filter((command) => checkKey(commandCheck(command)) !== key));
+    void this.state.update(checkPinsKey(review.root), this.pins(review.root).filter((command) => checkKey(commandCheck(command)) !== key));
     this.changed.fire();
   }
 
@@ -916,7 +916,7 @@ export class Checks implements vscode.Disposable {
         // A run VS Code never started leaves the result the row had before
         if (job.run && !job.execution) {
           const { [job.command]: _, ...others } = this.runs(job.filePath);
-          await this.state.update(checkRunsKey(job.filePath), job.run.previous ? { ...others, [job.command]: job.run.previous } : others);
+          void this.state.update(checkRunsKey(job.filePath), job.run.previous ? { ...others, [job.command]: job.run.previous } : others);
         }
         this.remove(job);
       }
@@ -1042,7 +1042,7 @@ export class Checks implements vscode.Disposable {
   }
 
   private async store(filePath: string, command: string, run: Run): Promise<void> {
-    await this.state.update(checkRunsKey(filePath), { ...this.runs(filePath), [command]: run });
+    void this.state.update(checkRunsKey(filePath), { ...this.runs(filePath), [command]: run });
     this.changed.fire();
   }
 
@@ -1079,7 +1079,7 @@ export class Checks implements vscode.Disposable {
 
   private async stamp(filePath: string, checks: Check[], stamp: string): Promise<boolean> {
     if (!checks.length) return false;
-    await this.state.update(checkReportsKey(filePath), { ...this.stamps(filePath), ...Object.fromEntries(checks.map((c) => [stampKey(c), stamp])) });
+    void this.state.update(checkReportsKey(filePath), { ...this.stamps(filePath), ...Object.fromEntries(checks.map((c) => [stampKey(c), stamp])) });
     return true;
   }
 

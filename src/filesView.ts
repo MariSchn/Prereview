@@ -45,6 +45,9 @@ export class FilesView implements vscode.TreeDataProvider<TreeNode<ChangedFile>>
   review?: Review;
   hideViewed = false;
   grouping: Grouping = 'folder';
+  // Whether the walkthrough tour is on: the current step's notes show, V goes to the next stop on its current one, and a
+  // click on a file leaves it
+  touring = false;
 
   // What the tree shows, so a refresh that changes nothing on screen isn't sent to VS Code
   private shown?: string;
@@ -87,9 +90,11 @@ export class FilesView implements vscode.TreeDataProvider<TreeNode<ChangedFile>>
     for (const t of review?.data.threads ?? []) if (t.file && !t.resolved) open.set(t.file, (open.get(t.file) ?? 0) + 1);
     const shown = (nodes: TreeNode<ChangedFile>[]): unknown[] =>
       nodes.map((n) =>
-        n.kind === 'file' ? [n.file, review!.viewState(n.file), open.get(n.file.path), inSteps.get(n.file.path)] : [n.name, n.path, groups.get(n), shown(n.children)],
+        n.kind === 'file'
+          ? [n.file, review!.viewState(n.file), open.get(n.file.path), inSteps.get(n.file.path), review!.diffUris(n.file), review!.diffTitle(n.file)]
+          : [n.name, n.path, groups.get(n), shown(n.children)],
       );
-    const key = JSON.stringify(shown(roots));
+    const key = JSON.stringify([this.touring, shown(roots)]);
     if (key === this.shown) return;
     this.shown = key;
     this.roots = roots;
@@ -190,7 +195,11 @@ export class FilesView implements vscode.TreeDataProvider<TreeNode<ChangedFile>>
     }
     item.checkboxState = state === 'viewed' ? vscode.TreeItemCheckboxState.Checked : vscode.TreeItemCheckboxState.Unchecked;
     item.contextValue = file.status === 'D' ? 'file-deleted' : state === 'updated' ? 'file-updated' : 'file';
-    item.command = { command: 'prereview.openDiff', title: 'Open Diff', arguments: [node] };
+    // Outside the tour, one of VS Code's own commands, which the window runs itself, so a click opens the diff without a
+    // round trip to the extension host
+    item.command = this.touring
+      ? { command: 'prereview.openDiff', title: 'Open Diff', arguments: [node] }
+      : { command: 'vscode.diff', title: 'Open Diff', arguments: [...review.diffUris(file), review.diffTitle(file), { preview: true }] };
     return item;
   }
 

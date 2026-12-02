@@ -7,6 +7,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { Checks, checkTask, exitOutcome } from '../../checks';
 import { Controller } from '../../controller';
+import { FilesView } from '../../filesView';
 import { Review, createReview } from '../../review';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -102,9 +103,13 @@ const tests: [string, () => Promise<void>][] = [
     },
   ],
   [
-    'opens the diff of a changed file',
+    'opens the diff of a changed file when it is clicked',
     async () => {
-      await vscode.commands.executeCommand('prereview.openDiff', review.files[0]);
+      const files = new FilesView();
+      files.review = review;
+      files.refresh();
+      const click = files.getTreeItem(files.getChildren()[0]).command!;
+      await vscode.commands.executeCommand(click.command, ...click.arguments!);
       await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.input instanceof vscode.TabInputTextDiff);
       const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
       assert.ok(tab?.input instanceof vscode.TabInputTextDiff, 'the active tab is a diff');

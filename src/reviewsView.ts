@@ -116,6 +116,8 @@ export class ReviewsView implements vscode.TreeDataProvider<Item>, vscode.Dispos
   private version = 0;
   root?: string;
   private gitDir?: Promise<string>;
+  // What the list was last drawn with
+  private shown?: string;
   entries: ReviewEntry[] = [];
   suggestions: Suggestion[] = [];
   active?: string;
@@ -133,7 +135,7 @@ export class ReviewsView implements vscode.TreeDataProvider<Item>, vscode.Dispos
 
   setActive(filePath: string | undefined): void {
     this.active = filePath;
-    this.changed.fire();
+    this.redraw();
   }
 
   async refresh(): Promise<void> {
@@ -149,8 +151,18 @@ export class ReviewsView implements vscode.TreeDataProvider<Item>, vscode.Dispos
     if (root && gitDir) this.watch(dirs, gitDir);
     this.entries = entries;
     this.suggestions = unreviewed.filter((w) => w.branch !== base).map((w) => ({ branch: w.branch!, dir: w.dir }));
-    this.changed.fire();
+    this.redraw();
     this.reread.fire();
+  }
+
+  // Drawing the list again gives each item a new command, and a click on an item drawn before is lost, which is likely
+  // over a slow remote connection. So the list is only drawn again when something on it changed. Commands are left
+  // out: they only depend on which review an item is, and a review's holds all its comments.
+  private redraw(): void {
+    const shown = JSON.stringify(this.getChildren().map((item) => ({ ...this.getTreeItem(item), command: undefined })));
+    if (shown === this.shown) return;
+    this.shown = shown;
+    this.changed.fire();
   }
 
   // The review folders of all worktrees, and the repository's list of worktrees, which agents add and remove

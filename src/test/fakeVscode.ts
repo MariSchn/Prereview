@@ -480,3 +480,11 @@ export class Memento {
     else this.values.set(key, structuredClone(value));
   }
 }
+
+// Like VS Code over a stalled remote connection, where storing a value takes until the connection is back
+export class StalledMemento extends Memento {
+  override update(key: string, value: unknown): Promise<void> {
+    void super.update(key, value);
+    return new Promise(() => {});
+  }
+}

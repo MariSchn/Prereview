@@ -28,7 +28,7 @@ import {
 import { Controller } from '../controller';
 import { git, gitVersion, hasAttrSource } from '../git';
 import { Check, tildify } from '../model';
-import { Review, checkReportsKey, createReview, deleteReview } from '../review';
+import { Review, checkApprovalsKey, checkReportsKey, createReview, deleteReview } from '../review';
 import { allReviews } from '../reviewsView';
 
 const GIT = [2, 54];
@@ -343,11 +343,10 @@ test('your run counts on the code it ran on, and a failed run stays after the ag
 });
 
 // A working-tree review with a change, whose checks run in the repository's own checkout
-async function running(checks: object[], base: Record<string, string> = { 'a.ts': 'a\n', 'package.json': '{"scripts":{"test":"node t"}}\n' }) {
+async function running(checks: object[], base: Record<string, string> = { 'a.ts': 'a\n', 'package.json': '{"scripts":{"test":"node t"}}\n' }, state = new fake.Memento()) {
   const r = await repo(base);
   r.write('a.ts', 'b\n');
   fake.workspace.workspaceFolders = [{ uri: fake.Uri.file(r.root) }];
-  const state = new fake.Memento();
   let review = await Review.open(r.root, 'main', null, state);
   const checker = new Checks(state, Promise.resolve(GIT));
   await checker.read(r.root, [], review);
@@ -507,6 +506,37 @@ test('a check VS Code refuses to start keeps the result it had and says why', as
     await until(() => !t.checks['jobs'].length);
     assert.strictEqual((await t.rows())[0][3], 'Reported passed by the agent');
     assert.match((await t.checks.view(t.review)).runError ?? '', /no task provider/);
+  } finally {
+    fake.tasks.executeTask = executeTask;
+    await t.done();
+  }
+});
+
+test("nothing waits for VS Code to store the checks' state", { timeout: 30_000 }, async () => {
+  const t = await running([{ name: 'Tests', command: 'npm test', result: 'passed' }], undefined, new fake.StalledMemento());
+  const executeTask = fake.tasks.executeTask;
+  try {
+    // The approval of a review file that is gone
+    void t.state.update(checkApprovalsKey(path.join(t.root, '.prereview', 'gone.json')), { commands: ['npm test'] });
+    await t.checks.read(t.root, [], t.review);
+    fake.tasks.executeTask = async () => {
+      throw new Error('There is no task provider registered');
+    };
+    fake.answers.push('Run');
+    await t.checks.run(t.review);
+    await until(() => !t.checks['jobs'].length);
+    fake.tasks.executeTask = executeTask;
+    await t.checks.run(t.review, ['command:npm test']);
+    await t.executed(1);
+    fake.startTask(fake.tasks.executed[0], 301);
+    fake.endTask(fake.tasks.executed[0], 0);
+    await until(() => !t.checks['jobs'].length);
+    await t.checks.run(t.review, ['command:npm test']);
+    await t.executed(2);
+    await t.checks.stop(t.review.filePath);
+    await t.checks.pin(t.review, 'command:npm test');
+    await t.checks.unpin(t.review, 'command:npm test');
+    assert.deepStrictEqual((await t.rows())[0].slice(2), ['neutral', 'No result · stopped']);
   } finally {
     fake.tasks.executeTask = executeTask;
     await t.done();
