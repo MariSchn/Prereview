@@ -1178,6 +1178,77 @@ test('an insertion above an entry keeps it on its code and keeps its mark, also 
   }
 });
 
+test('a hand-off writes the lines of entries whose code moved back in the form the agent gave, also before a review agent reads, and no other write does', async () => {
+  const r = await repo({ 'a.ts': lines(...numbered(30)) });
+  try {
+    const a = numbered(30);
+    a[9] = 'ten';
+    a[19] = 'twenty';
+    a[24] = 'twenty-five';
+    r.write('a.ts', lines(...a));
+    // Lines inserted after line 4
+    const inserted = (...extra: string[]) => lines(...a.slice(0, 4), ...extra, ...a.slice(4));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    agentWrites(review, (data) => {
+      data.walkthrough = {
+        steps: [
+          { id: 's', title: 'S', code: ['a.ts:9-11', 'a.ts:25', { file: 'a.ts', startLine: 19, endLine: 21, note: 'twenty', extra: 1 }, 'a.ts:2-3'] },
+          { id: 'whole', title: 'Whole', code: ['a.ts'] },
+          { id: 'gone', title: 'Gone', code: ['a.ts:28-29'] },
+          { id: 'other', title: 'Other', code: ['a.ts:6-7'] },
+        ],
+      };
+    });
+    await until(() => !!review.coverage());
+    await review.handOff();
+    const written = () => onDisk(review).walkthrough.steps.map((s: any) => s.code);
+    const before = written();
+    // Nothing moved, so the hand-off left the lines alone
+    assert.deepStrictEqual(before, [
+      ['a.ts:9-11', 'a.ts:25', { file: 'a.ts', startLine: 19, endLine: 21, note: 'twenty', extra: 1 }, 'a.ts:2-3'],
+      ['a.ts'],
+      ['a.ts:28-29'],
+      ['a.ts:6-7'],
+    ]);
+    // The code of one entry is deleted
+    a.splice(27, 2);
+    r.write('a.ts', inserted('x', 'y'));
+    await review.refresh();
+    await review.setTour({ visited: [stopKeys(steps(review.data)[0])[1]] });
+    // Other writes leave them as the agent wrote them
+    await review.addThread({ file: 'a.ts', startLine: 2, endLine: 2 }, 'why?');
+    assert.deepStrictEqual(written(), before);
+    // Marking the step takes back its visit, and undo gives it back at the stop's new key
+    await review.setStepReviewed(steps(review.data)[0], true);
+    // A step the agent rewrote since Prereview last read the file is left as the agent wrote it
+    const data = onDisk(review);
+    data.walkthrough.steps[3].code = ['a.ts:6-8'];
+    fs.writeFileSync(review.filePath, JSON.stringify(data));
+    await review.handOffToReviewAgent();
+    // Entries whose lines are all gone or didn't move keep theirs
+    const after = [['a.ts:11-13', 'a.ts:27', { file: 'a.ts', startLine: 21, endLine: 23, note: 'twenty', extra: 1 }, 'a.ts:2-3'], ['a.ts'], ['a.ts:28-29'], ['a.ts:6-8']];
+    assert.deepStrictEqual(written(), after);
+    await review.undo();
+    // The step isn't rewritten, its entries go on following their code, and a visit stays with its stop
+    const step = () => steps(review.data)[0];
+    assert.deepStrictEqual([review.stepChange(step()), review.tour.visited], [undefined, [stopKeys(step())[1]]]);
+    r.write('a.ts', inserted('z', 'x', 'y'));
+    await review.refresh();
+    assert.deepStrictEqual(review.placedSteps()[0].code.map((c) => [c.startLine, c.endLine]), [[12, 14], [28, 28], [22, 24], [2, 3]]);
+    await review.handOff();
+    assert.deepStrictEqual(written(), [['a.ts:12-14', 'a.ts:28', { file: 'a.ts', startLine: 22, endLine: 24, note: 'twenty', extra: 1 }, 'a.ts:2-3'], ...after.slice(1)]);
+    // The agent's code edit under the step then flags it, as without the write
+    a[10] = 'eleven';
+    r.write('a.ts', inserted('z', 'x', 'y'));
+    await review.refresh();
+    assert.deepStrictEqual(review.stepChange(step()), { kind: 'stale', files: ['a.ts'] });
+    review.dispose();
+    await review.idle();
+  } finally {
+    r.cleanup();
+  }
+});
+
 test('an entry in a file the change leaves as it is follows its code and is flagged only for changes under it', async () => {
   const r = await repo({ 'a.ts': lines(...numbered(10)), 'util.ts': lines(...numbered(10)) });
   try {

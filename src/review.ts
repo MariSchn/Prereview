@@ -65,11 +65,15 @@ import {
   stepHash,
   stepState,
   steps,
+  stopKeys,
   tourSteps,
   uncoveredStops,
   walkthroughState,
   writtenEntries,
 } from './walkthrough';
+
+// A walkthrough entry Prereview followed to other lines than the agent wrote, unless none of them are left
+const movedEntry = (c: CodeRef) => !!c.written && !c.lost && (c.startLine !== c.written.start || c.endLine !== c.written.end);
 
 export const SCHEME = 'prereview';
 const DELETED = 'deleted';
@@ -286,6 +290,8 @@ export class Review implements vscode.Disposable {
   private generatedFor?: string;
   // What takes back each resolve, reopen and viewed tick of the reviewer, the last one at the end
   private undos: (() => Promise<void>)[] = [];
+  // The tour's stop keys each write of entry lines changed, so an undo gives back visits to the stops they are on now
+  private keyChanges: Map<string, string>[] = [];
   // What the hunks were worked out for, and a count of the times that changed
   private hunksFor?: string;
   private hunksVersion = 0;
@@ -631,6 +637,7 @@ export class Review implements vscode.Disposable {
     const blobs = Object.fromEntries(files.map((f, i) => [f.path, ids[i] ?? '']));
     // Placed again from the files as just noted, so a record's lines are in the version it keeps
     await this.enqueue(() => this.reanchor());
+    if (!this.fileError && this.placedSteps().some((s) => s.code.some(movedEntry))) await this.writeEntryLines();
     const placed = this.placedSteps();
     const versions = { ...(await this.unchangedBlobs(placed)), ...blobs };
     // A step keeps its record while it says and points at the same, followed from where its entries are now, with the
@@ -655,10 +662,45 @@ export class Review implements vscode.Disposable {
   }
 
   // Writes the review file again before a review agent reads it: with this version's instructions, which a file from an
-  // older one lacks, and the lines every thread is on now. A review agent doesn't change the code, so nothing is noted
-  // to compare with later.
+  // older one lacks, and the lines every thread and walkthrough entry is on now. A review agent doesn't change the code,
+  // so nothing is noted to compare with later.
   async handOffToReviewAgent(): Promise<void> {
-    if (!this.fileError) await this.update(() => undefined);
+    if (!this.fileError) await this.writeEntryLines();
+  }
+
+  // Writes the review file with the lines walkthrough entries are on now, where Prereview followed their code elsewhere,
+  // in the form the agent wrote them in, and goes on following their steps from their records. Only before an agent
+  // reads the file, as other writes would race the agent's edits of its walkthrough.
+  private async writeEntryLines(): Promise<void> {
+    // The tour's stops by their keys before and after, which hold the lines as written, and the lines now written,
+    // kept in the record only once the file is written
+    const keys = new Map<string, string>();
+    const records = new Map<string, string>();
+    await this.update((doc) => {
+      const placed = new Map(this.placedSteps().map((s) => [s.id, s]));
+      for (const step of steps(doc.data)) {
+        const at = placed.get(step.id);
+        // Only entries the file still has as Prereview placed them
+        if (!at || writtenEntries(at) !== writtenEntries(step) || !at.code.some(movedEntry)) continue;
+        const code = at.code.map((c, k) => {
+          if (!movedEntry(c)) return c;
+          doc.setEntryLines(step.id, k, { start: c.startLine!, end: c.endLine! });
+          return { ...c, written: undefined };
+        });
+        const written = { ...at, code };
+        records.set(step.id, writtenEntries(written));
+        const now = stopKeys(written);
+        stopKeys(at).forEach((key, k) => keys.set(key, now[k]));
+      }
+    });
+    if (!keys.size) return;
+    const kept = { ...this.handoff!.steps };
+    for (const [id, written] of records) kept[id] = { ...(kept[id] as StepRecord), written };
+    this.handoff = { ...this.handoff!, steps: kept };
+    this.keyChanges.push(keys);
+    await this.state.update(handoffKey(this.filePath), this.handoff);
+    const { stop, visited } = this.tourState;
+    await this.setTour({ ...this.tourState, stop: stop && (keys.get(stop) ?? stop), visited: visited.map((k) => keys.get(k) ?? k) });
   }
 
   // Writes the review file before the agent writes a walkthrough into it: with an empty one to fill in, and the
@@ -768,13 +810,15 @@ export class Review implements vscode.Disposable {
     const visits = this.tourState.visited.filter((k) => isStopOf(step, k));
     if (visits.length) await this.setTour({ ...this.tourState, visited: this.tourState.visited.filter((k) => !isStopOf(step, k)) });
     if (!reviewed && !before && !ticks && !visits.length) return;
+    const since = this.keyChanges.length;
     this.undoable(async () => {
       const marks = { ...this.marks };
       if (before) marks[step.id] = before;
       else delete marks[step.id];
       await this.saveMarks(marks);
       if (ticks) await this.restoreViewed(ticks);
-      if (visits.length) await this.setTour({ ...this.tourState, visited: [...new Set([...this.tourState.visited, ...visits])] });
+      const now = visits.map((key) => this.keyChanges.slice(since).reduce((k, changed) => changed.get(k) ?? k, key));
+      if (visits.length) await this.setTour({ ...this.tourState, visited: [...new Set([...this.tourState.visited, ...now])] });
     });
   }
 
@@ -827,7 +871,7 @@ export class Review implements vscode.Disposable {
       present,
       visited,
       reviewed: (s) => this.stepState(s) === 'reviewed',
-      checks: this.coverage()?.checks,
+      covered: this.coverage(),
       since: (s) => {
         const files = this.sinceReviewed(s);
         return files.length ? files.map((f) => f.path) : undefined;
@@ -842,7 +886,7 @@ export class Review implements vscode.Disposable {
     if (!list.length) return { reviewed: 0, total: 0 };
     const counted = list.filter((s) => stepFiles(s, this.files).length);
     const reviewed = counted.filter((s) => this.stepState(s) === 'reviewed').length;
-    const rest = uncoveredStops(list, this.files, this.hunks);
+    const rest = uncoveredStops(list, this.files, this.hunks, this.coverage());
     if (!rest.length) return { reviewed, total: counted.length };
     const visited = new Set(this.tourState.visited);
     return { reviewed: reviewed + (rest.every((s) => visited.has(s.key)) ? 1 : 0), total: counted.length + 1 };
@@ -1146,9 +1190,9 @@ export class Review implements vscode.Disposable {
     if (!this.disposed) await this.loadHunks(walkthrough);
   }
 
-  // Works out the hunks while the walkthrough has steps, with the lines of those mechanical steps claim and the renames
-  // Prereview can check, unless no file, mode, version, merge-base or mechanical step's files or renames changed. A
-  // failure leaves the rest of the review as it is.
+  // Works out the hunks while the walkthrough has steps, with the lines of every file but generated ones (all files with
+  // renames) and the renames Prereview can check, unless no file, mode, version, merge-base or mechanical step's files
+  // or renames changed. A failure leaves the rest of the review as it is.
   private async loadHunks(walkthrough: boolean): Promise<void> {
     const needs = mechanicalNeeds(steps(this.data), this.files);
     this.mechanicalFor = JSON.stringify(needs);
@@ -1164,8 +1208,9 @@ export class Review implements vscode.Disposable {
     if (key) {
       const target = { ref: this.targetDir ? undefined : this.targetSha, dir: this.targetDir };
       try {
-        // With renames, the lines of every file, to find what else binds a new name
-        const keep = needs.renames.length ? this.files.map((f) => f.path) : needs.files;
+        // The lines of every file but generated ones, to find same edits and moved code, and with renames of every
+        // file, to find what else binds a new name
+        const keep = this.files.filter((f) => needs.renames.length || !f.generated).map((f) => f.path);
         hunks = await changedHunks(this.root, this.baseSha, target, this.files, new Set(keep));
         // A review closed meanwhile asks git nothing more
         if (this.disposed) return;

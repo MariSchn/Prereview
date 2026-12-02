@@ -112,6 +112,13 @@ export function hunkSpan(hunk: Hunk): Span | undefined {
   return { start, end: hunk.added ? hunk.start + hunk.added - 1 : start };
 }
 
+// A hunk a step claims, with the first of its entries claiming it
+export interface Claim {
+  file: string;
+  entry: number;
+  hunk: Hunk;
+}
+
 export interface StepCoverage {
   // How many hunks each entry claims
   claims: number[];
@@ -119,8 +126,12 @@ export interface StepCoverage {
   added: number;
   deleted: number;
   large: boolean;
-  // The hunks it claims that Prereview checked, as only mechanical steps claim them, with the first entry claiming each
-  checks: { file: string; entry: number; hunk: Hunk; check: HunkCheck }[];
+  // The hunks it claims that Prereview checked, as only mechanical steps claim them
+  checks: (Claim & { check: HunkCheck })[];
+  // Its hunks that make the same edit, and the others, once enough do
+  same?: SameEdit;
+  // Its hunks with lines that look moved
+  moved: (Claim & { move: MoveCheck })[];
 }
 
 export interface Coverage {
@@ -130,6 +141,9 @@ export interface Coverage {
   // How Prereview checked each hunk only mechanical steps claim, by hunk, and the worst of them by file
   checks: Map<Hunk, HunkCheck>;
   checked: Map<string, CheckResult>;
+  // The hunks with lines that look moved, and by file, whether all its changes look only moved
+  moves: Map<Hunk, MoveCheck>;
+  moved: Map<string, boolean>;
   // Changed lines to read, and in generated and lock files, each hunk counted once
   read: number;
   generated: number;
@@ -192,12 +206,26 @@ export function coverage(steps: Step[], files: ChangedFile[], hunks: Map<string,
     if (!known || WORST.indexOf(check.result) > WORST.indexOf(known)) checked.set(file, check.result);
   }
   const of = (generated: boolean) => files.filter((f) => !!f.generated === generated).flatMap((f) => hunks.get(f.path) ?? []);
+  const moved = moves(files, hunks);
+  const movedFiles = new Map<string, boolean>();
+  for (const f of files) {
+    const list = (hunks.get(f.path) ?? []).filter((h) => h.added + h.deleted > 0);
+    if (list.some((h) => moved.has(h))) movedFiles.set(f.path, list.every((h) => moved.get(h)?.only));
+  }
   return {
     steps: mine.map(({ counts, found }) => {
       const added = [...found.keys()].reduce((n, h) => n + h.added, 0);
       const deleted = [...found.keys()].reduce((n, h) => n + h.deleted, 0);
-      const ofStep = [...found].flatMap(([hunk, { file, entry }]) => (checks.has(hunk) ? [{ file: file.path, entry, hunk, check: checks.get(hunk)! }] : []));
-      return { claims: counts, added, deleted, large: added + deleted > LARGE, checks: ofStep };
+      const claimed = [...found].map(([hunk, { file, entry }]): Claim => ({ file: file.path, entry, hunk }));
+      return {
+        claims: counts,
+        added,
+        deleted,
+        large: added + deleted > LARGE,
+        checks: claimed.flatMap((c) => (checks.has(c.hunk) ? [{ ...c, check: checks.get(c.hunk)! }] : [])),
+        same: sameEdit(claimed),
+        moved: claimed.flatMap((c) => (moved.has(c.hunk) ? [{ ...c, move: moved.get(c.hunk)! }] : [])),
+      };
     }),
     uncovered: orderFiles(files, readingRank(steps))
       .filter((f) => !f.generated)
@@ -205,9 +233,130 @@ export function coverage(steps: Step[], files: ChangedFile[], hunks: Map<string,
       .filter((u) => u.hunks.length),
     checks,
     checked,
+    moves: moved,
+    moved: movedFiles,
     read: lines(of(false)),
     generated: lines(of(true)),
   };
+}
+
+// How many of a step's hunks need to make the same edit for Prereview to say so
+const SAME_EDIT = 3;
+
+// A step's hunks that make the same edit, and those that differ
+export interface SameEdit {
+  edit: Claim[];
+  differ: Claim[];
+}
+
+// The most hunks with lines of a step that remove and add the same lines, apart from indentation, as a hint once at
+// least SAME_EDIT do and they outnumber the others
+export function sameEdit(claimed: Claim[]): SameEdit | undefined {
+  const withLines = claimed.filter((c) => c.hunk.lines);
+  const groups = new Map<string, Claim[]>();
+  for (const c of withLines) {
+    const { removed, added } = c.hunk.lines!;
+    // Blank lines alone aren't an edit worth naming
+    if (![...removed, ...added].some((line) => line.trim())) continue;
+    const key = JSON.stringify([removed.map((line) => line.trim()), added.map((line) => line.trim())]);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key)!.push(c);
+  }
+  const edit = [...groups.values()].reduce<Claim[]>((most, list) => (list.length > most.length ? list : most), []);
+  const differ = withLines.filter((c) => !edit.includes(c));
+  return edit.length >= SAME_EDIT && edit.length > differ.length ? { edit, differ } : undefined;
+}
+
+// The labels of a stop's hunks in its step's same edit
+export function sameEditLabels(same: SameEdit, hunks: Hunk[]): string[] {
+  const n = same.edit.length;
+  return [
+    ...(hunks.some((h) => same.edit.some((c) => c.hunk === h)) ? [`The same edit as ${n - 1} other changes in this step`] : []),
+    ...same.differ.filter((c) => hunks.includes(c.hunk)).map((c) => `Not the same edit as ${n} other changes in this step (line ${hunkSpan(c.hunk)!.start})`),
+  ];
+}
+
+// How many lines in a row, after trimming, a change shares with another for them to look moved, and of them, how many
+// need a letter, digit or underscore, so a run of braces doesn't
+const MOVED = 3;
+const WORDY = 2;
+
+// A hunk some of whose lines match lines another hunk removes or adds, as a hint that code was moved: where its added
+// lines look moved from and its removed lines to, at the first line there, and whether every line of it that isn't
+// blank does
+export interface MoveCheck {
+  only: boolean;
+  from: string[];
+  to: { file: string; line: number }[];
+}
+
+// Moves found in the hunks of these files, as the tour and hints work out the coverage again and again
+const knownMoves = new WeakMap<Map<string, Hunk[]>, { files: string; moves: Map<Hunk, MoveCheck> }>();
+
+// The hunks of files that aren't generated whose lines, MOVED or more in a row and apart from indentation, match lines
+// another hunk removes or adds. Within a hunk, as when code is indented into a block, that isn't a move.
+export function moves(files: ChangedFile[], hunks: Map<string, Hunk[]>): Map<Hunk, MoveCheck> {
+  // Refreshes give new file objects, so the files are compared by what moves depend on
+  const signature = files.map((f) => `${f.generated ? '!' : ''}${f.path}`).join('\n');
+  const known = knownMoves.get(hunks);
+  if (known?.files === signature) return known.moves;
+  const changes = files.filter((f) => !f.generated).flatMap((f) => (hunks.get(f.path) ?? []).filter((h) => h.lines).map((hunk) => ({ file: f.path, hunk })));
+  // Each run of MOVED lines, by its trimmed text, where it starts
+  const runs = (lines: string[]) => {
+    const trimmed = lines.map((line) => line.trim());
+    return trimmed.slice(0, Math.max(trimmed.length - MOVED + 1, 0)).flatMap((_, i) => {
+      const run = trimmed.slice(i, i + MOVED);
+      return run.filter((line) => /\w/.test(line)).length >= WORDY ? [{ i, key: JSON.stringify(run) }] : [];
+    });
+  };
+  const removed = new Map<string, { at: number; i: number }[]>();
+  changes.forEach(({ hunk }, at) => {
+    for (const { i, key } of runs(hunk.lines!.removed)) {
+      if (!removed.has(key)) removed.set(key, []);
+      removed.get(key)!.push({ at, i });
+    }
+  });
+  const adds = changes.map(({ hunk }) => new Set(runs(hunk.lines!.added).map((r) => r.key)));
+  const marks = changes.map(({ hunk }) => ({ removed: hunk.lines!.removed.map(() => false), added: hunk.lines!.added.map(() => false), from: new Set<string>(), to: new Map<string, number>() }));
+  changes.forEach(({ file, hunk }, at) => {
+    const ours = hunk.lines!.added.map((line) => line.trim());
+    for (const { i, key } of runs(hunk.lines!.added)) {
+      // A run inside a block already matched needs no matching again, which keeps a long moved block linear
+      if (marks[at].added[i]) continue;
+      const sources = removed.get(key) ?? [];
+      // Lines a change removes and adds back, as when it indents them, are still in place, so a copy isn't a move
+      const source = sources.find((r) => !adds[r.at].has(key));
+      if (!source || sources.some((r) => r.at === at)) continue;
+      // The lines around the run that also match, such as closing braces
+      const gone = changes[source.at].hunk.lines!.removed.map((line) => line.trim());
+      let back = 0;
+      while (i - back > 0 && source.i - back > 0 && ours[i - back - 1] === gone[source.i - back - 1]) back++;
+      let length = MOVED;
+      while (i + length < ours.length && source.i + length < gone.length && ours[i + length] === gone[source.i + length]) length++;
+      const theirs = marks[source.at];
+      for (let k = -back; k < length; k++) {
+        marks[at].added[i + k] = true;
+        theirs.removed[source.i + k] = true;
+      }
+      marks[at].from.add(changes[source.at].file);
+      if (!theirs.to.has(file)) theirs.to.set(file, hunk.start + i - back);
+    }
+  });
+  const result = new Map<Hunk, MoveCheck>();
+  changes.forEach(({ hunk }, at) => {
+    const { removed: gone, added, from, to } = marks[at];
+    if (!from.size && !to.size) return;
+    const blankOr = (lines: string[], moved: boolean[]) => lines.every((line, i) => moved[i] || !line.trim());
+    result.set(hunk, { only: blankOr(hunk.lines!.removed, gone) && blankOr(hunk.lines!.added, added), from: [...from], to: [...to].map(([file, line]) => ({ file, line })) });
+  });
+  knownMoves.set(hunks, { files: signature, moves: result });
+  return result;
+}
+
+// A move as Prereview labels it in Markdown, with the line of the hunk when not all of it looks moved
+export function moveLabel({ only, from, to }: MoveCheck, line?: number): string {
+  const where = [from.length ? `from ${from.map((f) => `\`${f}\``).join(', ')}` : '', to.length ? `to ${to.map((t) => `\`${t.file}:${t.line}\``).join(', ')}` : ''].filter(Boolean).join(' and ');
+  return only ? `Looks moved ${where}` : `Not only moved${line ? ` (line ${line})` : ''}: some of it looks moved ${where}`;
 }
 
 // What Prereview makes of a hunk only mechanical steps claim, as a hint, never a confirmation: it looks mechanical, or
@@ -1186,6 +1335,8 @@ export interface FileInSteps {
   label?: string;
   // The note of the first step naming the file
   note?: string;
+  // Whether its changes look moved, as a hint
+  moved?: 'looks moved' | 'not only moved';
   // Each step's entries for the file, with their lines and notes
   entries: string[];
 }
@@ -1194,11 +1345,12 @@ export interface FileInSteps {
 const MECHANICAL: Record<CheckResult, string> = { 'looks mechanical': 'mechanical, looks like it', "can't tell": 'mechanical', disproved: 'mechanical, disproved' };
 
 // What Changed Files says about each file in a walkthrough: the steps naming it, and whether all its changes are in one
-// of them. `uncovered` holds the files with changes no step claims, and `checked` what Prereview made of those only
-// mechanical steps claim, once known, which it adds as a hint.
-export function filesInSteps(steps: Step[], files: ChangedFile[], uncovered?: Set<string>, checked?: Map<string, CheckResult>): Map<string, FileInSteps> {
+// of them, with what Prereview made of the changes as hints, once their coverage is known.
+export function filesInSteps(steps: Step[], files: ChangedFile[], covered?: Coverage): Map<string, FileInSteps> {
   const found = new Map<string, FileInSteps>();
   if (!steps.length) return found;
+  const uncovered = covered && new Set(covered.uncovered.map((u) => u.file.path));
+  const { checked, moved } = covered ?? {};
   // Each entry's file is looked up once, so a step naming thousands of files stays fast
   const byPath = new Map<string, ChangedFile>();
   const byOldPath = new Map<string, ChangedFile>();
@@ -1233,6 +1385,7 @@ export function filesInSteps(steps: Step[], files: ChangedFile[], uncovered?: Se
       steps: named.map((s) => s.number),
       label,
       note: named.flatMap((s) => s.refs).find((c) => c.note)?.note,
+      ...(moved?.has(file.path) && { moved: moved.get(file.path) ? 'looks moved' : 'not only moved' }),
       entries: named.flatMap((s) =>
         s.refs.map((c) => {
           const lines = c.startLine === undefined ? '' : c.startLine === c.endLine ? `, line ${c.startLine}` : `, lines ${c.startLine}–${c.endLine}`;
@@ -1372,15 +1525,18 @@ export interface TourContext {
   reviewed(step: Step): boolean;
   // The files a step names that changed since it was reviewed, once its mark no longer matches
   since(step: Step): string[] | undefined;
-  // What Prereview made of the hunks only mechanical steps claim, once known
-  checks?: Map<Hunk, HunkCheck>;
+  // What Prereview made of the steps' hunks, once known
+  covered?: Coverage;
 }
 
 // The tour: the steps that aren't mechanical, then the changes no step claims, then the mechanical steps. A step's
-// stops are its entries, or once it changed since reviewed, those in the files that changed. A mechanical step's stops
-// carry the labels of what Prereview made of their changes.
+// stops are its entries, or once it changed since reviewed, those in the files that changed. Stops carry the labels
+// of what Prereview made of their changes: in a mechanical step whether they look mechanical, whether they make the
+// step's same edit, and whether they look moved.
 export function tourSteps(steps: Step[], files: ChangedFile[], hunks: Map<string, Hunk[]> | undefined, context: TourContext): TourStep[] {
+  const { covered } = context;
   const entries = steps.map((step, i): TourStep => {
+    const same = covered?.steps[i]?.same;
     const since = context.since(step);
     const keys = stopKeys(step);
     const stops = step.code.flatMap((ref, k): Stop[] => {
@@ -1391,14 +1547,18 @@ export function tourSteps(steps: Step[], files: ChangedFile[], hunks: Map<string
       const place = file?.status === 'D' ? { note: 0, line: 1 } : notePlace(ref, claimed);
       const lines = ref.startLine === undefined ? undefined : { start: ref.startLine, end: ref.endLine ?? ref.startLine };
       const whitespace = (claimed.length > 0 && claimed.every((h) => h.whitespace)) || undefined;
-      const checked = step.mechanical ? claimed.filter((h) => context.checks?.has(h)) : [];
-      const labels = checked.map((h) => checkLabel(context.checks!.get(h)!, hunkSpan(h)?.start));
+      const checked = step.mechanical ? claimed.filter((h) => covered?.checks.has(h)) : [];
+      const labels = [
+        ...checked.map((h) => checkLabel(covered!.checks.get(h)!, hunkSpan(h)?.start)),
+        ...(same ? sameEditLabels(same, claimed) : []),
+        ...moveLabels(claimed, covered),
+      ];
       const hints = labels.length ? [...new Set(labels)] : undefined;
       return [{ key: keys[k], step: step.id, entry: k, file: file?.path ?? ref.file, lines, ...place, since: !!since?.length || undefined, whitespace, hints }];
     });
     return { step, number: i + 1, stops, reviewed: context.reviewed(step) };
   });
-  const stops = uncoveredStops(steps, files, hunks);
+  const stops = uncoveredStops(steps, files, hunks, covered);
   const rest = stops.length ? [{ stops, reviewed: stops.every((s) => context.visited.has(s.key)) }] : [];
   return [...entries.filter((t) => !t.step!.mechanical), ...rest, ...entries.filter((t) => t.step!.mechanical)];
 }
@@ -1436,15 +1596,25 @@ export function hintPlace(stop: { file: string; line: number }): string {
   return JSON.stringify([stop.file, stop.line]);
 }
 
-// The tour's stops for the changes no step claims: one per hunk, or without hunks, one per file no step names
-export function uncoveredStops(steps: Step[], files: ChangedFile[], hunks: Map<string, Hunk[]> | undefined): Stop[] {
+// The tour's stops for the changes no step claims: one per hunk, or without hunks, one per file no step names. With
+// what Prereview made of the hunks, they carry whether they look moved.
+export function uncoveredStops(steps: Step[], files: ChangedFile[], hunks: Map<string, Hunk[]> | undefined, covered?: Coverage): Stop[] {
   const uncovered = hunks
-    ? coverage(steps, files, hunks).uncovered
+    ? (covered ?? coverage(steps, files, hunks)).uncovered
     : notInWalkthrough(steps, files).map((file) => ({ file, hunks: [{ start: 1, added: file.added ?? 0, deleted: file.deleted ?? 0 } as Hunk] }));
   return uncovered.flatMap(({ file, hunks: unclaimed }) =>
     unclaimed.map((h): Stop => {
       const place = file.status === 'D' ? { note: 0, line: 1 } : notePlace({}, [h]);
-      return { key: hunkKey(file.path, hunks?.get(file.path) ?? unclaimed, h), file: file.path, lines: hunkSpan(h), ...place, whitespace: h.whitespace };
+      const hints = moveLabels([h], covered);
+      return { key: hunkKey(file.path, hunks?.get(file.path) ?? unclaimed, h), file: file.path, lines: hunkSpan(h), ...place, whitespace: h.whitespace, ...(hints.length && { hints }) };
     }),
   );
+}
+
+// The labels of these hunks that look moved
+function moveLabels(hunks: Hunk[], covered: Coverage | undefined): string[] {
+  return hunks.flatMap((h) => {
+    const move = covered?.moves.get(h);
+    return move ? [moveLabel(move, hunkSpan(h)?.start)] : [];
+  });
 }

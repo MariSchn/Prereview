@@ -594,6 +594,31 @@ test('ReviewDocument writes the walkthrough after threads, with ids filled in, a
   assert.strictEqual(new ReviewDocument(JSON.stringify({ base: 'main', threads: [] })).toString().includes('walkthrough'), false);
 });
 
+test('ReviewDocument writes an entry on new lines in the form the agent gave, past entries it cannot read', () => {
+  const code = ['a.ts:L3', 'a.ts:9-11', 'a.ts:9-9', 'a.ts:25', 'a.ts:30', { file: 'a.ts', startLine: '19', note: 'n' }, { file: 'a.ts', startLine: 19, endLine: 21 }];
+  const doc = new ReviewDocument(JSON.stringify({ base: 'main', threads: [], walkthrough: { steps: [{ id: 's', title: 'S', code }] } }));
+  const moved = [
+    { start: 12, end: 14 },
+    { start: 10, end: 10 },
+    { start: 26, end: 26 },
+    { start: 31, end: 33 },
+    { start: 20, end: 20 },
+    { start: 22, end: 22 },
+  ];
+  moved.forEach((lines, k) => doc.setEntryLines('s', k, lines));
+  assert.deepStrictEqual(JSON.parse(doc.toString()).walkthrough.steps[0].code, [
+    'a.ts:L3',
+    'a.ts:12-14',
+    'a.ts:10-10',
+    'a.ts:26',
+    'a.ts:31-33',
+    { file: 'a.ts', startLine: 20, note: 'n' },
+    { file: 'a.ts', startLine: 22, endLine: 22 },
+  ]);
+  // The instructions say when Prereview updates them, in words that fit the single-quoted segments they are built from
+  assert.ok(WALKTHROUGH_AGENT_INSTRUCTIONS.includes('their line numbers included (Prereview updates them only when the review is handed to you)'));
+});
+
 test('the empty walkthrough is added only on request, and only to a file without one', () => {
   assert.strictEqual('walkthrough' in JSON.parse(serializeReview(parseReview(JSON.stringify({ base: 'main' })))), false);
   const doc = new ReviewDocument(JSON.stringify({ base: 'main', threads: [] }));

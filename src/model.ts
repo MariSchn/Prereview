@@ -175,7 +175,7 @@ export const WALKTHROUGH_AGENT_INSTRUCTIONS =
   THREADS +
   'Prereview keeps the `startLine`/`endLine` of threads up to date as the code moves. ' +
   REPLY +
-  'Whenever you change the code, update the walkthrough steps the change affects and put new changes in a step, before you reply, their line numbers included (Prereview does not move them), and keep their ids. ' +
+  'Whenever you change the code, update the walkthrough steps the change affects and put new changes in a step, before you reply, their line numbers included (Prereview updates them only when the review is handed to you), and keep their ids. ' +
   RULES +
   CHECKS_INSTRUCTIONS +
   ' ' +
@@ -477,6 +477,8 @@ export class ReviewDocument {
   private readonly comments = new Map<string, any>();
   // The id and repository-relative path Prereview read from each entry, written back so they stay stable
   private readonly read = new Map<object, { id: string; file?: string }>();
+  // Each step's `code`, by its id, with where in it each entry Prereview read is
+  private readonly entries = new Map<string, { code: unknown[]; at: number[] }>();
   private filledIds = false;
 
   constructor(text: string, options: ReadOptions = {}) {
@@ -570,7 +572,9 @@ export class ReviewDocument {
       ids.add(id);
       this.read.set(s, { id });
       const entries: unknown[] = Array.isArray(s.code) ? s.code : [];
-      const code = entries.map((e) => codeRef(e, roots)).filter((c): c is CodeRef => !!c);
+      const refs = entries.map((e) => codeRef(e, roots));
+      const code = refs.filter((c): c is CodeRef => !!c);
+      this.entries.set(id, { code: entries, at: refs.flatMap((c, i) => (c ? [i] : [])) });
       steps.push({
         id,
         title,
@@ -632,6 +636,18 @@ export class ReviewDocument {
 
   setSnippet(threadId: string, snippet: string): void {
     this.thread(threadId).snippet = snippet;
+  }
+
+  // Puts a walkthrough entry with lines on these, in the form the agent wrote it in
+  setEntryLines(stepId: string, entry: number, lines: Span): void {
+    const { code, at } = this.entries.get(stepId)!;
+    const e: any = code[at[entry]];
+    if (typeof e === 'string') {
+      code[at[entry]] = e.replace(/:\d+(-\d+)?$/, (_, end) => (end || lines.end !== lines.start ? `:${lines.start}-${lines.end}` : `:${lines.start}`));
+      return;
+    }
+    e.startLine = lines.start;
+    if (e.endLine !== undefined || lines.end !== lines.start) e.endLine = lines.end;
   }
 
   toString(): string {
