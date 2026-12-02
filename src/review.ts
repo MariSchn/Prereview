@@ -183,7 +183,7 @@ export async function createReview(root: string, base: string, target: string | 
     await fs.access(filePath);
   } catch {
     // What is kept of an earlier review at this path, which ended without Finish, isn't about this one
-    await clearState(filePath, state);
+    clearState(filePath, state);
     await writeReview(filePath, { title: '', description: '', base, target, threads: [] });
   }
   return filePath;
@@ -191,13 +191,12 @@ export async function createReview(root: string, base: string, target: string | 
 
 export async function deleteReview(filePath: string, state: vscode.Memento): Promise<void> {
   await fs.rm(filePath, { force: true });
-  await clearState(filePath, state);
+  clearState(filePath, state);
 }
 
-async function clearState(filePath: string, state: vscode.Memento): Promise<void> {
+function clearState(filePath: string, state: vscode.Memento): void {
   const keys = [viewedKey, anchorsKey, lastReadKey, seenKey, readKey, commentedKey, handoffKey, stepsKey, tourKey, checkReportsKey, checkRunsKey, checkApprovalsKey].map((key) => key(filePath));
-  // In one go, as VS Code sends all of the extension's state with each save it makes
-  await Promise.all(keys.map((key) => state.update(key, undefined)));
+  for (const key of keys) void state.update(key, undefined);
 }
 
 export type Side = 'head' | 'base';
@@ -737,7 +736,7 @@ export class Review implements vscode.Disposable {
       return { hash: stepHash(s), title: s.title, written: writtenEntries(s), ...now, described: now.blobs, stale: [], lost: [] };
     };
     this.handoff = { at: new Date().toISOString(), ids: blobs, steps: Object.fromEntries(steps(this.data).map((s, i) => [s.id, record(s, i)])) };
-    await this.state.update(handoffKey(this.filePath), this.handoff);
+    void this.state.update(handoffKey(this.filePath), this.handoff);
     // A mark is followed the same way while the step says the same as when it was marked
     const followed = (id: string, mark: StepMark) => {
       const checked = this.placement?.marked[id];
@@ -783,7 +782,7 @@ export class Review implements vscode.Disposable {
     for (const [id, written] of records) kept[id] = { ...(kept[id] as StepRecord), written };
     this.handoff = { ...this.handoff!, steps: kept };
     this.keyChanges.push(keys);
-    await this.state.update(handoffKey(this.filePath), this.handoff);
+    void this.state.update(handoffKey(this.filePath), this.handoff);
     const { stop, visited } = this.tourState;
     await this.setTour({ ...this.tourState, stop: stop && (keys.get(stop) ?? stop), visited: visited.map((k) => keys.get(k) ?? k) });
   }
@@ -1051,9 +1050,13 @@ export class Review implements vscode.Disposable {
   }
 
   diffUris(file: ChangedFile): [vscode.Uri, vscode.Uri] {
-    const left = file.status === 'A' ? this.gitUri(file.path) : this.baseUri(file.path);
+    const left = file.status === 'A' ? this.gitUri(file.path) : this.gitUri(file.oldPath, { ref: this.baseSha });
     const right = file.status === 'D' ? this.gitUri(file.path) : this.headUri(file.path);
     return [left, right];
+  }
+
+  diffTitle(file: ChangedFile): string {
+    return `${path.posix.basename(file.path)} (${this.title})`;
   }
 
   sinceViewedUris(file: ChangedFile): [vscode.Uri, vscode.Uri] | undefined {

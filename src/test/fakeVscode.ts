@@ -77,15 +77,22 @@ export class Range {
   }
 }
 
+// Like VS Code's, it keeps its text out of JSON
 export class MarkdownString {
   isTrusted?: unknown;
-  constructor(public value = '') {}
+  #value: string;
+  constructor(value = '') {
+    this.#value = value;
+  }
+  get value(): string {
+    return this.#value;
+  }
   appendText(text: string): this {
-    this.value += text;
+    this.#value += text;
     return this;
   }
   appendMarkdown(text: string): this {
-    this.value += text;
+    this.#value += text;
     return this;
   }
 }
@@ -478,5 +485,13 @@ export class Memento {
   async update(key: string, value: unknown): Promise<void> {
     if (value === undefined) this.values.delete(key);
     else this.values.set(key, structuredClone(value));
+  }
+}
+
+// Like VS Code over a stalled remote connection, where storing a value takes until the connection is back
+export class StalledMemento extends Memento {
+  override update(key: string, value: unknown): Promise<void> {
+    void super.update(key, value);
+    return new Promise(() => {});
   }
 }

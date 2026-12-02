@@ -48,8 +48,6 @@ export class Controller implements vscode.Disposable {
   private stepCount = 0;
   private arrival?: NodeJS.Timeout;
   private announced = new Set<string>();
-  // Whether the walkthrough tour is on: the current step's notes show, and V goes to the next stop on its current one
-  private touring = false;
   private notesHidden: boolean;
   // Counts the updates of the tour's notes, so a slow one doesn't replace a later one
   private tourVersion = 0;
@@ -78,11 +76,11 @@ export class Controller implements vscode.Disposable {
     this.disposables = [
       this.reviews,
       this.reviewsTree,
-      this.reviews.onDidChangeTreeData(() => {
-        this.updateBadge();
+      this.reviews.onDidChangeTreeData(() => this.updateBadge()),
+      this.reviews.onDidRead(() => {
         if (this.review && !fs.existsSync(this.review.filePath)) this.setReview(undefined);
+        void this.checks.read(this.reviews.root, this.reviews.entries, this.review);
       }),
-      this.reviews.onDidRead(() => void this.checks.read(this.reviews.root, this.reviews.entries, this.review)),
       this.checks,
       this.checks.onDidChange(() => {
         void this.overview.update();
@@ -197,7 +195,7 @@ export class Controller implements vscode.Disposable {
     this.listener?.dispose();
     this.review?.dispose();
     this.review = next;
-    this.touring = false;
+    this.files.touring = false;
     this.files.review = next;
     this.comments.setReview(next);
     this.overview.setReview(next);
@@ -339,8 +337,8 @@ export class Controller implements vscode.Disposable {
     if (!file || !this.tree.visible) return;
     const selected = this.tree.selection[0];
     // Grouped by step, a file selected under one of its steps stays there
-    if (this.files.grouping === 'step' && !this.touring && selected?.kind === 'file' && selected.file.path === file.path) return;
-    const node = this.files.nodeOf(file.path, this.touring ? (this.review!.tour.step ?? null) : undefined);
+    if (this.files.grouping === 'step' && !this.files.touring && selected?.kind === 'file' && selected.file.path === file.path) return;
+    const node = this.files.nodeOf(file.path, this.files.touring ? (this.review!.tour.step ?? null) : undefined);
     if (node) void Promise.resolve(this.tree.reveal(node, { select: true, focus: false })).catch(() => undefined);
   }
 
@@ -377,7 +375,7 @@ export class Controller implements vscode.Disposable {
   private async updateTour(): Promise<void> {
     const version = ++this.tourVersion;
     const review = this.review;
-    const plan = review && this.touring ? await review.tourSteps() : [];
+    const plan = review && this.files.touring ? await review.tourSteps() : [];
     if (version !== this.tourVersion) return;
     const at = review && currentStop(plan, review.tour);
     let documents: string[] = [];
@@ -400,7 +398,8 @@ export class Controller implements vscode.Disposable {
   private async openStop(stop: Stop, beside = false, line = stop.line): Promise<void> {
     const review = this.review;
     if (!review) return;
-    this.touring = true;
+    this.files.touring = true;
+    this.files.refresh();
     await review.setTour({ ...review.tour, stop: stop.key, step: stop.step, entry: stop.entry });
     const at = new vscode.Position(line - 1, 0);
     const selection = new vscode.Range(at, at);
@@ -437,7 +436,7 @@ export class Controller implements vscode.Disposable {
     if (!review) return;
     const plan = await review.tourSteps();
     const at = currentStop(plan, review.tour);
-    if (!at || !this.touring) return this.continueTour();
+    if (!at || !this.files.touring) return this.continueTour();
     const stop = at.step.stops[at.index];
     const visited = [...new Set([...review.tour.visited, stop.key])];
     const after = at.step.stops.slice(at.index + 1);
@@ -457,7 +456,7 @@ export class Controller implements vscode.Disposable {
     if (!review) return;
     const plan = await review.tourSteps();
     const at = currentStop(plan, review.tour);
-    if (!at || !this.touring) return this.continueTour();
+    if (!at || !this.files.touring) return this.continueTour();
     const before = at.index > 0 ? at.step.stops[at.index - 1] : plan.slice(0, at.i).reverse().find((t) => t.stops.length)?.stops.at(-1);
     if (!before) return void vscode.window.showInformationMessage('This is the first stop of the walkthrough.');
     await this.openStop(before);
@@ -532,7 +531,8 @@ export class Controller implements vscode.Disposable {
   }
 
   private leaveTour(): void {
-    this.touring = false;
+    this.files.touring = false;
+    this.files.refresh();
     void this.updateTour();
   }
 
@@ -612,8 +612,10 @@ export class Controller implements vscode.Disposable {
   // The active review, or the given one, as Markdown, with its checks as the Checks card shows them and its walkthrough
   private async markdown(entry?: ReviewEntry): Promise<{ text: string; checks: CheckRow[] } | undefined> {
     const review = entry && entry.filePath !== this.review?.filePath ? undefined : this.review;
+    // The Reviews list keeps an item while it looks the same, so the item's comments can be older than the file's
+    const current = entry && (this.reviews.entries.find((e) => e.filePath === entry.filePath) ?? entry);
     // A file that can't be read has no comments to copy, unless it is the active review, which keeps the last ones read
-    const data = review?.data ?? (entry?.error ? undefined : entry?.data);
+    const data = review?.data ?? (current?.error ? undefined : current?.data);
     if (!data) return undefined;
     const root = review?.root ?? (this.reviews.root && entry?.submodule ? path.join(this.reviews.root, entry.submodule) : this.reviews.root);
     const checks = await this.checks.report(root, review?.filePath ?? entry!.filePath, data);
@@ -893,9 +895,8 @@ function firstStop(step: TourStep, visited: string[]): Stop {
 // From the overview, diffs open beside it, so it stays in view as a list of what to look at
 function openDiff(review: Review, file: ChangedFile, selection?: vscode.Range, beside = false) {
   const [left, right] = review.diffUris(file);
-  const title = `${path.posix.basename(file.path)} (${review.title})`;
   const viewColumn = beside ? vscode.ViewColumn.Beside : undefined;
-  return vscode.commands.executeCommand('vscode.diff', left, right, title, { preview: true, selection, viewColumn });
+  return vscode.commands.executeCommand('vscode.diff', left, right, review.diffTitle(file), { preview: true, selection, viewColumn });
 }
 
 async function openThread(review: Review, thread: Thread, beside = true): Promise<void> {

@@ -1694,3 +1694,126 @@ test('a change no step claims stays visited while it only moves, and comes back 
     r.cleanup();
   }
 });
+
+test("nothing waits for VS Code to store a review's state", { timeout: 30_000 }, async () => {
+  const r = await repo({ 'a.ts': lines('one') });
+  try {
+    r.write('a.ts', lines('one', 'two'));
+    const state = new fake.StalledMemento();
+    const review = await Review.open(r.root, 'main', null, state);
+    agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'a', title: 'A', code: ['a.ts:2'] }] }));
+    await until(() => !!review.coverage());
+    const a = review.files.find((f) => f.path === 'a.ts')!;
+    await review.setViewed([a], true);
+    await review.setViewed([a], false);
+    await review.undo();
+    assert.strictEqual(review.viewState(a), 'viewed');
+    await review.addThread({ file: 'a.ts', startLine: 2, endLine: 2 }, 'why two?');
+    await review.setStepReviewed(steps(review.data)[0], true);
+    await review.setTour({ visited: [] });
+    await review.handOff();
+    review.dispose();
+    await review.idle();
+    await deleteReview(review.filePath, state);
+    assert.deepStrictEqual(state.keys(), []);
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('the Reviews list is only drawn again when what it shows changed', async () => {
+  const r = await repo({ 'a.ts': lines('one') });
+  const root = await repoRoot(r.root);
+  const view = new ReviewsView();
+  let drawn = 0;
+  let read = 0;
+  view.onDidChangeTreeData(() => drawn++);
+  view.onDidRead(() => read++);
+  try {
+    const filePath = await createReview(root, 'main', null, new fake.Memento());
+    view.setRoot(root);
+    await view.refresh();
+    assert.strictEqual(drawn, 1);
+    const reply = (body: string) =>
+      fs.writeFileSync(filePath, JSON.stringify({ ...JSON.parse(fs.readFileSync(filePath, 'utf8')), threads: [{ id: 't1', comments: [{ author: 'agent', body }] }] }));
+    reply('one');
+    await view.refresh();
+    assert.strictEqual(drawn, 2);
+    // The same number of threads awaiting you, so the list looks the same, but it has the new comment
+    reply('two');
+    await view.refresh();
+    assert.deepStrictEqual([drawn, read, view.entries[0].data.threads[0].comments[0].body], [2, 3, 'two']);
+    view.setActive(filePath);
+    view.setActive(filePath);
+    assert.strictEqual(drawn, 3);
+  } finally {
+    view.dispose();
+    r.cleanup();
+  }
+});
+
+test("Changed Files is drawn again when only the steps in a file's tooltip change", async () => {
+  const r = await repo({ 'a.ts': lines('one') });
+  try {
+    r.write('a.ts', lines('one', 'two'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'a', title: 'Old title', code: ['a.ts:2'] }] }));
+    await until(() => !!review.coverage());
+    const view = new FilesView();
+    let drawn = 0;
+    view.onDidChangeTreeData(() => drawn++);
+    view.review = review;
+    view.refresh();
+    agentWrites(review, (data) => (data.walkthrough.steps[0].title = 'New title'));
+    await until(() => steps(review.data)[0].title === 'New title');
+    view.refresh();
+    const tooltip = (view.getTreeItem(view.getChildren()[0]).tooltip as { value: string }).value;
+    assert.deepStrictEqual([drawn, tooltip.includes('Step 1 · New title')], [2, true]);
+    review.dispose();
+    await review.idle();
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('a changed file opens its diff in the window, and Changed Files is only drawn again when what it shows changed', async () => {
+  const r = await repo({ 'a.ts': lines('one') });
+  try {
+    r.write('a.ts', lines('one', 'two'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    const a = review.files.find((f) => f.path === 'a.ts')!;
+    const view = new FilesView();
+    let drawn = 0;
+    view.onDidChangeTreeData(() => drawn++);
+    view.review = review;
+    view.refresh();
+    const [node] = view.getChildren();
+    assert.deepStrictEqual(view.getTreeItem(node).command, {
+      command: 'vscode.diff',
+      title: 'Open Diff',
+      arguments: [...review.diffUris(a), review.diffTitle(a), { preview: true }],
+    });
+    view.refresh();
+    await review.addThread({}, 'Looks good overall');
+    view.refresh();
+    // Not drawn again, so VS Code keeps the nodes it has, which still work
+    assert.strictEqual(drawn, 1);
+    assert.deepStrictEqual([view.getChildren()[0] === node, view.getTreeItem(node).id], [true, 'file:a.ts']);
+    await review.setViewed([a], true);
+    view.refresh();
+    view.refresh();
+    assert.strictEqual(drawn, 2);
+    // After a click on a checkbox that didn't take
+    view.redraw();
+    assert.strictEqual(drawn, 3);
+    // A click during the tour leaves it, which takes the extension host
+    view.touring = true;
+    view.refresh();
+    const [touring] = view.getChildren();
+    assert.deepStrictEqual([drawn, view.getTreeItem(touring).command], [4, { command: 'prereview.openDiff', title: 'Open Diff', arguments: [touring] }]);
+    review.dispose();
+    await review.idle();
+  } finally {
+    r.cleanup();
+  }
+});

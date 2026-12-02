@@ -28,7 +28,7 @@ import {
 import { Controller } from '../controller';
 import { git, gitVersion, hasAttrSource } from '../git';
 import { Check, tildify } from '../model';
-import { Review, checkReportsKey, createReview, deleteReview } from '../review';
+import { Review, checkApprovalsKey, checkReportsKey, createReview, deleteReview } from '../review';
 import { allReviews } from '../reviewsView';
 
 const GIT = [2, 54];
@@ -343,11 +343,10 @@ test('your run counts on the code it ran on, and a failed run stays after the ag
 });
 
 // A working-tree review with a change, whose checks run in the repository's own checkout
-async function running(checks: object[], base: Record<string, string> = { 'a.ts': 'a\n', 'package.json': '{"scripts":{"test":"node t"}}\n' }) {
+async function running(checks: object[], base: Record<string, string> = { 'a.ts': 'a\n', 'package.json': '{"scripts":{"test":"node t"}}\n' }, state = new fake.Memento()) {
   const r = await repo(base);
   r.write('a.ts', 'b\n');
   fake.workspace.workspaceFolders = [{ uri: fake.Uri.file(r.root) }];
-  const state = new fake.Memento();
   let review = await Review.open(r.root, 'main', null, state);
   const checker = new Checks(state, Promise.resolve(GIT));
   await checker.read(r.root, [], review);
@@ -408,7 +407,9 @@ test('checks run after approval, one at a time per checkout, and the approval is
     const terminal = fake.startTask(first, 101);
     fake.endTask(first, 0);
     await t.executed(2);
-    assert.deepStrictEqual((await t.rows())[0], ['Tests', 'passed', undefined, 'Your run · on this code · 0 s']);
+    const [name, status, tone, detail] = (await t.rows())[0];
+    assert.deepStrictEqual([name, status, tone], ['Tests', 'passed', undefined]);
+    assert.match(detail!, /^Your run · on this code · \d+ s$/);
     assert.strictEqual(await t.checks.isCheckTerminal(terminal as any), true);
     assert.strictEqual(await t.checks.isCheckTerminal(new fake.Terminal('agent', Promise.resolve(1)) as any), false);
     // After an extension host restart the stored process id finds it, but not after a restart, where the OS may have
@@ -513,6 +514,37 @@ test('a check VS Code refuses to start keeps the result it had and says why', as
   }
 });
 
+test("nothing waits for VS Code to store the checks' state", { timeout: 30_000 }, async () => {
+  const t = await running([{ name: 'Tests', command: 'npm test', result: 'passed' }], undefined, new fake.StalledMemento());
+  const executeTask = fake.tasks.executeTask;
+  try {
+    // The approval of a review file that is gone
+    void t.state.update(checkApprovalsKey(path.join(t.root, '.prereview', 'gone.json')), { commands: ['npm test'] });
+    await t.checks.read(t.root, [], t.review);
+    fake.tasks.executeTask = async () => {
+      throw new Error('There is no task provider registered');
+    };
+    fake.answers.push('Run');
+    await t.checks.run(t.review);
+    await until(() => !t.checks['jobs'].length);
+    fake.tasks.executeTask = executeTask;
+    await t.checks.run(t.review, ['command:npm test']);
+    await t.executed(1);
+    fake.startTask(fake.tasks.executed[0], 301);
+    fake.endTask(fake.tasks.executed[0], 0);
+    await until(() => !t.checks['jobs'].length);
+    await t.checks.run(t.review, ['command:npm test']);
+    await t.executed(2);
+    await t.checks.stop(t.review.filePath);
+    await t.checks.pin(t.review, 'command:npm test');
+    await t.checks.unpin(t.review, 'command:npm test');
+    assert.deepStrictEqual((await t.rows())[0].slice(2), ['neutral', 'No result · stopped']);
+  } finally {
+    fake.tasks.executeTask = executeTask;
+    await t.done();
+  }
+});
+
 test('two quick Run checks queue each check once, a hand-off keeps the result of a check that just ended, and a terminal that never launched holds nothing up', async () => {
   const t = await running([
     { name: 'Tests', command: 'npm test', result: 'failed' },
@@ -580,7 +612,8 @@ test('runs outlive the review being closed, follow task.saveBeforeRun, and a han
     await t.checks.update(reopened);
     await until(() => !t.checks['jobs'].length);
     const row = (await t.checks.view(reopened)).rows[0];
-    assert.deepStrictEqual([row.tone, row.status], ['failing', "Your run failed on this code · exit 1 · 0 s · unsaved edits weren't included"]);
+    assert.strictEqual(row.tone, 'failing');
+    assert.match(row.status!, /^Your run failed on this code · exit 1 · \d+ s · unsaved edits weren't included$/);
     assert.strictEqual(fs.readFileSync(path.join(t.root, 'a.ts'), 'utf8'), 'b\n');
     assert.match(row.draft!, /^blocking: `npm test` fails on the current code\. .* exited with code 1\./);
     // Rerun Task runs it again in the same terminal, with a new process, which Show output still finds and a hand-off
@@ -806,7 +839,9 @@ test('pinned commands show in every review of the repository, run only with each
     fake.endTask(first, 0);
     await t.executed(2);
     await t.checks.stop(other.filePath);
-    assert.deepStrictEqual((await rows(other))[0].slice(1, 3), ['passed', 'Your run · on this code · 0 s']);
+    const { tone, status } = (await t.checks.view(other)).rows[0];
+    assert.strictEqual(tone, 'passed');
+    assert.match(status!, /^Your run · on this code · \d+ s$/);
     const report = await t.checks.report(t.root, other.filePath, other.data);
     assert.deepStrictEqual([report.summary, report.rows.map((r) => r.name)], ['1 passed · 1 other', ['npm run e2e', 'npm run lint']]);
 
