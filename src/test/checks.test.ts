@@ -801,7 +801,7 @@ test('pinned commands show in every review of the repository, run only with each
     assert.strictEqual(fake.dialogs[0].message, `Run 2 checks in ${tildify(wt)}?`);
     await t.executed(1);
     const [first] = fake.tasks.executed;
-    assert.deepStrictEqual([first.task.definition.command, first.task.execution.options.cwd], ['npm run e2e', wt]);
+    assert.deepStrictEqual([first.task.definition.command, path.resolve(first.task.execution.options.cwd!)], ['npm run e2e', wt]);
     fake.startTask(first, 601);
     fake.endTask(first, 0);
     await t.executed(2);
