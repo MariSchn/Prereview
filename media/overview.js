@@ -766,20 +766,19 @@
             )
           : null,
         c.error ? h('div', { class: 'checks-section muted' }, "Prereview can't tell which code the checks are about: ", h('span', { class: 'agent-text' }, c.error)) : null,
-        c.hint || c.runError || c.runnable || c.running
-          ? h(
-              'div',
-              { class: 'checks-section checks-foot' },
-              c.hint ? h('span', { class: 'muted agent-text' }, c.hint) : null,
-              c.runError ? h('span', { class: 'muted' }, "Prereview couldn't start the checks: ", h('span', { class: 'agent-text' }, c.runError)) : null,
-              h(
-                'span',
-                { class: 'checks-buttons' },
-                c.runnable ? button('Run checks', 'secondary', command('runChecks'), null, 'run-checks') : null,
-                c.running ? button('Stop', 'secondary', command('stopChecks'), null, 'stop-checks') : null,
-              ),
-            )
-          : null,
+        h(
+          'div',
+          { class: 'checks-section checks-foot' },
+          c.hint ? h('span', { class: 'muted agent-text' }, c.hint) : null,
+          c.runError ? h('span', { class: 'muted' }, "Prereview couldn't start the checks: ", h('span', { class: 'agent-text' }, c.runError)) : null,
+          h(
+            'span',
+            { class: 'checks-buttons' },
+            button('Pin a check…', 'ghost', () => post({ type: 'pinCheck' }), null, 'pin-check'),
+            c.runnable ? button('Run checks', 'secondary', command('runChecks'), null, 'run-checks') : null,
+            c.running ? button('Stop', 'secondary', command('stopChecks'), null, 'stop-checks') : null,
+          ),
+        ),
         c.edits.length
           ? h(
               'div',
@@ -814,6 +813,11 @@
             r.run,
           )
         : null,
+      r.pinned
+        ? button('Unpin', 'ghost', () => post({ type: 'unpinCheck', key: r.key }), null, `check-pin:${r.key}`)
+        : r.command && !r.refusal
+          ? button('Pin', 'ghost', () => post({ type: 'pinCheck', key: r.key }), null, `check-pin:${r.key}`)
+          : null,
     ].filter(Boolean);
     return h(
       'li',

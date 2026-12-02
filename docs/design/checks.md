@@ -310,7 +310,7 @@ Line numbers cited in sections 1 to 7 aren't repeated here.
 
 **Stage 3: Checks in Copy as Markdown, the Finish dialog and the status bar** (later, if wanted): checks lines, Not run here and manual ones included, in `reviewMarkdown`; "1 check fails on the current code." in the Finish dialog and ", but 1 check fails" in the status text after All threads resolved, else "· 1 check fails"; a failing-check state in the status bar (error icon and background). Value: Not run here and manual lines reach the pull request description, and a failing check is hard to miss when finishing.
 
-**Stage 4: Pinned checks** (only if agents skip checks): pin a reported command, or type one, per repository in workspaceState. It shows as "not reported" when the agent leaves it out, and Run checks includes it, still behind the review's approval. Value: covers agents that drop a failing check or report nothing.
+**Stage 4: Pinned checks** (only if agents skip checks): pin a reported command, or type one, per repository in workspaceState (`prereview.checkPins:<repository root>`, kept by Finish). It shows as "not reported" when the agent leaves it out, and Run checks includes it, also when reported not run, still behind the review's approval; a dialog listing an unreported command drops "the agent reported" from its question. Value: covers agents that drop a failing check or report nothing.
 
 ## 10. Limits
 

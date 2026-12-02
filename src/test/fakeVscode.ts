@@ -267,6 +267,10 @@ export const warnings: string[] = [];
 // modal dialogs shown
 export const answers: (string | undefined | (() => Promise<string | undefined>))[] = [];
 export const dialogs: { message: string; detail?: string }[] = [];
+// What the next input boxes are answered with, and what their validation said about each, as VS Code won't take a value
+// it refuses
+export const inputs: (string | undefined)[] = [];
+export const inputErrors: (string | undefined)[] = [];
 
 export class Terminal {
   disposed = false;
@@ -306,6 +310,12 @@ export const window = {
   visibleTextEditors: [] as unknown[],
   tabGroups: { all: [] as { activeTab?: { input: unknown } }[], onDidChangeTabs: changeTabs.event, onDidChangeTabGroups: never },
   createTextEditorDecorationType: () => ({ dispose() {} }),
+  showInputBox: async (options?: { validateInput?: (value: string) => string | undefined }) => {
+    const value = inputs.shift();
+    const error = value === undefined ? undefined : options?.validateInput?.(value);
+    inputErrors.push(error);
+    return error ? undefined : value;
+  },
   showWarningMessage: (message: string, options?: { modal?: boolean; detail?: string }, ...buttons: string[]) => {
     warnings.push(message);
     if (options?.modal) dialogs.push({ message, detail: options.detail });
