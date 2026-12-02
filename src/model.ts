@@ -278,12 +278,12 @@ export function reviewMarkdown(
   data: ReviewData,
   lines: (thread: Thread) => Span | undefined,
   checks: { summary: string; rows: { name: string; command?: string; status: string; note?: string; changed?: { label: string }[] }[] },
-  walkthrough?: { steps: Step[]; uncovered: { file: string; lines: Span[] }[] },
+  walkthrough?: Placed,
 ): string {
   const out = [`# ${data.title || pairLabel(data)}`, ''];
   if (data.title) out.push(pairLabel(data), '');
   if (data.description) out.push(data.description, '');
-  out.push(...walkthroughMarkdown(data.walkthrough, walkthrough));
+  out.push(...walkthroughMarkdown(data.walkthrough, walkthrough, data.plan));
   if (checks.rows.length || data.unreadableChecks) {
     out.push(`## Checks · ${checks.summary}`, '');
     for (const r of checks.rows) {
@@ -309,20 +309,36 @@ export function reviewMarkdown(
   return out.join('\n').trimEnd() + '\n';
 }
 
-// The walkthrough's section of the Markdown, its agent text in code spans and code blocks, like the checks'
-function walkthroughMarkdown(written: ReviewData['walkthrough'], placed?: { steps: Step[]; uncovered: { file: string; lines: Span[] }[] }): string[] {
+// The open review's walkthrough: its steps where their code is now, the changes no step claims, and how the steps hold
+// to the plan approved in its window, by step id, with the titles of the approved steps that are gone
+export interface Placed {
+  steps: Step[];
+  uncovered: { file: string; lines: Span[] }[];
+  plan?: { notBuilt: string[]; changed: string[]; added: string[]; dropped: string[] };
+}
+
+// The walkthrough's section of the Markdown, its agent text in code spans and code blocks, like the checks'; for a
+// plan, with its phase and how the steps hold to it
+function walkthroughMarkdown(written: ReviewData['walkthrough'], placed?: Placed, phase?: PlanPhase): string[] {
   if (!written) return [];
   if (written === 'unreadable') return ['## Walkthrough', '', "The walkthrough in the review file can't be read.", ''];
   const list = placed?.steps ?? written.steps;
   if (!list.length && !written.unreadable) return [];
+  const facts = placed?.plan;
+  const flags = (id: string) =>
+    [facts?.notBuilt.includes(id) && 'Not built', facts?.changed.includes(id) && 'Changed since approved', facts?.added.includes(id) && 'Not in the approved plan']
+      .filter(Boolean)
+      .map((flag) => ` · ${flag}`)
+      .join('');
   const count = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
   const inline = (text: string) => codeSpan(text.replace(/\s+/g, ' ').trim());
   // Text that is only whitespace is left out, as an empty code span would show as two backticks
   const has = (text?: string): text is string => !!text?.trim();
   const at = (file: string, s?: Span) => inline(s ? `${file}:${s.start}${s.end === s.start ? '' : `-${s.end}`}` : file);
-  const out = [`## Walkthrough · ${count(list.length, 'step')}`, ''];
+  const head = phase ? `Plan · ${count(list.length, 'step')} · ${phase === 'approved' ? 'Approved' : 'Draft'}` : `Walkthrough · ${count(list.length, 'step')}`;
+  const out = [`## ${head}`, ''];
   list.forEach((step, i) => {
-    out.push(`### ${i + 1}${step.untitled || !has(step.title) ? '' : ` · ${inline(step.title)}`}${step.mechanical ? ' · Mechanical' : ''}`, '');
+    out.push(`### ${i + 1}${step.untitled || !has(step.title) ? '' : ` · ${inline(step.title)}`}${step.mechanical ? ' · Mechanical' : ''}${flags(step.id)}`, '');
     if (has(step.body)) {
       const fence = '`'.repeat(Math.max(3, ...(step.body.match(/`+/g) ?? []).map((run) => run.length + 1)));
       out.push(`${fence}markdown`, step.body, fence, '');
@@ -336,6 +352,11 @@ function walkthroughMarkdown(written: ReviewData['walkthrough'], placed?: { step
     if (step.code.length || step.unreadable) out.push('');
   });
   if (written.unreadable) out.push(`${count(written.unreadable, 'step')} in the review file can't be read`, '');
+  if (facts?.dropped.length) {
+    out.push('### Dropped from the plan', '');
+    for (const title of facts.dropped) out.push(`- ${has(title) ? inline(title) : 'Untitled step'}`);
+    out.push('');
+  }
   if (placed?.uncovered.length) {
     out.push('### Not in the walkthrough', '');
     for (const u of placed.uncovered) out.push(`- ${u.lines.length ? u.lines.map((s) => at(u.file, s)).join(', ') : at(u.file)}`);

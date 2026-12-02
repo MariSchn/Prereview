@@ -3,7 +3,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { orderFiles } from './fileTree';
 import { ChangedFile, Hunk, blobIds, catBlob, changedFiles, changedHunks, generatedPaths, git, hashObjects, ignoredPaths, indexFile, mapLimit, mergeBase, revParse, show, worktreeList, worktrees } from './git';
-import { PlanApproval, PlanRecord, approvedStep, planHash } from './plan';
+import { PlanApproval, PlanChanges, PlanRecord, approvedStep, planChanges, planHash } from './plan';
 import { listReviews } from './reviewsView';
 import {
   AGENT_PROMPT,
@@ -905,6 +905,99 @@ export class Review implements vscode.Disposable {
       }
       return { thread: doc.addThread({}, newComment(PLAN_REOPENED)) };
     });
+  }
+
+  // The approved steps with a change under them since the approval: a hunk they claim with lines that changed since,
+  // or in a file that had no changes then. Tests asked for first and changes made before the plan don't build a step.
+  // Undefined until the plan is approved here and the hunks are known.
+  async builtSinceApproval(): Promise<Set<string> | undefined> {
+    const approval = this.approval;
+    const covered = this.coverage();
+    if (!approval || !covered) return undefined;
+    const list = this.placedSteps();
+    // By file: whether all of its changes are since the approval, or none, or what changed since then
+    const found = new Map<string, Promise<Since | boolean>>();
+    const since = (file: string) => {
+      if (!found.has(file)) found.set(file, this.newSince(approval.blobs[file], file));
+      return found.get(file)!;
+    };
+    const viewed = new Set(approval.viewed);
+    const built = new Set<string>();
+    for (const [i, step] of list.entries()) {
+      const claimed = covered.steps[i]?.claimed ?? [];
+      // A step whose every entry has changes, all in files the reviewer viewed and approved, such as tests asked for
+      // first, was built before the approval
+      if (claimed.length && covered.steps[i].claims.every((n) => n > 0) && claimed.every((c) => viewed.has(c.file))) built.add(step.id);
+      // Generated and lock files hold no claimed hunks, so a step naming one counts once the file changed
+      const generated = step.code.map((c) => changedFileOf(c.file, this.files)).filter((f) => f?.generated);
+      if (generated.some((f) => this.blobs.get(f!.path) !== approval.blobs[f!.path])) built.add(step.id);
+      for (const { file, hunk } of built.has(step.id) ? [] : claimed) {
+        const now = await since(file);
+        if (now === true || (now !== false && changedSince(hunk, now))) {
+          built.add(step.id);
+          break;
+        }
+      }
+    }
+    return built;
+  }
+
+  // How the steps hold to the plan approved in this window: how they changed since, and which of the approved ones have
+  // no change under them since, once that is known. Nothing while the steps can't be read, and no step dropped while
+  // some can't, which aren't known to be gone.
+  async planFacts(): Promise<{ changes: PlanChanges; notBuilt?: string[] } | undefined> {
+    const approval = this.approval;
+    const w = this.data.walkthrough;
+    if (!approval || w === 'unreadable') return undefined;
+    const list = this.placedSteps();
+    const changes = planChanges(list, approval);
+    if (w?.unreadable) changes.dropped = [];
+    const built = await this.builtSinceApproval();
+    return { changes, notBuilt: built && list.filter((s) => !changes.added.has(s.id) && !built.has(s.id)).map((s) => s.id) };
+  }
+
+  // Whether every line of a file is new since a version of it, as when it had none, or none is, or which lines are new
+  // and where lines of that version were removed
+  private async newSince(blob: string | undefined, file: string): Promise<Since | boolean> {
+    const current = this.blobs.get(file);
+    if (blob === undefined) return true;
+    if (blob === current) return false;
+    const key = JSON.stringify([blob, file, current]);
+    if (!this.comparisons.has(key)) {
+      if (this.comparisons.size >= 200) this.comparisons.clear();
+      const text = (f: string) => (this.targetDir ? this.savedLines(f) : this.show(this.targetSha ?? this.data.target!, f).then((t) => t.split(/\r?\n/), () => undefined));
+      this.comparisons.set(key, this.compare(blob, file, text));
+    }
+    const versions = await this.comparisons.get(key);
+    if (!versions) return true;
+    const kept = new Set<number>();
+    const removed = new Set<number>();
+    let above = 0;
+    for (const j of versions.map) {
+      if (j >= 0) kept.add((above = j + 1));
+      // A removed line was right above the line after the last one kept
+      else removed.add(above + 1);
+    }
+    return { added: new Set(versions.after.flatMap((_, j) => (kept.has(j + 1) ? [] : [j + 1]))), removed };
+  }
+
+  // The files the reviewer had viewed when approving the plan that changed since, also ones changed back to their base
+  // version, which have left the diff
+  approvedChangedSince(): ChangedFile[] {
+    const approval = this.approval;
+    if (!approval) return [];
+    return approval.viewed.flatMap((p): ChangedFile[] => {
+      const file = this.files.find((f) => f.path === p);
+      if (!file) return [{ path: p, oldPath: p, status: 'M' }];
+      return this.blobs.get(p) !== approval.blobs[p] ? [file] : [];
+    });
+  }
+
+  sinceApprovedUris(file: ChangedFile): [vscode.Uri, vscode.Uri] {
+    const id = this.approval?.blobs[file.path];
+    const left = id && /^[0-9a-f]{40,64}$/.test(id) ? this.gitUri(file.path, { blob: id }) : this.gitUri(file.path);
+    // A file that left the diff is as it is in the base
+    return [left, this.files.includes(file) ? this.diffUris(file)[1] : this.baseUri(file.path)];
   }
 
   // Edits the review file and what Prereview keeps of the plan together, so the views never show one without the other.
@@ -1908,6 +2001,21 @@ function samePositions(a: Map<string, Position>, b: Map<string, Position>): bool
     if (!q || q.start !== p.start || q.end !== p.end || q.outdated !== p.outdated) return false;
   }
   return true;
+}
+
+// What changed in a file since a version of it: the lines that are new, and the lines right below where lines of that
+// version were removed
+interface Since {
+  added: Set<number>;
+  removed: Set<number>;
+}
+
+// Whether a hunk holds a change since that version: a new line, or lines removed inside it or at its edges, below the
+// line above a deletion
+function changedSince(hunk: Hunk, since: Since): boolean {
+  if (!hunk.added) return since.removed.has(hunk.start + 1);
+  for (let line = hunk.start; line < hunk.start + hunk.added; line++) if (since.added.has(line) || since.removed.has(line)) return true;
+  return since.removed.has(hunk.start + hunk.added);
 }
 
 // The reviewer's latest comment approving the plan, by its id

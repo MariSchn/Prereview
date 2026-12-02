@@ -652,6 +652,20 @@ test('a plan is a draft unless the file says it is approved, and is written afte
   assert.ok(PLAN_AGENT_INSTRUCTIONS.endsWith(WALKTHROUGH_AGENT_INSTRUCTIONS.slice(WALKTHROUGH_AGENT_INSTRUCTIONS.indexOf('If `walkthrough.steps` is empty'))));
 });
 
+test('reviewMarkdown shows a plan with its phase, and how its steps hold to the plan approved in the window', () => {
+  const data = parseReview(
+    JSON.stringify({ title: 'T', base: 'main', target: null, plan: 'approved', threads: [], walkthrough: { steps: [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }, { id: 'c', title: 'C' }] } }),
+  );
+  const placed = { steps: (data.walkthrough as Walkthrough).steps, uncovered: [], plan: { notBuilt: ['a'], changed: ['b'], added: ['c'], dropped: ['Docs', ''] } };
+  assert.match(
+    reviewMarkdown(data, () => undefined, { summary: '', rows: [] }, placed),
+    /## Plan · 3 steps · Approved\n\n### 1 · `A` · Not built\n\n### 2 · `B` · Changed since approved\n\n### 3 · `C` · Not in the approved plan\n\n### Dropped from the plan\n\n- `Docs`\n- Untitled step\n/,
+  );
+  // A draft, and a plan approved in no window open, show the phase alone
+  const draft = parseReview(JSON.stringify({ base: 'main', target: null, plan: 'draft', threads: [], walkthrough: { steps: [{ id: 'a', title: 'A' }] } }));
+  assert.match(reviewMarkdown(draft, () => undefined, { summary: '', rows: [] }), /## Plan · 1 step · Draft\n\n### 1 · `A`\n/);
+});
+
 test('a file needs writing again when its instructions are not the ones for it, or a step id was filled in', () => {
   const rewrite = (file: object) => !!parseReview(JSON.stringify({ base: 'main', threads: [], ...file })).rewrite;
   assert.deepStrictEqual(
