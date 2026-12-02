@@ -1050,7 +1050,7 @@ export class Review implements vscode.Disposable {
   }
 
   diffUris(file: ChangedFile): [vscode.Uri, vscode.Uri] {
-    const left = file.status === 'A' ? this.gitUri(file.path) : this.baseUri(file.path);
+    const left = file.status === 'A' ? this.gitUri(file.path) : this.gitUri(file.oldPath, { ref: this.baseSha });
     const right = file.status === 'D' ? this.gitUri(file.path) : this.headUri(file.path);
     return [left, right];
   }

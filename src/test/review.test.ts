@@ -1752,6 +1752,30 @@ test('the Reviews list is only drawn again when what it shows changed', async ()
   }
 });
 
+test("Changed Files is drawn again when only the steps in a file's tooltip change", async () => {
+  const r = await repo({ 'a.ts': lines('one') });
+  try {
+    r.write('a.ts', lines('one', 'two'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'a', title: 'Old title', code: ['a.ts:2'] }] }));
+    await until(() => !!review.coverage());
+    const view = new FilesView();
+    let drawn = 0;
+    view.onDidChangeTreeData(() => drawn++);
+    view.review = review;
+    view.refresh();
+    agentWrites(review, (data) => (data.walkthrough.steps[0].title = 'New title'));
+    await until(() => steps(review.data)[0].title === 'New title');
+    view.refresh();
+    const tooltip = (view.getTreeItem(view.getChildren()[0]).tooltip as { value: string }).value;
+    assert.deepStrictEqual([drawn, tooltip.includes('Step 1 · New title')], [2, true]);
+    review.dispose();
+    await review.idle();
+  } finally {
+    r.cleanup();
+  }
+});
+
 test('a changed file opens its diff in the window, and Changed Files is only drawn again when what it shows changed', async () => {
   const r = await repo({ 'a.ts': lines('one') });
   try {

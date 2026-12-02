@@ -77,15 +77,22 @@ export class Range {
   }
 }
 
+// Like VS Code's, it keeps its text out of JSON
 export class MarkdownString {
   isTrusted?: unknown;
-  constructor(public value = '') {}
+  #value: string;
+  constructor(value = '') {
+    this.#value = value;
+  }
+  get value(): string {
+    return this.#value;
+  }
   appendText(text: string): this {
-    this.value += text;
+    this.#value += text;
     return this;
   }
   appendMarkdown(text: string): this {
-    this.value += text;
+    this.#value += text;
     return this;
   }
 }
