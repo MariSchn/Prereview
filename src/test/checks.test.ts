@@ -26,7 +26,7 @@ import {
   withRun,
 } from '../checks';
 import { Controller } from '../controller';
-import { git } from '../git';
+import { git, gitVersion, hasAttrSource } from '../git';
 import { Check, tildify } from '../model';
 import { Review, checkReportsKey, createReview } from '../review';
 import { allReviews } from '../reviewsView';
@@ -334,6 +334,8 @@ test('your run counts on the code it ran on, and a failed run stays after the ag
   assert.deepStrictEqual([dropped.tone, checksSummary([dropped.tone], 0)], ['failing', '1 failing']);
   assert.strictEqual(withRun(unreportedRow('npm test'), undefined, run('failed', 'v0'), 'v1').tone, 'outdated');
   assert.strictEqual(withRun(unreportedRow('npm test'), undefined, run('noResult'), 'v1').tone, 'pending');
+  // Without a version, as for a review not open with git before 2.41, your run isn't called out of date
+  assert.deepStrictEqual(view(withRun(checkRow({ name: 'Tests', command: 'npm test', result: 'passed' }, undefined, undefined), 'passed', run('failed'), undefined)).slice(0, 3), ['pending', undefined, 'Pending']);
   assert.deepStrictEqual([checksSummary(['passed', 'passed'], 0), checksSummary(['passed'], 1), checksSummary(['passed', 'notRun'], 0)], ['All passed', '1 passed · 1 other', '1 passed · 1 not run']);
 });
 
@@ -850,6 +852,87 @@ test('every path that sends a review to the agent that made it stops its checks,
     const last = await run(agent);
     controller.dispose();
     assert.strictEqual(last.terminated, 1);
+  } finally {
+    for (const t of [...fake.window.terminals]) t.dispose();
+    fake.workspace.workspaceFolders = undefined;
+    removeDir(wt);
+    r.cleanup();
+  }
+});
+
+test('Copy as Markdown, Finish Review and the status bar show the checks failing on the current code, also of a review that is not open', async () => {
+  const r = await repo({ 'a.ts': 'a\n' });
+  const wt = `${r.root}-wt`;
+  try {
+    await git(r.root, ['worktree', 'add', '-q', '-b', 'agent', wt]);
+    fs.writeFileSync(path.join(wt, 'a.ts'), 'b\n');
+    r.write('a.ts', 'c\n');
+    fake.workspace.workspaceFolders = [{ uri: fake.Uri.file(r.root) }];
+    const state = new fake.Memento();
+    const report = (filePath: string, checks: object[]) => fs.writeFileSync(filePath, JSON.stringify({ ...JSON.parse(fs.readFileSync(filePath, 'utf8')), checks }));
+    const agent = await createReview(r.root, 'main', 'agent', state);
+    const mine = await createReview(r.root, 'main', null, state);
+    const controller = new Controller({ workspaceState: state, extensionUri: fake.Uri.file(r.root) } as any);
+    await controller.restored;
+    const checks: Checks = (controller as any).checks;
+    const status = (controller as any).statusItem;
+    const read = async () => {
+      await (controller as any).reviews.refresh();
+      await (checks as any).queue;
+    };
+    // Reported after Prereview's first read, so stamped with the code now
+    await read();
+    report(agent, [{ name: 'Lint', command: 'npm run lint', result: 'failed', note: 'Unused *x*' }]);
+    report(mine, [
+      { name: 'Tests', command: 'npm test', result: 'passed' },
+      { name: 'API by hand', result: 'passed' },
+      { name: 'E2E', command: 'npm run e2e', result: 'not run', note: 'Needs a token' },
+      { name: 'Checkout', result: 'not run' },
+    ]);
+    await read();
+    const review = (await controller.open(mine))!;
+    await (checks as any).queue;
+    assert.deepStrictEqual([status.text, status.backgroundColor], ['$(comment-discussion) Review', undefined]);
+
+    // Your run fails
+    fake.tasks.executed.length = 0;
+    fake.answers.push('Run');
+    await checks.run(review, ['command:npm test']);
+    await until(() => fake.tasks.executed.length === 1);
+    fake.startTask(fake.tasks.executed[0], 500);
+    fake.endTask(fake.tasks.executed[0], 1);
+    await until(() => status.text === '$(error) Review · 1 check fails');
+    assert.strictEqual(status.backgroundColor.id, 'statusBarItem.errorBackground');
+    await review.addThread({}, 'Fine');
+    await review.setResolved(review.data.threads[0].id, true);
+    await until(() => status.text === '$(error) All threads resolved, but 1 check fails');
+
+    await fake.commands.executeCommand('prereview.copyReviewMarkdown');
+    assert.match(
+      fake.env.clipboard.text,
+      /\n## Checks · 1 failing · 1 reported · 2 not run\n\n- \*\*Tests\*\* `npm test` · Your run failed on this code · exit 1 · \d+ s · agent reported passed\n- \*\*API by hand\*\* · By hand · reported passed by the agent\n- \*\*E2E\*\* `npm run e2e` · Not run here\n {2}"Needs a token"\n- \*\*Checkout\*\* · Not tried\n\n## General comment/,
+    );
+    fake.dialogs.length = 0;
+    fake.answers.push(undefined);
+    await fake.commands.executeCommand('prereview.finishReview');
+    assert.match(fake.dialogs[0].detail!, /^1 check fails on the current code\. This deletes /);
+
+    // A review that isn't open has its version taken for this, with git 2.41 or later
+    if (hasAttrSource(await gitVersion())) {
+      const entry = (controller as any).reviews.entries.find((e: { filePath: string }) => e.filePath === agent);
+      await fake.commands.executeCommand('prereview.copyReviewMarkdown', entry);
+      assert.match(fake.env.clipboard.text, /\n## Checks · 1 failing\n\n- \*\*Lint\*\* `npm run lint` · Reported failed by the agent\n {2}"Unused \\\*x\\\*"\n/);
+      fake.answers.push(undefined);
+      await fake.commands.executeCommand('prereview.finishReview', entry);
+      assert.match(fake.dialogs[1].detail!, /^1 check fails on the current code\. /);
+    }
+
+    // The code changes: the run is out of date, and nothing fails
+    r.write('a.ts', 'd\n');
+    await review.refresh();
+    await until(() => status.text === '$(pass) All threads resolved');
+    assert.strictEqual(status.backgroundColor, undefined);
+    controller.dispose();
   } finally {
     for (const t of [...fake.window.terminals]) t.dispose();
     fake.workspace.workspaceFolders = undefined;

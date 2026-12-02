@@ -240,11 +240,26 @@ export function pairLabel(data: ReviewData): string {
   return `${data.base} ↔ ${data.target ?? 'working tree'}`;
 }
 
-// A review as Markdown, to keep after finishing it or paste into a pull request
-export function reviewMarkdown(data: ReviewData, lines: (thread: Thread) => Span | undefined): string {
+// A review as Markdown, to keep after finishing it or paste into a pull request, with its checks as the Checks card
+// shows them, their agent text already escaped there
+export function reviewMarkdown(
+  data: ReviewData,
+  lines: (thread: Thread) => Span | undefined,
+  checks: { summary: string; rows: { name: string; command?: string; status: string; note?: string; changed?: { label: string }[] }[] },
+): string {
   const out = [`# ${data.title || pairLabel(data)}`, ''];
   if (data.title) out.push(pairLabel(data), '');
   if (data.description) out.push(data.description, '');
+  if (checks.rows.length || data.unreadableChecks) {
+    out.push(`## Checks · ${checks.summary}`, '');
+    for (const r of checks.rows) {
+      out.push(`- **${markdownText(r.name)}**${r.command === undefined ? '' : ` ${codeSpan(r.command)}`} · ${r.status}`);
+      if (r.changed) out.push(`  ${r.changed.map((c) => codeSpan(c.label)).join(', ')}`);
+      if (r.note !== undefined) out.push(`  "${markdownText(r.note)}"`);
+    }
+    if (data.unreadableChecks) out.push(`- ${data.unreadableChecks === 1 ? '1 check' : `${data.unreadableChecks} checks`} in the review file can't be read`);
+    out.push('');
+  }
   for (const t of data.threads) {
     const span = lines(t);
     const at = span && (span.start === span.end ? `:${span.start}` : `:${span.start}-${span.end}`);
@@ -257,6 +272,18 @@ export function reviewMarkdown(data: ReviewData, lines: (thread: Thread) => Span
     for (const c of t.comments) out.push(`**${authorName(c.author)}:**`, '', c.body, '');
   }
   return out.join('\n').trimEnd() + '\n';
+}
+
+// Agent text that shows as written in Markdown, without emphasis, links or HTML
+function markdownText(text: string): string {
+  return text.replace(/[\\`*_[\]<>&~|]/g, '\\$&');
+}
+
+// Text in an inline code span, fenced with more backticks than it holds in a row, like a thread's snippet
+export function codeSpan(text: string): string {
+  const fence = '`'.repeat(Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length)) + 1);
+  const pad = text.startsWith('`') || text.endsWith('`') ? ' ' : '';
+  return `${fence}${pad}${text}${pad}${fence}`;
 }
 
 // Whether text has a character a terminal can act on, such as a carriage return, which presses Enter

@@ -4,7 +4,7 @@ import { existsSync } from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { ChangedFile, changedFiles, checkDefinitions, git as runGit, gitDirOptions, hasAttrSource, hashObjects, manifestChanges, mergeBase, revParse, show, worktrees } from './git';
-import { Check, CheckResult, ReviewData, checkKey, tildify } from './model';
+import { Check, CheckResult, ReviewData, checkKey, codeSpan, tildify } from './model';
 import { Review, checkApprovalsKey, checkReportsKey, checkRunsKey } from './review';
 import { ReviewEntry } from './reviewsView';
 
@@ -158,7 +158,7 @@ export function withRun(row: CheckRow, reported: CheckResult | undefined, run: R
         out.tone = last.outcome === 'passed' ? 'passed' : 'failing';
         const exit = last.outcome === 'failed' ? ` · exit ${last.exitCode}` : '';
         out.status = `${last.outcome === 'passed' ? 'Your run · on this code' : 'Your run failed on this code'}${exit}${duration(last.duration)}${differs}${unsaved(last)}`;
-      } else if (row.tone === 'outdated' || row.tone === 'pending') {
+      } else if (current !== undefined && (row.tone === 'outdated' || row.tone === 'pending')) {
         out.tone = 'outdated';
         out.status = `Out of date · your run ${last.outcome}`;
       }
@@ -218,6 +218,11 @@ export function checksSummary(tones: CheckTone[], unreadable: number): string {
   if (!unreadable && tones.every((t) => t === 'passed')) return 'All passed';
   const count = (tone: CheckTone) => tones.filter((t) => t === tone).length + (tone === 'pending' ? unreadable : 0);
   return SUMMARY.flatMap(([tone, label]) => (count(tone) ? [`${count(tone)} ${label}`] : [])).join(' · ');
+}
+
+// How many checks fail, for the status bar and the Finish Review dialog
+export function failingLabel(count: number): string {
+  return count === 1 ? '1 check fails' : `${count} checks fail`;
 }
 
 const ESCAPES: Record<string, string> = { '\n': '\\n', '\r': '\\r', '\t': '\\t' };
@@ -351,11 +356,7 @@ export function exitOutcome(code: number | undefined, windows: boolean): { outco
 
 // A blocking comment for the agent about your run that failed on the current code
 export function failureDraft(command: string, dir: string, exitCode: number | undefined): string {
-  const code = (text: string) => {
-    const fence = '`'.repeat(Math.max(1, ...(text.match(/`+/g) ?? []).map((run) => run.length + 1)));
-    return fence.length > 1 ? `${fence} ${text} ${fence}` : `\`${text}\``;
-  };
-  return `blocking: ${code(command)} fails on the current code. I ran it with CI=true in the root of ${code(tildify(dir))}, and it exited with code ${exitCode}. Run it, fix the failure and report the result in \`checks\`.`;
+  return `blocking: ${codeSpan(command)} fails on the current code. I ran it with CI=true in the root of ${codeSpan(tildify(dir))}, and it exited with code ${exitCode}. Run it, fix the failure and report the result in \`checks\`.`;
 }
 
 // A changed file that defines how checks run, those that decide what a command runs first, with the keys of a
@@ -581,25 +582,14 @@ export class Checks implements vscode.Disposable {
 
   async view(review: Review) {
     const current = this.current?.filePath === review.filePath ? this.current : undefined;
-    const stamps = this.stamps(review.filePath);
-    const runs = this.runs(review.filePath);
-    const checks = review.data.checks ?? [];
     const hint = this.hint(review);
-    const rows = [
-      ...checks.map((check) => ({ check, row: checkRow(check, stamps[stampKey(check)], current?.version) })),
-      ...Object.keys(runs)
-        .filter((command) => !checks.some((c) => c.command === command))
-        .map((command) => ({ check: { name: command, command, result: 'passed' } as Check, row: unreportedRow(command) })),
-    ].map(({ check, row }) => {
+    const rows = this.rows(review.filePath, review.data.checks ?? [], current?.version).map(({ check, row, run }) => {
       const command = check.command;
       if (command === undefined) return row;
-      const activity = this.activity(review.filePath, command);
-      const out = withRun(row, checks.includes(check) ? check.result : undefined, runs[command], current?.version, activity);
-      out.refusal = refusal(check, this.windows);
-      if (out.refusal) out.run = undefined;
-      const run = countedRun(runs[command], activity);
-      if (run?.outcome === 'failed' && current?.version !== undefined && run.after === current.version && review.targetDir) out.draft = failureDraft(command, review.targetDir, run.exitCode);
-      return out;
+      row.refusal = refusal(check, this.windows);
+      if (row.refusal) row.run = undefined;
+      if (run?.outcome === 'failed' && current?.version !== undefined && run.after === current.version && review.targetDir) row.draft = failureDraft(command, review.targetDir, run.exitCode);
+      return row;
     });
     const runnable = !hint && this.selected(review).length > 0;
     return {
@@ -613,6 +603,25 @@ export class Checks implements vscode.Disposable {
       runnable,
       running: this.jobs.some((j) => j.filePath === review.filePath && !j.stopped),
     };
+  }
+
+  // The card's header counts and rows of a review, open or not, for Copy as Markdown and Finish Review. A review that
+  // isn't open has its version taken here, as for stamping only with git 2.41 or later.
+  async report(root: string | undefined, filePath: string, data: ReviewData): Promise<{ summary: string; rows: CheckRow[] }> {
+    const checks = data.checks ?? [];
+    let version = this.current?.filePath === filePath ? this.current.version : undefined;
+    const git = await this.git;
+    if (this.current?.filePath !== filePath && root && (checks.length || Object.keys(this.runs(filePath)).length) && hasAttrSource(git)) {
+      version = await codeVersion(root, data, git).catch(() => undefined);
+    }
+    const rows = this.rows(filePath, checks, version).map((r) => r.row);
+    return { summary: checksSummary(rows.map((r) => r.tone), data.unreadableChecks ?? 0), rows };
+  }
+
+  // How many of the open review's checks fail on the code now
+  failing(review: Review): number {
+    const version = this.current?.filePath === review.filePath ? this.current.version : undefined;
+    return this.rows(review.filePath, review.data.checks ?? [], version).filter((r) => r.row.tone === 'failing').length;
   }
 
   // Runs the checks of these rows, or with none given, of every row whose command hasn't passed on this code, apart from
@@ -727,6 +736,24 @@ export class Checks implements vscode.Disposable {
         : `Check out ${branch} in a worktree to run its checks`;
     }
     return pathRefusal(review.targetDir, this.windows);
+  }
+
+  // A review's rows on the code of this version: the reported entries, then commands you ran that the agent no longer
+  // reports, each with the run it counts
+  private rows(filePath: string, checks: Check[], version: string | undefined): { check: Check; row: CheckRow; run?: Run }[] {
+    const stamps = this.stamps(filePath);
+    const runs = this.runs(filePath);
+    return [
+      ...checks.map((check) => ({ check, row: checkRow(check, stamps[stampKey(check)], version) })),
+      ...Object.keys(runs)
+        .filter((command) => !checks.some((c) => c.command === command))
+        .map((command) => ({ check: { name: command, command, result: 'passed' } as Check, row: unreportedRow(command) })),
+    ].map(({ check, row }) => {
+      const command = check.command;
+      if (command === undefined) return { check, row };
+      const activity = this.activity(filePath, command);
+      return { check, row: withRun(row, checks.includes(check) ? check.result : undefined, runs[command], version, activity), run: countedRun(runs[command], activity) };
+    });
   }
 
   // The review's commands, reported or only run by you, that Prereview would run

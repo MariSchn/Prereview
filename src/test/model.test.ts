@@ -303,7 +303,7 @@ test('reviewMarkdown writes a review out with the lines its threads are on', () 
     }),
   );
   assert.strictEqual(
-    reviewMarkdown(data, (t) => (t.id === 'a' ? { start: 5, end: 6 } : undefined)),
+    reviewMarkdown(data, (t) => (t.id === 'a' ? { start: 5, end: 6 } : undefined), { summary: 'Nothing reported yet', rows: [] }),
     [
       '# Add caching',
       '',
@@ -337,6 +337,40 @@ test('reviewMarkdown writes a review out with the lines its threads are on', () 
       '',
     ].join('\n'),
   );
+});
+
+test('reviewMarkdown lists the checks as the Checks card shows them, their agent text shown as written', () => {
+  const data = parseReview(JSON.stringify({ title: 'T', base: 'main', target: null, threads: [], checks: [{ name: 'Tests', result: 'passed' }, { result: 'passed' }] }));
+  const rows = [
+    { name: 'Tests', command: 'npm test', status: 'Your run failed on this code · exit 1 · agent reported passed', note: '212 tests' },
+    { name: 'E2E', command: 'npm run e2e', status: 'Not run here', note: 'Needs a *token* <b>[x](y)</b> \\n' },
+    { name: '**Big** [win](https://x)', status: 'Not tried' },
+    { name: 'Tick', command: 'echo `a``b`', status: 'Pending' },
+    { name: 'Snap', command: 'npm run snap', status: 'Files changed during the run', changed: [{ label: 'a.snap' }, { label: 'b`.snap' }] },
+  ];
+  assert.strictEqual(
+    reviewMarkdown(data, () => undefined, { summary: '1 failing · 1 not run · 3 other', rows }),
+    [
+      '# T',
+      '',
+      'main ↔ working tree',
+      '',
+      '## Checks · 1 failing · 1 not run · 3 other',
+      '',
+      '- **Tests** `npm test` · Your run failed on this code · exit 1 · agent reported passed',
+      '  "212 tests"',
+      '- **E2E** `npm run e2e` · Not run here',
+      '  "Needs a \\*token\\* \\<b\\>\\[x\\](y)\\</b\\> \\\\n"',
+      '- **\\*\\*Big\\*\\* \\[win\\](https://x)** · Not tried',
+      '- **Tick** ``` echo `a``b` ``` · Pending',
+      '- **Snap** `npm run snap` · Files changed during the run',
+      '  `a.snap`, ``b`.snap``',
+      "- 1 check in the review file can't be read",
+      '',
+    ].join('\n'),
+  );
+  // Without rows or unreadable entries there is no Checks section
+  assert.doesNotMatch(reviewMarkdown({ ...data, unreadableChecks: 0 }, () => undefined, { summary: 'Nothing reported yet', rows: [] }), /Checks/);
 });
 
 test('commentKind reads a nit:, question: or blocking: prefix', () => {

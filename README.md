@@ -65,7 +65,7 @@ Prereview needs VS Code 1.99 or later and a local git repository. It is not publ
 5. Click **Copy prompt for agent** and paste it into Claude Code, Codex, Cursor, or whichever agent made the change, or use **Send to Agent Terminal** to paste it into the terminal the agent runs in. The prompt is the review file's path with an instruction to address it; change it with the `prereview.agentPrompt` setting. The review file tells the agent how to reply.
 
    Replies show up on their own and are marked **New** until you look at the thread. File mentions like `src/cart.ts:27` in them open the diff. The badge on the Prereview icon counts threads waiting on you. **Open Changes Since Hand-Off** shows what the agent changed since you sent the review, and the history button on a thread shows what changed since your last comment in it.
-6. **Finish review** deletes the review and its comments. To keep them, copy the review as Markdown first, from the same dialog or with **Copy Review as Markdown**.
+6. **Finish review** deletes the review and its comments. To keep them, copy the review as Markdown first, from the same dialog or with **Copy Review as Markdown**. The Markdown lists the checks as the Checks card shows them, those not run here and those to try by hand included, ready for the pull request's description. The dialog and the status bar say when a check fails on the current code (for a review that isn't open, only with git 2.41 or later, which Prereview needs to work out its code version safely).
 
 You can keep several reviews at once, one per agent or branch. **Reviews** lists them with whose turn it is. Click one to switch.
 

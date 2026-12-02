@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { Checks } from './checks';
+import { CheckRow, Checks, failingLabel } from './checks';
 import { CommentsController, ReviewComment, WalkthroughNotes } from './comments';
 import { TreeNode, flatten } from './fileTree';
 import { FileItem, FilesView } from './filesView';
@@ -81,7 +81,10 @@ export class Controller implements vscode.Disposable {
       }),
       this.reviews.onDidRead(() => void this.checks.read(this.reviews.root, this.reviews.entries, this.review)),
       this.checks,
-      this.checks.onDidChange(() => void this.overview.update()),
+      this.checks.onDidChange(() => {
+        void this.overview.update();
+        this.updateStatus();
+      }),
       this.comments,
       this.notes,
       this.tree,
@@ -227,11 +230,6 @@ export class Controller implements vscode.Disposable {
           : review.files.length
             ? `${viewed} of ${review.files.length} files viewed${updated ? ` · ${updated} changed since viewed` : ''}${progress}`
             : undefined;
-      this.statusItem.text = review.fileError ? '$(warning) Review file has an error' : statusText(next);
-      this.statusItem.tooltip = review.fileError
-        ? `Prereview: ${path.basename(review.filePath)} ${describeFileError(review.fileError)}`
-        : `Prereview: ${review.title}`;
-      this.statusItem.show();
       if (change.external && this.counts.awaitingAgent > 0 && next.awaitingAgent === 0 && next.awaitingYou > 0 && !this.overview.visible) {
         vscode.window.showInformationMessage('The agent replied to all open threads.', 'Open Overview').then((choice) => {
           if (choice) this.overview.show();
@@ -241,8 +239,8 @@ export class Controller implements vscode.Disposable {
     } else {
       this.tree.description = undefined;
       this.tree.message = undefined;
-      this.statusItem.hide();
     }
+    this.updateStatus();
     this.counts = next;
     this.updateViewedContext();
     this.updateActiveFile();
@@ -258,6 +256,19 @@ export class Controller implements vscode.Disposable {
     setContext('prereview.canUndo', !!review?.canUndo);
     setContext('prereview.walkthrough', review && walkthroughState(review.data));
     setContext('prereview.hasWalkthrough', !!review && steps(review.data).length > 0);
+  }
+
+  // Whose turn it is, and the checks that fail on the code now, in the status bar
+  private updateStatus(): void {
+    const review = this.review;
+    if (!review) return this.statusItem.hide();
+    const failing = review.fileError ? 0 : this.checks.failing(review);
+    this.statusItem.text = review.fileError ? '$(warning) Review file has an error' : statusText(countStatuses(review.data.threads), failing);
+    this.statusItem.tooltip = review.fileError
+      ? `Prereview: ${path.basename(review.filePath)} ${describeFileError(review.fileError)}`
+      : `Prereview: ${review.title}`;
+    this.statusItem.backgroundColor = failing ? new vscode.ThemeColor('statusBarItem.errorBackground') : undefined;
+    this.statusItem.show();
   }
 
   // Tells about a walkthrough that arrived while the overview is hidden, once per review. Agents may write it in several
@@ -572,15 +583,23 @@ export class Controller implements vscode.Disposable {
     this.files.refresh();
   }
 
-  private markdown(entry?: ReviewEntry): string | undefined {
+  // The active review, or the given one, as Markdown, with its checks as the Checks card shows them
+  private async markdown(entry?: ReviewEntry): Promise<{ text: string; checks: CheckRow[] } | undefined> {
     const review = entry && entry.filePath !== this.review?.filePath ? undefined : this.review;
     // A file that can't be read has no comments to copy, unless it is the active review, which keeps the last ones read
     const data = review?.data ?? (entry?.error ? undefined : entry?.data);
     if (!data) return undefined;
-    return reviewMarkdown(data, (t) => {
-      const pos = review?.position(t) ?? (t.startLine === undefined ? undefined : { start: t.startLine, end: t.endLine ?? t.startLine });
-      return pos && { start: pos.start, end: pos.end };
-    });
+    const root = review?.root ?? (this.reviews.root && entry?.submodule ? path.join(this.reviews.root, entry.submodule) : this.reviews.root);
+    const checks = await this.checks.report(root, review?.filePath ?? entry!.filePath, data);
+    const text = reviewMarkdown(
+      data,
+      (t) => {
+        const pos = review?.position(t) ?? (t.startLine === undefined ? undefined : { start: t.startLine, end: t.endLine ?? t.startLine });
+        return pos && { start: pos.start, end: pos.end };
+      },
+      checks,
+    );
+    return { text, checks: checks.rows };
   }
 
   private fileAt(uri?: vscode.Uri): ChangedFile | undefined {
@@ -656,12 +675,12 @@ export class Controller implements vscode.Disposable {
         if (uris) return vscode.commands.executeCommand('vscode.diff', ...uris, title, { viewColumn: options?.beside ? vscode.ViewColumn.Beside : undefined });
       }),
       command('prereview.copyReviewMarkdown', async (entry?: ReviewEntry) => {
-        const text = this.markdown(entry);
-        if (!text) {
+        const markdown = await this.markdown(entry);
+        if (!markdown) {
           if (entry?.error) vscode.window.showErrorMessage(`Prereview: ${unlinked(`${path.basename(entry.filePath)} ${describeFileError(entry.error)}`)}, so its comments can't be copied.`);
           return;
         }
-        await vscode.env.clipboard.writeText(text);
+        await vscode.env.clipboard.writeText(markdown.text);
         vscode.window.showInformationMessage('Review copied as Markdown.');
       }),
       command('prereview.openAllSinceViewed', () => {
@@ -791,15 +810,20 @@ export class Controller implements vscode.Disposable {
         const filePath = entry?.filePath ?? this.review?.filePath;
         if (!filePath) return;
         const title = entry ? entryLabel(entry) : this.review!.title;
-        const copy = this.markdown(entry) ? 'Copy as Markdown and Finish' : undefined;
+        const markdown = await this.markdown(entry);
+        const copy = markdown ? 'Copy as Markdown and Finish' : undefined;
+        const failing = markdown?.checks.filter((r) => r.tone === 'failing').length;
         const choice = await vscode.window.showWarningMessage(
           `Finish the review of ${title}?`,
-          { modal: true, detail: `This deletes ${path.basename(filePath)} and all its comments.${copy ? ' To keep them, copy them as Markdown first.' : ''}` },
+          {
+            modal: true,
+            detail: `${failing ? `${failingLabel(failing)} on the current code. ` : ''}This deletes ${path.basename(filePath)} and all its comments.${copy ? ' To keep them, copy them as Markdown first.' : ''}`,
+          },
           'Finish Review',
           ...(copy ? [copy] : []),
         );
         if (!choice) return;
-        if (choice === copy) await vscode.env.clipboard.writeText(this.markdown(entry) ?? '');
+        if (choice === copy) await vscode.env.clipboard.writeText((await this.markdown(entry))?.text ?? markdown!.text);
         await this.checks.finish(filePath);
         if (filePath === this.review?.filePath) this.setReview(undefined);
         await deleteReview(filePath, this.context.workspaceState);
@@ -821,11 +845,15 @@ export class Controller implements vscode.Disposable {
   }
 }
 
-function statusText(counts: Record<ThreadStatus, number>): string {
-  if (counts.awaitingYou) return `$(comment-unresolved) ${counts.awaitingYou} awaiting you`;
-  if (counts.awaitingAgent) return `$(comment-discussion) ${counts.awaitingAgent} awaiting agent`;
-  if (counts.resolved) return '$(pass) All threads resolved';
-  return '$(comment-discussion) Review';
+function statusText(counts: Record<ThreadStatus, number>, failing: number): string {
+  const [icon, text, but = ' · '] = counts.awaitingYou
+    ? ['comment-unresolved', `${counts.awaitingYou} awaiting you`]
+    : counts.awaitingAgent
+      ? ['comment-discussion', `${counts.awaitingAgent} awaiting agent`]
+      : counts.resolved
+        ? ['pass', 'All threads resolved', ', but ']
+        : ['comment-discussion', 'Review'];
+  return failing ? `$(error) ${text}${but}${failingLabel(failing)}` : `$(${icon}) ${text}`;
 }
 
 // Where to start in a step: its first stop not visited, or its first
