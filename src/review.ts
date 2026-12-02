@@ -1143,7 +1143,7 @@ export class Review implements vscode.Disposable {
       else if (!this.targetDir && f.blob) blobs.set(f.path, f.blob);
     }
     this.blobs = blobs;
-    await this.loadHunks(walkthrough);
+    if (!this.disposed) await this.loadHunks(walkthrough);
   }
 
   // Works out the hunks while the walkthrough has steps, with the lines of those mechanical steps claim and the renames
@@ -1167,10 +1167,13 @@ export class Review implements vscode.Disposable {
         // With renames, the lines of every file, to find what else binds a new name
         const keep = needs.renames.length ? this.files.map((f) => f.path) : needs.files;
         hunks = await changedHunks(this.root, this.baseSha, target, this.files, new Set(keep));
+        // A review closed meanwhile asks git nothing more
+        if (this.disposed) return;
         const renamable = await checkableRenames(this.root, this.baseSha, target, needs.renames, hunks);
         const [asValue, reflected] = needs.renames.length
           ? await Promise.all([valueRenames(this.root, this.baseSha, needs.renames), reflection(this.root, this.baseSha, target)])
           : [new Set<string>(), new Set<string>()];
+        if (this.disposed) return;
         const texts = await this.mechanicalTexts(needs.files);
         checking = { renamable, texts, asValue, reflection: reflected };
       } catch (e) {
@@ -1302,6 +1305,11 @@ export class Review implements vscode.Disposable {
     if (!this.targetDir) return false;
     const uri = vscode.Uri.file(path.join(this.targetDir, file)).toString();
     return vscode.workspace.textDocuments.some((d) => d.isDirty && d.uri.toString() === uri);
+  }
+
+  // Resolves once the work queued so far is done, such as a refresh still asking git after the review was closed
+  idle(): Promise<void> {
+    return this.queue.then(() => undefined);
   }
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {

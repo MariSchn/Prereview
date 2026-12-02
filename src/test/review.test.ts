@@ -88,6 +88,7 @@ test('a reply keeps everything in the review file, including what Prereview does
     assert.deepStrictEqual([after.threads[2].file, after.threads[2].startLine], ['a.ts', 2]);
     assert.deepStrictEqual(after.threads[3], { id: 't4', comments: [{ author: 'agent' }] });
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -113,6 +114,7 @@ test('only the old and new version of a changed file take comments', async () =>
     assert.strictEqual(review.commentLocation(snapshot), undefined);
     assert.strictEqual(review.fileOf(snapshot)?.path, 'a.ts');
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -131,6 +133,7 @@ test('a thread follows its line when lines above it are deleted, and the new lin
     await review.syncLines();
     assert.deepStrictEqual([onDisk(review).threads[0].startLine, onDisk(review).threads[0].endLine], [2, 2]);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -151,6 +154,7 @@ test('a thread on a closing brace stays on its own brace when another one is add
     await review.refresh();
     assert.deepStrictEqual(review.position(review.data.threads[0]), { start: 7, end: 7, outdated: true });
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -170,6 +174,7 @@ test('a thread moves while its file is edited, before it is saved', async () => 
     assert.deepStrictEqual(review.position(review.data.threads[0]), { start: 2, end: 2, outdated: false });
     fake.workspace.textDocuments.splice(fake.workspace.textDocuments.indexOf(doc), 1);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -196,6 +201,7 @@ test('a review file that is not valid JSON keeps the review open on what was las
     await review.refresh();
     assert.strictEqual(review.fileError, undefined);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -217,6 +223,7 @@ test('only your own comments can be edited, and not to nothing', async () => {
     await review.editComment(t.id, t.comments[0].id, 'mine, edited');
     assert.deepStrictEqual(review.data.threads[0].comments.map((c) => c.body), ['mine, edited', 'theirs']);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -237,6 +244,7 @@ test('a thread past the end of its file shows on the last line, outdated, and ge
     await review.reply('far', 'where?');
     assert.strictEqual(onDisk(review).threads.find((t: any) => t.id === 'far').snippet, undefined);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -259,6 +267,7 @@ test('lines in a file with unsaved edits are not written to the review file', as
     assert.strictEqual(onDisk(review).threads[0].startLine, 5);
     fake.workspace.textDocuments.splice(fake.workspace.textDocuments.indexOf(doc), 1);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -295,6 +304,7 @@ test('steady file activity delays a refresh only for so long', async () => {
     }
     assert.ok(runs() >= 1, `refreshed ${runs()} times`);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -328,6 +338,7 @@ test('ignored files never refresh, and code changed in the background waits for 
     // Windows can't remove the folder while that refresh still runs git in it
     await review.refresh();
     review.dispose();
+    await review.idle();
   } finally {
     fake.setFocused(true);
     r.cleanup();
@@ -346,6 +357,7 @@ test("the extension's own write does not redraw the views a second time", async 
     await sleep(600);
     assert.strictEqual(changes, 1);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -378,6 +390,7 @@ test('a reply waits for at most the refresh that is running, however busy the fi
     await stream;
     assert.ok(waited < 2 * refresh, `the reply waited ${waited} ms, and one refresh takes ${refresh} ms`);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -411,6 +424,7 @@ test('a file git ignored is refreshed once it is added anyway, and a reply is re
     await sleep(600);
     assert.strictEqual(review.data.threads[0].comments.length, 2);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -462,6 +476,7 @@ test('a viewed file is unticked when it changes, and the snapshot shows what it 
     await review.setViewed([file('a.ts')], false);
     assert.deepStrictEqual([review.viewState(file('a.ts')), review.sinceViewedUris(file('a.ts'))], ['unviewed', undefined]);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -502,6 +517,7 @@ test('undo takes back resolves and viewed ticks, last first, and a file changed 
     await review.undo();
     assert.strictEqual(review.viewState(a()), 'viewed');
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -671,6 +687,7 @@ test('a suggestion is applied to the lines its thread is on, and the thread is r
     assert.deepStrictEqual([review.data.threads[0].resolved, review.data.threads[0].comments[1].body], [true, 'Applied the suggestion.']);
     fake.workspace.textDocuments.length = 0;
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -703,6 +720,7 @@ test('what changed since a comment and since the hand-off is kept, and lock file
     const text = (uri: unknown) => contentProvider.provideTextDocumentContent(uri as any);
     assert.deepStrictEqual([await text(was), await text(now)], [lines('one', 'two'), lines('one')]);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -722,6 +740,7 @@ test("a review agent gets this version's instructions and where threads are now,
     const after = onDisk(review);
     assert.deepStrictEqual([after.agentInstructions, after.threads[0].startLine, review.handedOff], [AGENT_INSTRUCTIONS, 5, undefined]);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -751,6 +770,7 @@ test('a hand-off writes a file with out-of-date instructions or missing step ids
     await review.handOff();
     assert.strictEqual(fs.readFileSync(review.filePath, 'utf8'), broken);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -836,6 +856,7 @@ test('a walkthrough written into the file alone gets its hunks, and the views he
     assert.deepStrictEqual(covered.uncovered.map((u) => [u.file.path, u.hunks.map((h) => h.start)]), [['a.ts', [25]]]);
     assert.strictEqual(withHunks, 1);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -866,6 +887,7 @@ test('while git works the hunks out again, the views keep the last ones and hear
     assert.notStrictEqual(review.hunks, before);
     assert.strictEqual(seen.at(-1), review.hunks);
     review.dispose();
+    await review.idle();
   } finally {
     (gitModule as any).changedHunks = original;
     r.cleanup();
@@ -892,6 +914,7 @@ test('a mechanical step written into the file is checked, naming another file or
     agentWrites(review, (data) => (data.walkthrough.steps[0].renames = { formatPrice: 'other' }));
     await until(() => review.coverage()?.checked.get('a.ts') === "can't tell");
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -916,6 +939,7 @@ test('a file whose changes look mechanical stays in the tree, outside the group 
       ['a.ts', ['Generated and lock files', ['yarn.lock']]],
     );
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -931,6 +955,7 @@ test('a file whose text on disk differs from what git stored, as with ident from
     await until(() => !!review.coverage()?.checked.size);
     assert.deepStrictEqual([...review.coverage()!.checked], [['a.js', "can't tell"]]);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -956,6 +981,7 @@ test('a file written while git works out its hunks is not read', async () => {
     // b.ts can't be told either, as the declaration in a.ts isn't read
     assert.deepStrictEqual([...review.coverage()!.checked], [['a.ts', "can't tell"], ['b.ts', "can't tell"]]);
     review.dispose();
+    await review.idle();
   } finally {
     (gitModule as any).changedHunks = original;
     r.cleanup();
@@ -975,6 +1001,7 @@ test('a change of mode alone works the hunks out again', { skip: process.platfor
     assert.notStrictEqual(review.hunks, before);
     assert.strictEqual(review.files[0].mode, '100755');
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -1084,6 +1111,7 @@ test('an insertion above an entry keeps it on its code and keeps its mark, also 
     assert.deepStrictEqual([entry().startLine, entry().endLine, entry().written], [12, 14, undefined]);
     assert.deepStrictEqual(state(), ['reviewed', undefined]);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -1118,6 +1146,7 @@ test('an entry in a file the change leaves as it is follows its code and is flag
     await review.handOff();
     assert.deepStrictEqual(state(), [7, 10, { kind: 'stale', files: ['util.ts'] }, 'changed']);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -1168,6 +1197,7 @@ test('an entry and its mark followed over rounds that together change more lines
     const [marked] = review.sinceReviewedUris(steps(review.data)[0], review.files[0]);
     assert.strictEqual(await contentProvider.provideTextDocumentContent(marked as any), described);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -1229,6 +1259,7 @@ test('an entry added in front of a marked step leaves its other entries checked 
     const step = steps(review.data)[0];
     assert.deepStrictEqual([review.stepState(step), review.sinceReviewed(step).map((f) => f.path)], ['changed', ['c.ts', 'a.ts']]);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -1281,6 +1312,7 @@ test('a scripted round 2 flags the one step whose code changed, lists the new fi
     await review.handOff();
     assert.strictEqual(review.stepChange(steps(review.data)[0]), undefined);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -1293,6 +1325,7 @@ test('a review without a walkthrough has no steps to count', async () => {
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
     assert.deepStrictEqual(review.progress(), { reviewed: 0, total: 0 });
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -1307,6 +1340,7 @@ test('a comment on a step is a thread about it, without a file', async () => {
     const [thread] = onDisk(review).threads;
     assert.deepStrictEqual([thread.step, thread.file, review.data.threads[0].step], ['cart', undefined, 'cart']);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -1369,6 +1403,7 @@ test('marking a step reviewed ticks the files it completes, undo takes both back
     await Promise.all([review.setStepReviewed(step('a'), true), review.setStepReviewed(step('b'), true)]);
     assert.deepStrictEqual([review.stepState(step('a')), review.stepState(step('b'))], ['reviewed', 'reviewed']);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -1401,6 +1436,7 @@ test('a change no step claims stays visited while it only moves, and comes back 
     await review.refresh();
     assert.deepStrictEqual(await visited(), [[1, false], [11, false]]);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
