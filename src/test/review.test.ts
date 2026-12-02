@@ -9,7 +9,8 @@ import { flatten } from '../fileTree';
 import { FilesView } from '../filesView';
 import * as gitModule from '../git';
 import { git, repoRoot } from '../git';
-import { AGENT_INSTRUCTIONS, REVIEWER, WALKTHROUGH_AGENT_INSTRUCTIONS } from '../model';
+import { AGENT_INSTRUCTIONS, PLAN_AGENT_INSTRUCTIONS, PLAN_APPROVED, PLAN_REOPENED, PLAN_REQUEST, REVIEWER, WALKTHROUGH_AGENT_INSTRUCTIONS } from '../model';
+import { planHash } from '../plan';
 import { Review, contentProvider, createReview, deleteReview } from '../review';
 import { ReviewsView, allReviews, listReviews, reviewRoot } from '../reviewsView';
 import { steps, stopKeys } from '../walkthrough';
@@ -850,6 +851,175 @@ test('asking for a walkthrough adds the empty one and its instructions, notes no
   }
 });
 
+test('asking for a plan makes the review a draft plan with its instructions, notes no hand-off, and is offered only until the plan is written', async () => {
+  const r = await repo({ 'a.ts': lines('old') });
+  try {
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    assert.strictEqual(review.planPhase, undefined);
+    assert.match(review.planPrompt(), /^Before you change any code, write your plan into the code review in .*main\.\.\.worktree\.json, /);
+    await review.handOffForPlan();
+    const written = onDisk(review);
+    assert.deepStrictEqual([written.plan, written.walkthrough, written.agentInstructions, review.handedOff, review.planPhase], ['draft', { steps: [] }, PLAN_AGENT_INSTRUCTIONS, undefined, 'draft']);
+    assert.throws(() => review.walkthroughPrompt(), /starts from the agent's plan/);
+    await assert.rejects(review.approvePlan(), /no steps/);
+    agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'a', title: 'A', code: ['a.ts:1'] }] }));
+    await until(() => review.data.walkthrough !== undefined && review.data.walkthrough !== 'unreadable' && review.data.walkthrough.steps.length > 0);
+    assert.throws(() => review.planPrompt(), /already has a plan/);
+    // A draft has no code to tour or to have a review agent review
+    assert.deepStrictEqual(await review.tourSteps(), []);
+    assert.throws(() => review.reviewAgentPrompt(), /still a draft/);
+    review.dispose();
+    await review.idle();
+    const unsafe = await Review.open(r.root, 'main', 'x$(touch pwned)', new fake.Memento());
+    assert.throws(() => unsafe.planPrompt(), /branch names/);
+    unsafe.dispose();
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('approving the plan keeps what its steps say and the files you viewed, and asks for the build in the thread the plan was asked in', async () => {
+  const r = await repo({ 'a.ts': lines('old') });
+  try {
+    // Tests the reviewer asked for first, and code the agent wrote early
+    r.write('a.test.ts', lines('test'));
+    r.write('b.ts', lines('early'));
+    const state = new fake.Memento();
+    const review = await Review.open(r.root, 'main', null, state);
+    await review.handOffForPlan();
+    const [asked] = review.data.threads;
+    assert.deepStrictEqual([asked.file, asked.comments.map((c) => [c.author, c.body])], [undefined, [[REVIEWER, PLAN_REQUEST]]]);
+    // Asking again while that thread is open adds no other
+    await review.handOffForPlan();
+    assert.strictEqual(review.data.threads.length, 1);
+    agentWrites(review, (data) => {
+      data.walkthrough = { steps: [{ id: 'cart', title: 'Cart', body: 'B', attention: 'Rounding?', code: ['a.ts:1'] }, { body: 'No title' }] };
+      data.threads[0].comments.push({ author: 'agent', body: 'The plan is ready.' });
+    });
+    await until(() => steps(review.data).length === 2);
+    await review.setViewed(review.files.filter((f) => f.path === 'a.test.ts'), true);
+    await assert.rejects(review.approvePlan('not the plan on screen'), /changed the plan since/);
+    await review.approvePlan(planHash(steps(review.data)));
+    const approval = review.approval!;
+    assert.deepStrictEqual(
+      approval.steps.map((s) => [s.id, s.title, s.body, s.attention]),
+      [
+        ['cart', 'Cart', 'B', 'Rounding?'],
+        [steps(review.data)[1].id, '', 'No title', undefined],
+      ],
+    );
+    assert.deepStrictEqual([Object.keys(approval.blobs).sort(), approval.viewed], [['a.test.ts', 'b.ts'], ['a.test.ts']]);
+    assert.match(approval.blobs['a.test.ts'], /^[0-9a-f]{40}$/);
+    assert.deepStrictEqual([onDisk(review).plan, review.planPhase, state.get(`prereview.plan:${review.filePath}`)], ['approved', 'approved', { thread: asked.id, approval }]);
+    assert.deepStrictEqual(
+      onDisk(review).threads[0].comments.map((c: any) => c.body),
+      [PLAN_REQUEST, 'The plan is ready.', PLAN_APPROVED],
+    );
+    // The round that builds the plan changes the code under its steps, which flags none of them
+    await review.handOff();
+    r.write('a.ts', lines('new'));
+    agentWrites(review, (data) => (data.walkthrough.steps[0].code = ['a.ts:1-1']));
+    await until(() => steps(review.data)[0].code[0].endLine === 1);
+    await review.refresh();
+    assert.strictEqual(review.stepChange(steps(review.data)[0]), undefined);
+    // After the next hand-off, a step is flagged again when code under it changes
+    await review.handOff();
+    r.write('a.ts', lines('newer'));
+    await review.refresh();
+    assert.strictEqual(review.stepChange(steps(review.data)[0])?.kind, 'stale');
+    // An agent that drops `plan` gets it back at the hand-off
+    agentWrites(review, (data) => delete data.plan);
+    await until(() => review.data.plan === undefined);
+    assert.strictEqual(review.planPhase, 'approved');
+    await review.handOff();
+    assert.strictEqual(onDisk(review).plan, 'approved');
+    review.dispose();
+    await review.idle();
+    // In another window, without the record, the plan is approved as the file says, with nothing to compare with, and
+    // a hand-off there leaves it so
+    const elsewhere = await Review.load(review.filePath, new fake.Memento(), r.root);
+    assert.deepStrictEqual([elsewhere.planPhase, elsewhere.approval], ['approved', undefined]);
+    await elsewhere.handOff();
+    assert.strictEqual(onDisk(elsewhere).plan, 'approved');
+    elsewhere.dispose();
+    await elsewhere.idle();
+    // Reopening makes it a draft and forgets the approval
+    const again = await Review.load(review.filePath, state, r.root);
+    await again.reopenPlan();
+    assert.deepStrictEqual([onDisk(again).plan, again.planPhase, again.approval, state.get(`prereview.plan:${review.filePath}`)], ['draft', 'draft', undefined, { thread: asked.id }]);
+    again.dispose();
+    await again.idle();
+  } finally {
+    r.cleanup();
+  }
+});
+
+test("an approval is of the plan in the file and happens once, reopening takes it back or tells the agent, and an approval since in another window ends this window's", async () => {
+  const r = await repo({ 'a.ts': lines('old') });
+  try {
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    await review.handOffForPlan();
+    agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 's', title: 'Version 1' }] }));
+    await until(() => steps(review.data).length === 1);
+    const shown = planHash(steps(review.data));
+    // The agent rewrites the step just before the click, before Prereview reads the file again
+    const before = onDisk(review);
+    fs.writeFileSync(review.filePath, JSON.stringify({ ...before, walkthrough: { steps: [{ id: 's', title: 'Version 2' }] } }));
+    await assert.rejects(review.approvePlan(shown), /changed the plan since/);
+    assert.deepStrictEqual([onDisk(review).plan, review.approval], ['draft', undefined]);
+    fs.writeFileSync(review.filePath, JSON.stringify(before));
+    // A double click approves once
+    await Promise.all([review.approvePlan(shown), review.approvePlan(shown)]);
+    const approvals = () => onDisk(review).threads.flatMap((t: any) => t.comments).filter((c: any) => c.body === PLAN_APPROVED).length;
+    assert.deepStrictEqual([approvals(), !!review.approval], [1, true]);
+    // Reopened before the agent answers, the approval is taken back
+    await review.reopenPlan();
+    assert.deepStrictEqual([approvals(), onDisk(review).plan], [0, 'draft']);
+    // Once the agent answered it, reopening tells the agent instead
+    await review.approvePlan();
+    agentWrites(review, (data) => data.threads[0].comments.push({ author: 'agent', body: 'Building.' }));
+    await until(() => review.data.threads[0].comments.length === 3);
+    await review.reopenPlan();
+    assert.deepStrictEqual(onDisk(review).threads[0].comments.map((c: any) => c.body).slice(-2), ['Building.', PLAN_REOPENED]);
+    // Reopened and approved again in another window, the plan is no longer the one this window approved
+    await review.approvePlan();
+    assert.ok(review.approval);
+    const other = await Review.load(review.filePath, new fake.Memento(), r.root);
+    await other.reopenPlan();
+    await other.approvePlan();
+    other.dispose();
+    await other.idle();
+    await review.refresh();
+    assert.deepStrictEqual([review.planPhase, review.approval], ['approved', undefined]);
+    review.dispose();
+    await review.idle();
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('the round that builds the plan is told from the file, so a window that did not approve it flags no step for being built either', async () => {
+  const r = await repo({ 'a.ts': lines('old') });
+  try {
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    await review.handOffForPlan();
+    agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 's', title: 'S', code: ['a.ts:1'] }] }));
+    await until(() => steps(review.data).length === 1);
+    await review.approvePlan();
+    review.dispose();
+    await review.idle();
+    const other = await Review.load(review.filePath, new fake.Memento(), r.root);
+    await other.handOff();
+    r.write('a.ts', lines('new'));
+    await other.refresh();
+    assert.strictEqual(other.stepChange(steps(other.data)[0]), undefined);
+    other.dispose();
+    await other.idle();
+  } finally {
+    r.cleanup();
+  }
+});
+
 test("Finish, and a new review at the path of one that ended without it, clear what was kept of the old review", async () => {
   const r = await repo({ 'a.ts': lines('old') });
   try {
@@ -858,7 +1028,7 @@ test("Finish, and a new review at the path of one that ended without it, clear w
     const review = await Review.open(r.root, 'main', null, state);
     await review.setViewed(review.files, true);
     await review.handOff();
-    for (const key of ['steps', 'tour', 'checkReports', 'checkRuns', 'checkApprovals']) await state.update(`prereview.${key}:${review.filePath}`, { x: 'v' });
+    for (const key of ['steps', 'tour', 'checkReports', 'checkRuns', 'checkApprovals', 'plan']) await state.update(`prereview.${key}:${review.filePath}`, { x: 'v' });
     // A review file that vanishes, as when an agent writes it anew, keeps them
     const text = fs.readFileSync(review.filePath, 'utf8');
     fs.rmSync(review.filePath);

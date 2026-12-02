@@ -19,8 +19,8 @@ const HIDE_VIEWED_KEY = 'prereview.hideViewed';
 const GROUPING_KEY = 'prereview.grouping';
 const NOTES_HIDDEN_KEY = 'prereview.notesHidden';
 
-// Which prompt to give an agent: the agent's, the review agent's, or the one asking the agent for a walkthrough
-type Prompt = 'agent' | 'reviewAgent' | 'walkthrough';
+// Which prompt to give an agent: the agent's, the review agent's, or the one asking the agent for a walkthrough or a plan
+type Prompt = 'agent' | 'reviewAgent' | 'walkthrough' | 'plan';
 
 
 // The active review and everything that shows it: the trees, comment threads, overview and status bar
@@ -258,6 +258,7 @@ export class Controller implements vscode.Disposable {
     void this.setContext('prereview.changedSinceHandoff', !!review?.changedSinceHandoff().length);
     void this.setContext('prereview.canUndo', !!review?.canUndo);
     void this.setContext('prereview.walkthrough', review && walkthroughState(review.data));
+    void this.setContext('prereview.plan', review?.planPhase ?? 'none');
     void this.setContext('prereview.hasWalkthrough', !!review && steps(review.data).length > 0);
   }
 
@@ -296,7 +297,8 @@ export class Controller implements vscode.Disposable {
       if (review !== this.review || !now || this.announced.has(review.filePath)) return;
       this.announced.add(review.filePath);
       if (this.overview.visible) return;
-      vscode.window.showInformationMessage(`The agent wrote a walkthrough (${now} step${now === 1 ? '' : 's'}).`, 'Open Overview').then((choice) => {
+      const what = review.planPhase ? 'plan' : 'walkthrough';
+      vscode.window.showInformationMessage(`The agent wrote a ${what} (${now} step${now === 1 ? '' : 's'}).`, 'Open Overview').then((choice) => {
         if (choice) this.overview.show();
       });
     }, 3000);
@@ -361,11 +363,23 @@ export class Controller implements vscode.Disposable {
         ? terminals[0]
         : (await vscode.window.showQuickPick(terminals.map((t) => ({ label: t.name, terminal: t })), { placeHolder: `The terminal your ${agent} runs in` }))?.terminal;
     if (!terminal) return;
-    const text = reviewAgent ? review.reviewAgentPrompt() : prompt === 'walkthrough' ? review.walkthroughPrompt() : review.prompt();
+    const text = reviewAgent
+      ? review.reviewAgentPrompt()
+      : prompt === 'walkthrough'
+        ? review.walkthroughPrompt()
+        : prompt === 'plan'
+          ? review.planPrompt()
+          : review.prompt();
     if (hasControlCharacter(text)) throw new Error('The prompt contains a control character, which the terminal would act on. Copy the prompt instead.');
     void this.context.workspaceState.update(key, terminal.name);
     if (!reviewAgent) await this.stopChecks(review.filePath);
-    await (reviewAgent ? review.handOffToReviewAgent() : prompt === 'walkthrough' ? review.handOffForWalkthrough() : review.handOff());
+    await (reviewAgent
+      ? review.handOffToReviewAgent()
+      : prompt === 'walkthrough'
+        ? review.handOffForWalkthrough()
+        : prompt === 'plan'
+          ? review.handOffForPlan()
+          : review.handOff());
     terminal.show();
     terminal.sendText(text, false);
   }
@@ -775,6 +789,30 @@ export class Controller implements vscode.Disposable {
         vscode.window.showInformationMessage('Prompt copied. Paste it into the agent that made the change.');
       }),
       command('prereview.sendWalkthroughPromptToTerminal', () => this.sendToTerminal('walkthrough')),
+      command('prereview.copyPlanPrompt', async () => {
+        const review = this.review;
+        if (!review) return;
+        const text = review.planPrompt();
+        await this.stopChecks(review.filePath);
+        await review.handOffForPlan();
+        await vscode.env.clipboard.writeText(text);
+        vscode.window.showInformationMessage('Prompt copied. Paste it into the agent with the task.');
+      }),
+      command('prereview.sendPlanPromptToTerminal', () => this.sendToTerminal('plan')),
+      command('prereview.approvePlan', () => this.review?.approvePlan()),
+      command('prereview.reopenPlan', async () => {
+        const review = this.review;
+        if (review?.planPhase !== 'approved') return;
+        // What would be lost is the approval this window kept
+        const choice = review.approval
+          ? await vscode.window.showWarningMessage(
+              'Reopen the plan?',
+              { modal: true, detail: 'It goes back to a draft, and Prereview forgets what you approved, so it no longer shows how the agent built it differently.' },
+              'Reopen',
+            )
+          : 'Reopen';
+        if (choice === 'Reopen') await review.reopenPlan();
+      }),
       command('prereview.runChecks', () => this.review && this.checks.run(this.review)),
       command('prereview.stopChecks', () => this.review && this.checks.stop(this.review.filePath)),
       command('prereview.markViewedAndNext', (arg?: FileItem | ChangedFile | vscode.Uri) => this.markViewedAndNext(arg)),

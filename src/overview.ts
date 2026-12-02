@@ -19,6 +19,7 @@ import {
   unlinked,
   withoutSuggestion,
 } from './model';
+import { planHash } from './plan';
 import { Position, Review } from './review';
 import { Claim, checkLabel, currentStop, entryFlag, filesInSteps, fixRequest, hunkSpan, moveLabel, notInWalkthrough, stepFiles, stopKeys, steps, threadInStep, walkthroughState } from './walkthrough';
 
@@ -60,7 +61,7 @@ interface ThreadView {
 }
 
 export const VIEW_TYPE = 'prereview.overview';
-const COMMANDS = ['openAllChanges', 'openAllSinceViewed', 'openSinceHandoff', 'openUnviewedChanges', 'finishReview', 'refresh', 'sendWalkthroughPromptToTerminal', 'runChecks', 'stopChecks'];
+const COMMANDS = ['openAllChanges', 'openAllSinceViewed', 'openSinceHandoff', 'openUnviewedChanges', 'finishReview', 'refresh', 'sendWalkthroughPromptToTerminal', 'sendPlanPromptToTerminal', 'runChecks', 'stopChecks'];
 const CONTEXT = 2;
 
 export async function confirmDelete(): Promise<boolean> {
@@ -204,6 +205,18 @@ export class Overview implements vscode.Disposable {
         await review.handOffForWalkthrough();
         return vscode.env.clipboard.writeText(text);
       }
+      case 'copyPlanPrompt': {
+        const text = review.planPrompt();
+        await this.stopChecks(review.filePath);
+        await review.handOffForPlan();
+        return vscode.env.clipboard.writeText(text);
+      }
+      // With what the page showed of the plan, so a plan the agent changed meanwhile isn't approved unread
+      case 'approvePlan':
+        if (typeof message.hash === 'string') await review.approvePlan(message.hash);
+        return;
+      case 'reopenPlan':
+        return vscode.commands.executeCommand('prereview.reopenPlan');
       case 'applySuggestion':
         return review.applySuggestion(message.id, message.commentId);
       case 'openPath':
@@ -397,6 +410,7 @@ export class Overview implements vscode.Disposable {
       fileError: review.fileError && `${path.basename(review.filePath)} ${describeFileError(review.fileError)}.`,
       unreadable: data.unreadable,
       description: data.description ? await this.markdown(data.description) : undefined,
+      plan: plan(review),
       walkthrough: await this.walkthrough(review),
       checks: await this.checks.view(review),
       handoff: review.handedOff && {
@@ -439,18 +453,22 @@ export class Overview implements vscode.Disposable {
     // A step without changed files doesn't count toward progress
     const counted = list.map((s) => stepFiles(s, files).length > 0);
     const stale = list.filter((_, i) => changes[i]?.kind === 'stale').map((s) => s.id);
-    const plan = await review.tourSteps(present);
-    const found = currentStop(plan, review.tour);
+    const tour = await review.tourSteps(present);
+    const found = currentStop(tour, review.tour);
     const current = found?.step.stops[found.index];
     const at = found?.step;
-    const next = at && !at.reviewed ? at : plan.find((t) => !t.reviewed && t.stops.length);
-    const rest = plan.find((t) => !t.step);
+    const next = at && !at.reviewed ? at : tour.find((t) => !t.reviewed && t.stops.length);
+    const rest = tour.find((t) => !t.step);
+    // In a draft plan, entries point at code as it is before the change, and at files it will add
+    const draft = review.planPhase === 'draft';
     return {
       state,
       unreadable: (review.data.walkthrough as Walkthrough).unreadable,
-      budget: covered
-        ? `Read ${covered.read} line${covered.read === 1 ? '' : 's'}${covered.generated ? ` · ${covered.generated} generated` : ''}`
-        : review.coverageError && `Prereview can't work out which changes the steps cover: ${review.coverageError}`,
+      budget: !files.length
+        ? undefined
+        : covered
+          ? `Read ${covered.read} line${covered.read === 1 ? '' : 's'}${covered.generated ? ` · ${covered.generated} generated` : ''}`
+          : review.coverageError && `Prereview can't work out which changes the steps cover: ${review.coverageError}`,
       progress: review.progress(),
       tour: {
         // The step the tour is on, null for the changes no step claims
@@ -520,7 +538,7 @@ export class Overview implements vscode.Disposable {
             added: sizes?.added,
             deleted: sizes?.deleted,
             large: !!sizes?.large,
-            nothing: !!sizes && flags.some((f) => f === undefined) && sizes.claims.every((n, k) => flags[k] !== undefined || !n),
+            nothing: !draft && !!sizes && flags.some((f) => f === undefined) && sizes.claims.every((n, k) => flags[k] !== undefined || !n),
             change: change?.kind,
             changedFiles: change?.kind === 'stale' ? change.files : undefined,
             canOpen: stepFiles(s, files).length > 0,
@@ -536,7 +554,13 @@ export class Overview implements vscode.Disposable {
                 line: c.startLine,
                 lines: c.startLine === undefined ? undefined : c.startLine === c.endLine ? `${c.startLine}` : `${c.startLine}–${c.endLine}`,
                 note: c.note,
-                flag: flags[k] ?? (c.lost ? 'all its lines changed' : sizes && !claims ? 'points at unchanged lines' : undefined),
+                flag: draft
+                  ? flags[k] === 'not found'
+                    ? 'new file'
+                    : flags[k] === 'generated'
+                      ? 'generated'
+                      : undefined
+                  : (flags[k] ?? (c.lost ? 'all its lines changed' : sizes && !claims ? 'points at unchanged lines' : undefined)),
                 claims: claims > 1 ? `${c.startLine === undefined ? 'all ' : ''}${claims} changes` : undefined,
               };
             }),
@@ -604,6 +628,14 @@ function stepLabel(review: Review, list: Step[], thread: Thread): ThreadView['st
   const i = list.findIndex((s) => s.id === thread.step);
   if (i < 0) return { label: `About a removed step: ${review.handedOffTitle(thread.step) ?? thread.step}` };
   return { id: list[i].id, label: `Step ${i + 1} · ${list[i].title}` };
+}
+
+// Whether the review starts from the agent's plan, and where the plan stands: when the reviewer approved it in this
+// window, if so, and what its steps say, for an approval to be of the plan on screen
+function plan(review: Review) {
+  const phase = review.planPhase;
+  if (!phase) return undefined;
+  return { phase, approvedAt: review.approval?.at, hash: planHash(steps(review.data)) };
 }
 
 // The start of a comment, on one line

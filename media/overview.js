@@ -14,6 +14,7 @@
     'not found': 'There is no such file in the version under review',
     'points at unchanged lines': 'None of the changes in this file is on these lines',
     'all its lines changed': 'Every line it pointed at changed since the agent described the step; it stays where they were',
+    'new file': 'A file the plan adds',
   };
   const STEP_STATES = {
     reviewed: ['resolved', 'Reviewed'],
@@ -460,7 +461,7 @@
       description(),
       walkthrough(),
       ...groups(),
-      state.files.length || state.checks.rows.length ? composer() : null,
+      state.files.length || state.checks.rows.length || state.plan ? composer() : null,
     ]);
     const layout = part('layout', wide.matches, () => h('div', { class: 'layout' }));
     if (wide.matches) {
@@ -525,7 +526,7 @@
     // Lines in files not marked as viewed, counting a file changed since then in full
     const unviewed = s.files.filter((f) => f.viewed !== 'viewed');
     const left = unviewed.reduce((n, f) => n + (f.added ?? 0) + (f.deleted ?? 0), 0);
-    const data = [s.title, s.titleFromAgent, s.base, s.target, s.worktree, s.files.length, s.added, s.deleted, left, unviewed.length, !!s.changesError, s.threads.length];
+    const data = [s.title, s.titleFromAgent, s.base, s.target, s.worktree, s.files.length, s.added, s.deleted, left, unviewed.length, !!s.changesError, s.threads.length, !!s.plan];
     return part('header', data, () =>
       h(
         'header',
@@ -573,7 +574,7 @@
               ]
             : s.changesError
               ? null
-              : s.threads.length
+              : s.threads.length || s.plan
                 ? h('span', { class: 'meta-item' }, 'No file changes')
                 : h('span', { class: 'meta-item in-sync' }, icon('check'), 'In sync'),
         ),
@@ -585,10 +586,11 @@
     copyPrompt: ['Copy prompt for agent', 'Copies the review file path with an instruction to address it'],
     copyReviewAgentPrompt: ['Copy prompt for review agent', 'Copies the review file path with an instruction to review the changes'],
     copyWalkthroughPrompt: ['Copy prompt', 'Copies the review file path with an instruction to write a walkthrough'],
+    copyPlanPrompt: ['Copy prompt', 'Copies the review file path with an instruction to plan the change in it, to paste with the task'],
   };
 
-  // Copies what to tell an agent: the review file's path, with an instruction to address it, to review the changes or to
-  // write a walkthrough
+  // Copies what to tell an agent: the review file's path, with an instruction to address it, to review the changes, to
+  // write a walkthrough or to plan the change
   function copyButton(kind, key, type = 'copyPrompt') {
     const [label, title] = COPY[type];
     let reset;
@@ -629,6 +631,9 @@
       return ['awaitingYou', 'Your turn', text, waiting];
     }
     if (counts.awaitingAgent) return ['awaitingAgent', "Agent's turn", 'Copy the prompt, or send it to the terminal your agent runs in.'];
+    if (state.plan?.phase === 'draft' && state.walkthrough.state === 'steps') {
+      return ['idle', 'Plan ready for review', 'Comment on its steps, or approve it so the agent builds it.', null, 'approve'];
+    }
     if (counts.resolved) return ['resolved', 'All threads resolved', 'Finish the review once you are happy with the changes.'];
     if (!state.files.length && !state.threads.length) {
       return state.changesError ? ['idle', "Couldn't load the changes", state.changesError] : ['resolved', 'In sync', 'The two sides match.'];
@@ -636,8 +641,9 @@
     return ['idle', 'Ready for review', 'Open the changes and comment on any line.'];
   }
 
-  function statusAction(tone, waiting) {
+  function statusAction(tone, waiting, action) {
     if (waiting) return button('Go to thread', 'secondary', () => jumpTo(nextWaiting(waiting)), null, 'go-to-thread');
+    if (action === 'approve') return button('Approve plan', 'primary', approvePlan, 'check', 'approve-plan:status');
     if (tone === 'awaitingAgent') return h('span', { class: 'handoff' }, copyButton('secondary', 'copy:status'), terminalButton());
     if (tone === 'resolved' && state.threads.length) return button('Finish review', 'secondary', command('finishReview'), 'finish');
     if (!state.files.length) return button('Refresh', 'secondary', command('refresh'), 'refresh', 'refresh');
@@ -670,15 +676,15 @@
   }
 
   function statusCard() {
-    if (!state.files.length && !state.threads.length) return null;
+    if (!state.files.length && !state.threads.length && !state.plan) return null;
     const { counts, threads, files } = state;
-    const [tone, title, text, waiting] = status();
+    const [tone, title, text, waiting, action] = status();
     const viewed = files.filter((f) => f.viewed === 'viewed').length;
     const updated = files.filter((f) => f.viewed === 'updated').length;
     const sinceHandoff = state.handoff?.changed ?? 0;
     const stepsChanged = state.handoff?.steps ?? 0;
     const progress = state.walkthrough.state === 'steps' && state.walkthrough.progress.total ? state.walkthrough.progress : null;
-    const data = [tone, title, text, waiting, counts, threads.length, files.length, viewed, updated, sinceHandoff, stepsChanged, progress, state.walkthrough.tour];
+    const data = [tone, title, text, waiting, action, counts, threads.length, files.length, viewed, updated, sinceHandoff, stepsChanged, progress, state.walkthrough.tour];
     return part('status', data, () =>
       h(
         'section',
@@ -689,7 +695,7 @@
           h('span', { class: 'status-icon' }, statusIcon(tone)),
           h('div', { class: 'status-text' }, h('strong', {}, title), h('span', { class: 'muted' }, text)),
         ),
-        h('div', { class: 'status-action' }, statusAction(tone, waiting)),
+        h('div', { class: 'status-action' }, statusAction(tone, waiting, action)),
         threads.length || files.length
           ? h(
               'div',
@@ -1064,16 +1070,19 @@
       );
     }
     if (w.state !== 'steps') {
-      if (!state.files.length) return null;
+      // Without changes, the empty state offers the plan prompt, and the row says once the agent was asked for a plan
+      if (!state.files.length && !state.plan) return null;
       const text =
         w.state === 'unsafeNames'
           ? "No walkthrough. Prereview doesn't offer the prompt for branch names with characters a shell treats specially."
-          : w.asked
-            ? 'Asked the agent for a walkthrough.'
-            : 'No walkthrough. For a large change, the agent that made it can write one.';
+          : state.plan
+            ? 'Asked the agent for a plan.'
+            : w.asked
+              ? 'Asked the agent for a walkthrough.'
+              : 'No walkthrough. For a large change, the agent that made it can write one.';
       // While the file can't be read, the prompt couldn't add the skeleton, so it isn't offered
-      const offer = w.state === 'none' && !state.fileError;
-      return part('walkthrough-row', [w.state, w.asked, offer], () =>
+      const offer = w.state === 'none' && !state.fileError && !state.plan;
+      return part('walkthrough-row', [w.state, w.asked, offer, !!state.plan], () =>
         h(
           'div',
           { class: 'walkthrough-row', 'data-flip': 'walkthrough' },
@@ -1120,18 +1129,40 @@
       card.open = shown;
     }
     stepsDone = done;
-    const head = part('walkthrough-head', [w.steps.length, w.progress], () =>
+    const plan = state.plan;
+    const head = part('walkthrough-head', [w.steps.length, w.progress, plan?.phase], () =>
       h(
         'summary',
         { class: 'card-head', 'data-key': 'walkthrough' },
         avatar(false, true),
         h('span', { class: 'author' }, 'Agent'),
-        h('span', { class: 'muted' }, `wrote a walkthrough · ${plural(w.steps.length, 'step')}`),
+        h('span', { class: 'muted' }, `wrote a ${plan ? 'plan' : 'walkthrough'} · ${plural(w.steps.length, 'step')}`),
+        plan ? h('span', { class: `pill plan-phase ${plan.phase}` }, plan.phase === 'draft' ? 'Draft' : 'Approved') : null,
         h('span', { class: 'spacer' }),
         w.progress.total ? h('span', { class: 'muted' }, `${w.progress.reviewed} of ${w.progress.total} reviewed`) : null,
         icon('chevron', 'toggle'),
       ),
     );
+    // Where the plan stands, and approving it or taking the approval back
+    const planRow = plan
+      ? part('plan', [plan.phase, plan.approvedAt], () =>
+          h(
+            'div',
+            { class: 'walkthrough-section plan-row' },
+            plan.phase === 'draft'
+              ? [
+                  h('span', { class: 'muted' }, 'A draft. Comment on its steps, or approve it so the agent builds it.'),
+                  button('Approve plan', 'primary', approvePlan, 'check', 'approve-plan'),
+                ]
+              : [
+                  plan.approvedAt
+                    ? h('span', { class: 'muted' }, 'You approved it ', h('time', { datetime: plan.approvedAt }, ago(plan.approvedAt)), '.')
+                    : h('span', { class: 'muted' }, "The review file says it is approved, but it wasn't approved in this window, so Prereview can't compare the code with it."),
+                  button('Reopen plan', 'ghost', () => post({ type: 'reopenPlan' }), null, 'reopen-plan'),
+                ],
+          ),
+        )
+      : null;
     const attention = w.steps.filter((s) => s.attention);
     const resume = w.tour.next
       ? part('walkthrough-continue', [w.tour.next, w.tour.started, w.tour.notesOff], () =>
@@ -1156,10 +1187,11 @@
         });
         return ol;
       }),
-      w.steps.map((s) => part(`step:${s.id}`, [s, s.id === open, state.files.length], () => stepRow(s, s.id === open))),
+      w.steps.map((s) => part(`step:${s.id}`, [s, s.id === open, state.files.length, state.plan?.phase], () => stepRow(s, s.id === open))),
     );
     return place(card, [
       head,
+      planRow,
       resume,
       w.budget ? part('walkthrough-budget', w.budget, () => h('div', { class: 'walkthrough-section budget' }, icon('prereview', 'mark'), h('span', {}, w.budget))) : null,
       w.unreadable ? part('walkthrough-unreadable', w.unreadable, () => unreadableRow(`${plural(w.unreadable, 'step')} in the walkthrough can't be read.`)) : null,
@@ -1242,7 +1274,7 @@
     if (event.key === ' ' && active.matches('.step-head')) {
       event.preventDefault();
       const s = state.walkthrough.steps.find((x) => x.id === row.dataset.step);
-      if (s) toggleReviewed(s);
+      if (s && state.plan?.phase !== 'draft') toggleReviewed(s);
       return;
     }
     let next;
@@ -1333,8 +1365,8 @@
                         {
                           class: 'plain entry-link',
                           type: 'button',
-                          title: c.flag === 'not found' ? undefined : 'Open beside',
-                          disabled: c.flag === 'not found',
+                          title: c.flag === 'not found' || c.flag === 'new file' ? undefined : 'Open beside',
+                          disabled: c.flag === 'not found' || c.flag === 'new file',
                           'data-key': `entry:${s.id}:${k}`,
                           onclick: () => post({ type: 'openStop', key: c.key, path: c.file, line: c.line }),
                         },
@@ -1373,7 +1405,8 @@
               'div',
               { class: 'step-actions' },
               s.canOpen ? button('Open step', 'secondary', () => post({ type: 'openStep', id: s.id }), 'diff') : null,
-              button(s.state === 'reviewed' ? 'Mark not reviewed' : 'Mark reviewed', 'secondary', () => toggleReviewed(s), 'check'),
+              // A draft plan has no code to review yet
+              state.plan?.phase === 'draft' ? null : button(s.state === 'reviewed' ? 'Mark not reviewed' : 'Mark reviewed', 'secondary', () => toggleReviewed(s), 'check'),
               s.since ? button('Show changes since reviewed', 'ghost', () => post({ type: 'stepSinceReviewed', id: s.id }), 'history') : null,
             ),
           )
@@ -1433,6 +1466,11 @@
     return h('div', { class: 'suggestion' }, h('div', { class: 'suggestion-head' }, hunkLink(d), h('span', { class: 'muted' }, d.text)), miniDiff(d.removed, d.added, d.more));
   }
 
+  // Approves the plan on screen, which Prereview refuses if the agent changed it since
+  function approvePlan() {
+    post({ type: 'approvePlan', hash: state.plan.hash });
+  }
+
   function toggleReviewed(s) {
     post({ type: 'stepReviewed', id: s.id, reviewed: s.state !== 'reviewed' });
   }
@@ -1470,20 +1508,42 @@
   }
 
   function emptyComments() {
-    return part('empty', 0, () =>
+    // A review agent would flag every step of a draft plan that isn't built yet
+    const draft = state.plan?.phase === 'draft';
+    return part('empty', draft, () =>
       h(
         'div',
         { class: 'empty-state', 'data-flip': 'empty' },
         emptyArt(),
         h('strong', {}, 'No comments yet'),
-        h('span', { class: 'muted' }, 'Comment on lines in the diff, leave a general comment below, or have an agent review the changes first.'),
-        h('div', { class: 'empty-actions' }, h('span', { class: 'handoff' }, copyButton('secondary', 'copy:review-agent', 'copyReviewAgentPrompt'), terminalButton(true))),
+        h('span', { class: 'muted' }, draft ? 'Comment on lines in the diff, on a step of the plan, or leave a general comment below.' : 'Comment on lines in the diff, leave a general comment below, or have an agent review the changes first.'),
+        draft ? null : h('div', { class: 'empty-actions' }, h('span', { class: 'handoff' }, copyButton('secondary', 'copy:review-agent', 'copyReviewAgentPrompt'), terminalButton(true))),
+      ),
+    );
+  }
+
+  // A plan before any code: comments go on its steps, or in the comment box, as the task can
+  function emptyPlanComments() {
+    const written = state.walkthrough.state === 'steps';
+    return part('empty-plan', written, () =>
+      h(
+        'div',
+        { class: 'empty-state', 'data-flip': 'empty' },
+        emptyArt(),
+        h('strong', {}, 'No comments yet'),
+        h(
+          'span',
+          { class: 'muted' },
+          written ? 'Comment on a step of the plan, or leave a general comment below.' : 'The agent writes its plan here. Meanwhile you can leave a general comment below, such as the task.',
+        ),
       ),
     );
   }
 
   function cleanState() {
-    return part('clean', [state.base, state.target], () =>
+    // Before the agent changes anything, it can plan the change here, for you to review before any code
+    const offer = state.walkthrough.state === 'none' && !state.fileError;
+    return part('clean', [state.base, state.target, offer], () =>
       h(
         'div',
         { class: 'empty-state clean', 'data-flip': 'empty' },
@@ -1496,14 +1556,21 @@
           icon('arrow', 'into'),
           h('code', { class: 'branch' }, icon('branch'), state.target),
         ),
-        h('span', { class: 'muted' }, 'These two match, so there is nothing to comment on yet.'),
-        h('div', { class: 'empty-actions' }, button('Refresh', 'secondary', command('refresh'), 'refresh', 'refresh')),
+        h('span', { class: 'muted' }, offer ? 'These two match. To review the approach before any code, ask the agent for a plan first.' : 'These two match, so there is nothing to comment on yet.'),
+        h(
+          'div',
+          { class: 'empty-actions' },
+          offer
+            ? h('span', { class: 'handoff' }, copyButton('secondary', 'copy:plan', 'copyPlanPrompt'), iconButton('terminal', 'Send to agent terminal', command('sendPlanPromptToTerminal'), 'terminal-button'))
+            : null,
+          button('Refresh', 'secondary', command('refresh'), 'refresh', 'refresh'),
+        ),
       ),
     );
   }
 
   function groups() {
-    if (!state.threads.length) return [state.changesError ? null : state.files.length ? emptyComments() : cleanState()];
+    if (!state.threads.length) return [state.changesError ? null : state.files.length ? emptyComments() : state.plan ? emptyPlanComments() : cleanState()];
     return GROUPS.map(([status, label]) => {
       const threads = state.threads.filter((t) => t.status === status);
       if (!threads.length) return null;

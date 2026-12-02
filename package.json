@@ -177,6 +177,26 @@
         "category": "Prereview"
       },
       {
+        "command": "prereview.copyPlanPrompt",
+        "title": "Copy Plan Prompt for Agent",
+        "category": "Prereview"
+      },
+      {
+        "command": "prereview.sendPlanPromptToTerminal",
+        "title": "Send Plan Prompt to Agent Terminal",
+        "category": "Prereview"
+      },
+      {
+        "command": "prereview.approvePlan",
+        "title": "Approve Plan",
+        "category": "Prereview"
+      },
+      {
+        "command": "prereview.reopenPlan",
+        "title": "Reopen Plan",
+        "category": "Prereview"
+      },
+      {
         "command": "prereview.continueWalkthrough",
         "title": "Continue Walkthrough",
         "category": "Prereview",
@@ -530,7 +550,7 @@
         },
         {
           "command": "prereview.continueWalkthrough",
-          "when": "view == prereview.files && prereview.hasWalkthrough",
+          "when": "view == prereview.files && prereview.hasWalkthrough && prereview.plan != draft",
           "group": "navigation@0"
         },
         {
@@ -615,12 +635,12 @@
         },
         {
           "command": "prereview.copyReviewAgentPrompt",
-          "when": "view == prereview.files && prereview.active",
+          "when": "view == prereview.files && prereview.active && prereview.plan != draft",
           "group": "2_reviewAgent@1"
         },
         {
           "command": "prereview.sendToReviewAgentTerminal",
-          "when": "view == prereview.files && prereview.active",
+          "when": "view == prereview.files && prereview.active && prereview.plan != draft",
           "group": "2_reviewAgent@2"
         }
       ],
@@ -964,23 +984,39 @@
         },
         {
           "command": "prereview.copyReviewAgentPrompt",
-          "when": "prereview.active"
+          "when": "prereview.active && prereview.plan != draft"
         },
         {
           "command": "prereview.sendToReviewAgentTerminal",
-          "when": "prereview.active"
+          "when": "prereview.active && prereview.plan != draft"
         },
         {
           "command": "prereview.copyWalkthroughPrompt",
-          "when": "prereview.active && !prereview.noFiles && prereview.walkthrough == none"
+          "when": "prereview.active && !prereview.noFiles && prereview.walkthrough == none && prereview.plan == none"
         },
         {
           "command": "prereview.sendWalkthroughPromptToTerminal",
-          "when": "prereview.active && !prereview.noFiles && prereview.walkthrough == none"
+          "when": "prereview.active && !prereview.noFiles && prereview.walkthrough == none && prereview.plan == none"
+        },
+        {
+          "command": "prereview.copyPlanPrompt",
+          "when": "prereview.active && prereview.walkthrough == none"
+        },
+        {
+          "command": "prereview.sendPlanPromptToTerminal",
+          "when": "prereview.active && prereview.walkthrough == none"
+        },
+        {
+          "command": "prereview.approvePlan",
+          "when": "prereview.plan == draft && prereview.hasWalkthrough"
+        },
+        {
+          "command": "prereview.reopenPlan",
+          "when": "prereview.plan == approved"
         },
         {
           "command": "prereview.continueWalkthrough",
-          "when": "prereview.hasWalkthrough"
+          "when": "prereview.hasWalkthrough && prereview.plan != draft"
         },
         {
           "command": "prereview.nextStop",
