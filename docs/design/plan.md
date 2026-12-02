@@ -83,14 +83,26 @@
 1. **Ask, comment, approve** (M): `plan` in the model and the instructions, the prompt and its commands, the request and approval comments, the record, Approve and Reopen, the card head, draft entries, status card and empty states, README, and a trial of the instructions with an agent on a small repository, through both phases.
 2. **Hold the code to it** (M): the facts in section 4, their place in the card and in Copy as Markdown.
 
-## 7. Limits
+The trial of the instructions is in section 7.
+
+## 7. Trial
+
+Three rounds on a small Python repository, a cart with tests and a CI workflow, reviewed as a working tree. Each round was a new Claude session in the agent's place, with nothing but the file to go on; Prereview's own code played the reviewer between rounds.
+
+1. **Plan** (the task with the plan prompt): two steps, each with a body, entries on the lines it would change, and a question for the reviewer in `attention`; title and description filled in; no code changed, `checks` left alone, and a reply in the request thread. With the first version of the prompt, which ended "Then wait until the reviewer approves the plan", the agent started a loop that watched the file for the approval for up to 30 minutes instead of ending its turn; the prompt now says to stop.
+2. **Revise** (a comment on a step, the usual prompt): the agent changed that step and replied, and changed no code; the step showed **Note updated**.
+3. **Build** (approved, the usual prompt): 10 tests passing, 8 of them new. Every step kept its id, title and body, with its entries on the new lines; no change was outside a step; `checks` held the test run; the agent replied in the thread. No step was flagged as Changed since described, Not built or Changed since approved.
+
+Not tried: Codex, Cursor, and an agent that keeps one session across the rounds.
+
+## 8. Limits
 
 - Prereview can't check that a step's code does what the step says.
 - Not built is worked out from lines changed since the approval; a step whose changes are only under other steps' entries shows as Not built, with **points at unchanged lines** on its entries where they are on code that didn't change.
 - An agent can ignore a draft and change code early; the changes show as in any review, and Prereview doesn't call them out separately, since tests asked for first look the same.
 - An approved plan in a window that didn't approve it has nothing to be compared with.
 
-## 8. Cut
+## 9. Cut
 
 - **A plan separate from the walkthrough, mapped to its steps:** two structures, a mapping the agent has to keep, and a walkthrough round after the build.
 - **A Markdown plan file with line comments:** the walkthrough design cut a Markdown walkthrough for its second watcher and heading-based ids; a comment on a step can quote the part it is about.
