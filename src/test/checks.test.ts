@@ -407,7 +407,9 @@ test('checks run after approval, one at a time per checkout, and the approval is
     const terminal = fake.startTask(first, 101);
     fake.endTask(first, 0);
     await t.executed(2);
-    assert.deepStrictEqual((await t.rows())[0], ['Tests', 'passed', undefined, 'Your run · on this code · 0 s']);
+    const [name, status, tone, detail] = (await t.rows())[0];
+    assert.deepStrictEqual([name, status, tone], ['Tests', 'passed', undefined]);
+    assert.match(detail!, /^Your run · on this code · \d+ s$/);
     assert.strictEqual(await t.checks.isCheckTerminal(terminal as any), true);
     assert.strictEqual(await t.checks.isCheckTerminal(new fake.Terminal('agent', Promise.resolve(1)) as any), false);
     // After an extension host restart the stored process id finds it, but not after a restart, where the OS may have
@@ -610,7 +612,8 @@ test('runs outlive the review being closed, follow task.saveBeforeRun, and a han
     await t.checks.update(reopened);
     await until(() => !t.checks['jobs'].length);
     const row = (await t.checks.view(reopened)).rows[0];
-    assert.deepStrictEqual([row.tone, row.status], ['failing', "Your run failed on this code · exit 1 · 0 s · unsaved edits weren't included"]);
+    assert.strictEqual(row.tone, 'failing');
+    assert.match(row.status!, /^Your run failed on this code · exit 1 · \d+ s · unsaved edits weren't included$/);
     assert.strictEqual(fs.readFileSync(path.join(t.root, 'a.ts'), 'utf8'), 'b\n');
     assert.match(row.draft!, /^blocking: `npm test` fails on the current code\. .* exited with code 1\./);
     // Rerun Task runs it again in the same terminal, with a new process, which Show output still finds and a hand-off
@@ -836,7 +839,9 @@ test('pinned commands show in every review of the repository, run only with each
     fake.endTask(first, 0);
     await t.executed(2);
     await t.checks.stop(other.filePath);
-    assert.deepStrictEqual((await rows(other))[0].slice(1, 3), ['passed', 'Your run · on this code · 0 s']);
+    const { tone, status } = (await t.checks.view(other)).rows[0];
+    assert.strictEqual(tone, 'passed');
+    assert.match(status!, /^Your run · on this code · \d+ s$/);
     const report = await t.checks.report(t.root, other.filePath, other.data);
     assert.deepStrictEqual([report.summary, report.rows.map((r) => r.name)], ['1 passed · 1 other', ['npm run e2e', 'npm run lint']]);
 

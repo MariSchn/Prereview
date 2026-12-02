@@ -76,11 +76,11 @@ export class Controller implements vscode.Disposable {
     this.disposables = [
       this.reviews,
       this.reviewsTree,
-      this.reviews.onDidChangeTreeData(() => {
-        this.updateBadge();
+      this.reviews.onDidChangeTreeData(() => this.updateBadge()),
+      this.reviews.onDidRead(() => {
         if (this.review && !fs.existsSync(this.review.filePath)) this.setReview(undefined);
+        void this.checks.read(this.reviews.root, this.reviews.entries, this.review);
       }),
-      this.reviews.onDidRead(() => void this.checks.read(this.reviews.root, this.reviews.entries, this.review)),
       this.checks,
       this.checks.onDidChange(() => {
         void this.overview.update();
