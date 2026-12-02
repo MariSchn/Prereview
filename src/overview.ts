@@ -20,7 +20,10 @@ import {
   withoutSuggestion,
 } from './model';
 import { Position, Review } from './review';
-import { currentStop, entryFlag, filesInSteps, fixRequest, hunkSpan, notInWalkthrough, stepFiles, stopKeys, steps, threadInStep, walkthroughState } from './walkthrough';
+import { checkLabel, currentStop, entryFlag, filesInSteps, fixRequest, hunkSpan, notInWalkthrough, stepFiles, stopKeys, steps, threadInStep, walkthroughState } from './walkthrough';
+
+// Lines of each side a change of a mechanical step shows in the card
+const MINI_DIFF = 12;
 
 interface CommentView {
   id: string;
@@ -76,8 +79,8 @@ export class Overview implements vscode.Disposable {
     private readonly checks: Checks,
     // Stops the review's checks before it goes to the agent that made the change
     private readonly stopChecks: (filePath: string) => Promise<void>,
-    // Opens a stop of the walkthrough tour by its key, or the file and line if it isn't one
-    private readonly openStop: (key: string, file: string, line?: number) => Promise<void>,
+    // Opens a stop of the walkthrough tour by its key, at the line `at` if given, or the file and line if it isn't one
+    private readonly openStop: (key: string, file: string, line?: number, at?: number) => Promise<void>,
   ) {}
 
   setReview(review: Review | undefined): void {
@@ -235,7 +238,10 @@ export class Overview implements vscode.Disposable {
         return;
       }
       case 'openStop':
-        if (typeof message.path === 'string') await this.openStop(String(message.key), message.path, typeof message.line === 'number' ? message.line : undefined);
+        if (typeof message.path === 'string') {
+          const number = (value: unknown) => (typeof value === 'number' ? value : undefined);
+          await this.openStop(String(message.key), message.path, number(message.line), number(message.at));
+        }
         return;
       case 'continueWalkthrough':
         return vscode.commands.executeCommand('prereview.continueWalkthrough', { beside: true });
@@ -453,6 +459,8 @@ export class Overview implements vscode.Disposable {
           const threads = review.data.threads.filter((t) => threadInStep(s, t, review.position(t), files));
           const flags = s.code.map((c) => entryFlag(c, files, present));
           const keys = stopKeys(s);
+          const checked = sizes?.checks ?? [];
+          const shown = checked.filter((c) => c.check.diff);
           return {
             id: s.id,
             number: i + 1,
@@ -460,6 +468,30 @@ export class Overview implements vscode.Disposable {
             body: s.body ? await this.markdown(s.body) : undefined,
             attention: s.attention ? await this.markdown(s.attention) : undefined,
             mechanical: !!s.mechanical,
+            // What Prereview made of the changes only mechanical steps claim, as hints: how many look mechanical, the ones it
+            // lists as diffs, and how many others it can't tell about
+            checked: checked.length
+              ? {
+                  looks: checked.filter((c) => c.check.result === 'looks mechanical').length,
+                  total: checked.length,
+                  others: checked.filter((c) => c.check.result !== 'looks mechanical' && !shown.includes(c)).length,
+                  shown: shown.map(({ file, entry, hunk, check }) => {
+                    const at = hunkSpan(hunk);
+                    const lines = hunk.lines ?? { removed: [], added: [] };
+                    return {
+                      // The stop of the first entry claiming it
+                      key: keys[entry],
+                      path: file,
+                      line: at?.start,
+                      lines: at && span(at, '–'),
+                      text: checkLabel(check),
+                      removed: lines.removed.slice(0, MINI_DIFF),
+                      added: lines.added.slice(0, MINI_DIFF),
+                      more: Math.max(lines.removed.length - MINI_DIFF, 0) + Math.max(lines.added.length - MINI_DIFF, 0),
+                    };
+                  }),
+                }
+              : undefined,
             files: new Set(s.code.map((c) => c.file)).size,
             unreadable: s.unreadable,
             state: states[i],

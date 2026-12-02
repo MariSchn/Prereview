@@ -18,6 +18,7 @@ import {
   gitDirOptions,
   gitVersion,
   hasAttrSource,
+  hasWord,
   hashObjects,
   manifestChanges,
   ignoredPaths,
@@ -453,6 +454,56 @@ test('generatedPaths finds lock files and files marked linguist-generated', asyn
   }
 });
 
+test("generatedPaths takes no linguist-generated mark when .git/info/attributes has rules, which no diff shows", async () => {
+  const r = await tempRepo({ '.gitattributes': 'gen/** linguist-generated\n', 'a.ts': 'a\n' });
+  try {
+    fs.writeFileSync(path.join(r.root, '.git/info/attributes'), '# none\n');
+    assert.deepStrictEqual([...(await generatedPaths(r.root, ['gen/api.ts', 'src/auth.ts']))], ['gen/api.ts']);
+    fs.writeFileSync(path.join(r.root, '.git/info/attributes'), 'src/auth.ts linguist-generated\n');
+    assert.deepStrictEqual([...(await generatedPaths(r.root, ['gen/api.ts', 'src/auth.ts', 'package-lock.json']))], ['package-lock.json']);
+  } finally {
+    r.cleanup();
+  }
+});
+
+test("generatedPaths takes no linguist-generated mark from the user's attributes file, wherever the config points it", async () => {
+  const r = await tempRepo({ '.gitattributes': 'gen/** linguist-generated\n', 'a.ts': 'a\n' });
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-'));
+  const xdg = process.env.XDG_CONFIG_HOME;
+  try {
+    fs.writeFileSync(path.join(home, 'attributes'), 'src/auth.ts linguist-generated\n');
+    await git(r.root, ['config', 'core.attributesFile', path.join(home, 'attributes')]);
+    assert.deepStrictEqual([...(await generatedPaths(r.root, ['gen/api.ts', 'src/auth.ts']))], ['gen/api.ts']);
+    await git(r.root, ['config', '--unset', 'core.attributesFile']);
+    fs.mkdirSync(path.join(home, 'git'));
+    fs.renameSync(path.join(home, 'attributes'), path.join(home, 'git', 'attributes'));
+    process.env.XDG_CONFIG_HOME = home;
+    assert.deepStrictEqual([...(await generatedPaths(r.root, ['gen/api.ts', 'src/auth.ts']))], ['gen/api.ts']);
+  } finally {
+    if (xdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = xdg;
+    fs.rmSync(home, { recursive: true, force: true });
+    r.cleanup();
+  }
+});
+
+test('hashObjects hashes a file again when its change time moved, though its size and modification time were put back', async () => {
+  const r = await tempRepo({ 'a.ts': 'if (a < b) run();\n' });
+  try {
+    const file = path.join(r.root, 'a.ts');
+    const past = new Date(Date.now() - 3600_000);
+    fs.utimesSync(file, past, past);
+    const [v1] = await hashObjects(r.root, ['a.ts'], false);
+    fs.writeFileSync(file, 'if (a > b) run();\n');
+    fs.utimesSync(file, past, past);
+    const [v2] = await hashObjects(r.root, ['a.ts'], false);
+    assert.notStrictEqual(v2, v1);
+    assert.strictEqual(v2, (await hashObjects(r.root, ['a.ts'], true))[0]);
+  } finally {
+    r.cleanup();
+  }
+});
+
 const hunk = (start: number, added: number, deleted = added) => ({ start, added, deleted });
 const NO_LINES = { start: 0, added: 0, deleted: 0 };
 // The hunks of each file, without the hash of their lines
@@ -531,9 +582,16 @@ test("changedHunks runs neither the fsmonitor hook nor a clean filter the checko
 
 test('changedHunks reads renames, deletions and files without lines, and covers files the patch lacks in full', async () => {
   const lines = (n: number) => Array.from({ length: n }, (_, i) => `line ${i}\n`).join('');
-  const r = await tempRepo({ '.gitattributes': 'gen/** linguist-generated\n', 'old.ts': lines(20), 'moved.ts': lines(5), 'gone.ts': 'x\ny\n', 'run.sh': 'echo\n', 'tail.txt': 'a\nb', 'util.ts': 'one\ntwo\n', 'img.bin': '\0a' });
+  const r = await tempRepo({
+    ...{ '.gitattributes': 'gen/** linguist-generated\n', 'old.ts': lines(20), 'moved.ts': lines(5), 'gone.ts': 'x\ny\n', 'run.sh': 'echo\n', 'tail.txt': 'a\nb' },
+    ...{ 'util.ts': 'one\ntwo\n', 'img.bin': '\0a', 'tool.sh': 'echo\n' },
+  });
   try {
     await git(r.root, ['mv', 'old.ts', 'new.ts']);
+    // A rename that changes the mode has no lines either, but says so
+    await git(r.root, ['mv', 'tool.sh', 'bin.sh']);
+    await git(r.root, ['update-index', '--chmod=+x', 'bin.sh']);
+    fs.chmodSync(path.join(r.root, 'bin.sh'), 0o755);
     r.write('new.ts', lines(20).replace('line 10\n', 'line ten\n'));
     fs.mkdirSync(path.join(r.root, 'gen'));
     await git(r.root, ['mv', 'moved.ts', 'gen/moved.ts']);
@@ -559,7 +617,8 @@ test('changedHunks reads renames, deletions and files without lines, and covers 
       'new.ts': [hunk(11, 1)],
       'gen/moved.ts': [NO_LINES],
       'gone.ts': [{ start: 0, added: 0, deleted: 2 }],
-      'run.sh': [NO_LINES],
+      'run.sh': [{ ...NO_LINES, mode: true }],
+      'bin.sh': [{ ...NO_LINES, mode: true }],
       'tail.txt': [hunk(2, 1)],
       'img.bin': [NO_LINES],
       'empty.ts': [NO_LINES],
@@ -605,6 +664,52 @@ test('changedHunks keys a hunk by its lines, so one that only moves keeps its ke
     const moved = (await changedHunks(r.root, r.base, { dir: r.root }, files)).get('a.py')!;
     assert.deepStrictEqual(moved.map((h) => [h.start, h.id]), [[1, moved[0].id], [3, two.id], [5, dedent.id]]);
     assert.notStrictEqual(moved[0].id, two.id);
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('changedHunks keeps the lines of the files asked for, and marks the hunks of a file whose mode changed', async () => {
+  const r = await tempRepo({ 'a.ts': 'one\ntwo\n', 'b.ts': 'x\n' });
+  try {
+    r.write('a.ts', 'one\nTWO\n');
+    r.write('b.ts', 'y\n');
+    await git(r.root, ['update-index', '--chmod=+x', 'b.ts']);
+    fs.chmodSync(path.join(r.root, 'b.ts'), 0o755);
+    const files = await changedFiles(r.root, r.base, { dir: r.root });
+    const hunks = await changedHunks(r.root, r.base, { dir: r.root }, files, new Set(['a.ts']));
+    assert.deepStrictEqual(hunks.get('a.ts')![0].lines, { removed: ['two'], added: ['TWO'], from: 2 });
+    assert.strictEqual(hunks.get('a.ts')![0].mode, undefined);
+    assert.strictEqual(hunks.get('b.ts')![0].lines, undefined);
+    assert.strictEqual(hunks.get('b.ts')![0].mode, true);
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('hasWord finds whole words at a commit, and in a checkout in tracked, untracked and hidden files', async () => {
+  const r = await tempRepo({ 'a.ts': 'formatPrice(x)\n', '.gitignore': 'dist/\n' });
+  try {
+    const at = (where: { ref?: string; dir?: string }, word: string) => hasWord(r.root, r.base, where, word);
+    assert.deepStrictEqual([await at({ ref: r.base }, 'formatPrice'), await at({ ref: r.base }, 'format')], [true, false]);
+    r.write('a.ts', 'formatMoney(x)\n');
+    assert.strictEqual(await at({ dir: r.root }, 'formatPrice'), false);
+    r.write('new.ts', 'formatPrice\n');
+    assert.strictEqual(await at({ dir: r.root }, 'formatPrice'), true);
+    fs.rmSync(path.join(r.root, 'new.ts'));
+    // A tracked file that matches an ignore pattern, which --untracked alone skips
+    r.write('dist/x.js', 'formatPrice\n');
+    await git(r.root, ['add', '-f', 'dist/x.js']);
+    assert.strictEqual(await at({ dir: r.root }, 'formatPrice'), true);
+    await git(r.root, ['rm', '-q', '--cached', 'dist/x.js']);
+    fs.rmSync(path.join(r.root, 'dist'), { recursive: true });
+    // A file the checkout's index hides
+    r.write('b.ts', 'other\n');
+    await git(r.root, ['add', 'b.ts']);
+    await git(r.root, ['commit', '-qm', 'b']);
+    await git(r.root, ['update-index', '--skip-worktree', 'b.ts']);
+    r.write('b.ts', 'formatPrice\n');
+    assert.strictEqual(await at({ dir: r.root }, 'formatPrice'), true);
   } finally {
     r.cleanup();
   }

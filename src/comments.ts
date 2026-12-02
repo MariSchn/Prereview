@@ -370,6 +370,7 @@ export class WalkthroughNotes implements vscode.Disposable {
         step.step ? '' : 'Not in the walkthrough: no step explains this change.',
         change?.kind === 'stale' && change.files.includes(stop.file) ? 'Changed since the agent described it.' : '',
         stop.since ? 'Changed since you reviewed this step.' : '',
+        ...(stop.hints ?? []).map((hint) => `${hint}.`),
         stop.whitespace ? "Whitespace-only change: the diff doesn't mark it." : '',
       ].filter(Boolean);
       const comments = [

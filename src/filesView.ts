@@ -33,7 +33,7 @@ export class FilesView implements vscode.TreeDataProvider<TreeNode<ChangedFile>>
     const files = review ? review.files.filter((f) => !this.hideViewed || review.viewState(f) !== 'viewed') : [];
     const generated = files.filter((f) => f.generated);
     const covered = review?.coverage();
-    this.inSteps = review ? filesInSteps(review.placedSteps(), review.files, covered && new Set(covered.uncovered.map((u) => u.file.path))) : new Map();
+    this.inSteps = review ? filesInSteps(review.placedSteps(), review.files, covered && new Set(covered.uncovered.map((u) => u.file.path)), covered?.checked) : new Map();
     this.roots = buildTree(files.filter((f) => !f.generated));
     // Lock files and generated files go in one group at the end, closed, so they don't get in the way
     if (generated.length) {

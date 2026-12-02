@@ -166,7 +166,7 @@ test('V on a stop walks the tour: a step is reviewed once each of its stops was 
     await git(root, ['commit', '-qm', 'base']);
     fs.mkdirSync(path.join(root, '.prereview'));
     fs.writeFileSync(path.join(root, '.prereview', '.gitignore'), '*\n');
-    for (const file of ['a.ts', 'b.ts', 'promo.ts']) write(file, numbered.map((l, i) => (i === 2 || (file === 'a.ts' && i === 14) ? l.toUpperCase() : l)));
+    for (const file of ['a.ts', 'b.ts', 'promo.ts']) write(file, numbered.map((l, i) => (i === 2 || (file !== 'promo.ts' && i === 14) ? l.toUpperCase() : l)));
     fake.workspace.workspaceFolders = [{ uri: fake.Uri.file(root) }];
     const state = new fake.Memento();
     const filePath = await createReview(root, 'main', null, state);
@@ -221,6 +221,10 @@ test('V on a stop walks the tour: a step is reviewed once each of its stops was 
     await run('openDiff');
     await settled();
     assert.deepStrictEqual([contexts['prereview.inStep'], fake.commentThreads.filter((t) => !t.disposed && t.label?.startsWith('Step')).length], [[], 0]);
+    // A change shown on the step's card opens its entry's stop at the change's line, the entry itself at the stop's
+    await (controller as any).openStopByKey(stopKeys(step('one'))[1], 'b.ts', undefined, 15);
+    await (controller as any).openStopByKey(stopKeys(step('one'))[1], 'b.ts');
+    assert.deepStrictEqual(opened.slice(-2), ['b.ts:15', 'b.ts:3']);
     for (const listener of listeners) listener.dispose();
     controller.dispose();
   } finally {

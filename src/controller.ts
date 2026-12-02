@@ -69,7 +69,7 @@ export class Controller implements vscode.Disposable {
       (thread) => (this.review ? openThread(this.review, thread) : Promise.resolve()),
       this.checks,
       (filePath) => this.stopChecks(filePath),
-      (key, file, line) => this.openStopByKey(key, file, line),
+      (key, file, line, at) => this.openStopByKey(key, file, line, at),
     );
     this.statusItem.command = 'prereview.openOverview';
     this.disposables = [
@@ -478,12 +478,13 @@ export class Controller implements vscode.Disposable {
     await vscode.commands.executeCommand('vscode.changes', `Since reviewed: ${step.title}`, resources);
   }
 
-  // A stop clicked in the overview, which opens beside it; one that isn't a stop now opens like a mention
-  private async openStopByKey(key: string, file: string, line?: number): Promise<void> {
+  // A stop clicked in the overview, which opens beside it, at a change of it shown on the card at that change's line;
+  // one that isn't a stop now opens like a mention
+  private async openStopByKey(key: string, file: string, line?: number, at?: number): Promise<void> {
     const review = this.review;
     if (!review) return;
     const stop = (await review.tourSteps()).flatMap((t) => t.stops).find((s) => s.key === key);
-    await (stop ? this.openStop(stop, true) : this.openPath(file, line));
+    await (stop ? this.openStop(stop, true, at ?? stop.line) : this.openPath(file, line));
   }
 
   // A mention in a note keeps the tour: a stop of the current step at the line becomes the current one, and anything
