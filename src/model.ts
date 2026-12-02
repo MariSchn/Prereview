@@ -253,9 +253,10 @@ export function reviewMarkdown(
   if (checks.rows.length || data.unreadableChecks) {
     out.push(`## Checks · ${checks.summary}`, '');
     for (const r of checks.rows) {
-      out.push(`- **${markdownText(r.name)}**${r.command === undefined ? '' : ` ${codeSpan(r.command)}`} · ${r.status}`);
+      // Agent text goes in code spans, the one place GitHub turns no @mention, #issue or address into a link
+      out.push(`- **${codeSpan(r.name)}**${r.command === undefined ? '' : ` ${codeSpan(r.command)}`} · ${r.status}`);
       if (r.changed) out.push(`  ${r.changed.map((c) => codeSpan(c.label)).join(', ')}`);
-      if (r.note !== undefined) out.push(`  "${markdownText(r.note)}"`);
+      if (r.note !== undefined) out.push(`  ${codeSpan(r.note)}`);
     }
     if (data.unreadableChecks) out.push(`- ${data.unreadableChecks === 1 ? '1 check' : `${data.unreadableChecks} checks`} in the review file can't be read`);
     out.push('');
@@ -272,11 +273,6 @@ export function reviewMarkdown(
     for (const c of t.comments) out.push(`**${authorName(c.author)}:**`, '', c.body, '');
   }
   return out.join('\n').trimEnd() + '\n';
-}
-
-// Agent text that shows as written in Markdown, without emphasis, links or HTML
-function markdownText(text: string): string {
-  return text.replace(/[\\`*_[\]<>&~|]/g, '\\$&');
 }
 
 // Text in an inline code span, fenced with more backticks than it holds in a row, like a thread's snippet

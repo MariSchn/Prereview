@@ -96,7 +96,7 @@ test('reports are stamped with the code on disk when first read, in every review
     const old = { name: 'Old', command: 'npm test', result: 'passed' };
     report(open.filePath, [old]);
     await read();
-    assert.deepStrictEqual(await rows(open), [['Old', 'outdated', 'Reported before Prereview started']]);
+    assert.deepStrictEqual(await rows(open), [['Old', 'outdated', 'Reported passed before Prereview started']]);
 
     // Code changed in the background, before the agent reports: the report is about the code now
     r.write('a.ts', 'b\n');
@@ -105,7 +105,7 @@ test('reports are stamped with the code on disk when first read, in every review
     report(other, [{ name: 'Tests', command: 'npm test', result: 'passed' }]);
     await read();
     assert.deepStrictEqual(await rows(open), [
-      ['Old', 'outdated', 'Reported before Prereview started'],
+      ['Old', 'outdated', 'Reported passed before Prereview started'],
       ['Lint', 'failing', 'Reported failed by the agent'],
       ['E2E', 'notRun', 'Not run here'],
     ]);
@@ -195,10 +195,10 @@ test('each reported check is one row, counted once, and a check nobody ran is ne
       ['reported', 'By hand · reported passed by the agent'],
       ['failing', 'Reported failed by the agent'],
       ['outdated', 'Out of date · reported passed by the agent'],
-      ['outdated', 'Reported before Prereview started'],
-      ['pending', 'Pending'],
-      ['pending', 'Pending'],
-      ['outdated', 'Reported before Prereview started'],
+      ['outdated', 'Reported passed before Prereview started'],
+      ['pending', 'Pending · reported passed by the agent'],
+      ['pending', 'Pending · reported failed by the agent'],
+      ['outdated', 'Reported passed before Prereview started'],
       ['notRun', 'Not run here'],
       ['notRun', 'Not tried'],
     ],
@@ -335,7 +335,7 @@ test('your run counts on the code it ran on, and a failed run stays after the ag
   assert.strictEqual(withRun(unreportedRow('npm test'), undefined, run('failed', 'v0'), 'v1').tone, 'outdated');
   assert.strictEqual(withRun(unreportedRow('npm test'), undefined, run('noResult'), 'v1').tone, 'pending');
   // Without a version, as for a review not open with git before 2.41, your run isn't called out of date
-  assert.deepStrictEqual(view(withRun(checkRow({ name: 'Tests', command: 'npm test', result: 'passed' }, undefined, undefined), 'passed', run('failed'), undefined)).slice(0, 3), ['pending', undefined, 'Pending']);
+  assert.deepStrictEqual(view(withRun(checkRow({ name: 'Tests', command: 'npm test', result: 'passed' }, undefined, undefined), 'passed', run('failed'), undefined)).slice(0, 3), ['pending', undefined, 'Pending · reported passed by the agent']);
   assert.deepStrictEqual([checksSummary(['passed', 'passed'], 0), checksSummary(['passed'], 1), checksSummary(['passed', 'notRun'], 0)], ['All passed', '1 passed · 1 other', '1 passed · 1 not run']);
 });
 
@@ -910,7 +910,7 @@ test('Copy as Markdown, Finish Review and the status bar show the checks failing
     await fake.commands.executeCommand('prereview.copyReviewMarkdown');
     assert.match(
       fake.env.clipboard.text,
-      /\n## Checks · 1 failing · 1 reported · 2 not run\n\n- \*\*Tests\*\* `npm test` · Your run failed on this code · exit 1 · \d+ s · agent reported passed\n- \*\*API by hand\*\* · By hand · reported passed by the agent\n- \*\*E2E\*\* `npm run e2e` · Not run here\n {2}"Needs a token"\n- \*\*Checkout\*\* · Not tried\n\n## General comment/,
+      /\n## Checks · 1 failing · 1 reported · 2 not run\n\n- \*\*`Tests`\*\* `npm test` · Your run failed on this code · exit 1 · \d+ s · agent reported passed\n- \*\*`API by hand`\*\* · By hand · reported passed by the agent\n- \*\*`E2E`\*\* `npm run e2e` · Not run here\n {2}`Needs a token`\n- \*\*`Checkout`\*\* · Not tried\n\n## General comment/,
     );
     fake.dialogs.length = 0;
     fake.answers.push(undefined);
@@ -921,7 +921,7 @@ test('Copy as Markdown, Finish Review and the status bar show the checks failing
     if (hasAttrSource(await gitVersion())) {
       const entry = (controller as any).reviews.entries.find((e: { filePath: string }) => e.filePath === agent);
       await fake.commands.executeCommand('prereview.copyReviewMarkdown', entry);
-      assert.match(fake.env.clipboard.text, /\n## Checks · 1 failing\n\n- \*\*Lint\*\* `npm run lint` · Reported failed by the agent\n {2}"Unused \\\*x\\\*"\n/);
+      assert.match(fake.env.clipboard.text, /\n## Checks · 1 failing\n\n- \*\*`Lint`\*\* `npm run lint` · Reported failed by the agent\n {2}`Unused \*x\*`\n/);
       fake.answers.push(undefined);
       await fake.commands.executeCommand('prereview.finishReview', entry);
       assert.match(fake.dialogs[1].detail!, /^1 check fails on the current code\. /);

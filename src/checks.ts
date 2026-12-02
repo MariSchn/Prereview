@@ -100,8 +100,8 @@ export function checkRow(check: Check, stamp: string | undefined, current: strin
   });
   // A check nobody ran claims nothing about the code, so it is never out of date
   if (check.result === 'not run') return row('notRun', check.command === undefined ? 'Not tried' : 'Not run here');
-  if (stamp === BEFORE_START) return row('outdated', 'Reported before Prereview started');
-  if (stamp === undefined || current === undefined) return row('pending', 'Pending');
+  if (stamp === BEFORE_START) return row('outdated', `Reported ${check.result} before Prereview started`);
+  if (stamp === undefined || current === undefined) return row('pending', `Pending · reported ${check.result} by the agent`);
   if (stamp !== current) return row('outdated', `Out of date · reported ${check.result} by the agent`);
   return row(check.result === 'failed' ? 'failing' : 'reported', `Reported ${check.result} by the agent`);
 }
