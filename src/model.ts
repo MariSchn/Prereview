@@ -240,9 +240,10 @@ export const WALKTHROUGH_PROMPT =
 export const PLAN_REQUEST = 'Please plan this change before you make it, as this file explains, and reply here once the plan is ready.';
 export const PLAN_APPROVED = 'I approve the plan. Please build it as this file explains, and reply here once it is built.';
 
-// What to send the agent, with the task, so it plans the change in the review before it makes it
+// What to send the agent, with the task, so it plans the change in the review before it makes it. It says to stop once
+// the plan is written, as an agent told to wait for the approval may watch the file for it instead of ending its turn.
 export const PLAN_PROMPT =
-  'Before you change any code, write your plan into the code review in ${path}, and fill in its title and description. The file explains how. Then wait until the reviewer approves the plan.';
+  'Before you change any code, write your plan into the code review in ${path}, and fill in its title and description. The file explains how. Then stop: build the plan only once the reviewer approves it and hands the review back to you.';
 
 export function agentPrompt(template: string, filePath: string): string {
   checkPastable(filePath);
