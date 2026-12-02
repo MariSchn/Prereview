@@ -239,6 +239,7 @@ export const WALKTHROUGH_PROMPT =
 // The reviewer's comments that ask the agent for a plan and approve it, so that each round ends with the agent's reply
 export const PLAN_REQUEST = 'Please plan this change before you make it, as this file explains, and reply here once the plan is ready.';
 export const PLAN_APPROVED = 'I approve the plan. Please build it as this file explains, and reply here once it is built.';
+export const PLAN_REOPENED = 'I reopened the plan, so it is a draft again. Please change no more code until I approve it again.';
 
 // What to send the agent, with the task, so it plans the change in the review before it makes it. It says to stop once
 // the plan is written, as an agent told to wait for the approval may watch the file for it instead of ending its turn.

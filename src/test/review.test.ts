@@ -9,7 +9,7 @@ import { flatten } from '../fileTree';
 import { FilesView } from '../filesView';
 import * as gitModule from '../git';
 import { git, repoRoot } from '../git';
-import { AGENT_INSTRUCTIONS, PLAN_AGENT_INSTRUCTIONS, PLAN_APPROVED, PLAN_REQUEST, REVIEWER, WALKTHROUGH_AGENT_INSTRUCTIONS } from '../model';
+import { AGENT_INSTRUCTIONS, PLAN_AGENT_INSTRUCTIONS, PLAN_APPROVED, PLAN_REOPENED, PLAN_REQUEST, REVIEWER, WALKTHROUGH_AGENT_INSTRUCTIONS } from '../model';
 import { planHash } from '../plan';
 import { Review, contentProvider, createReview, deleteReview } from '../review';
 import { ReviewsView, allReviews, listReviews, reviewRoot } from '../reviewsView';
@@ -862,9 +862,12 @@ test('asking for a plan makes the review a draft plan with its instructions, not
     assert.deepStrictEqual([written.plan, written.walkthrough, written.agentInstructions, review.handedOff, review.planPhase], ['draft', { steps: [] }, PLAN_AGENT_INSTRUCTIONS, undefined, 'draft']);
     assert.throws(() => review.walkthroughPrompt(), /starts from the agent's plan/);
     await assert.rejects(review.approvePlan(), /no steps/);
-    agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'a', title: 'A' }] }));
+    agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'a', title: 'A', code: ['a.ts:1'] }] }));
     await until(() => review.data.walkthrough !== undefined && review.data.walkthrough !== 'unreadable' && review.data.walkthrough.steps.length > 0);
     assert.throws(() => review.planPrompt(), /already has a plan/);
+    // A draft has no code to tour or to have a review agent review
+    assert.deepStrictEqual(await review.tourSteps(), []);
+    assert.throws(() => review.reviewAgentPrompt(), /still a draft/);
     review.dispose();
     await review.idle();
     const unsafe = await Review.open(r.root, 'main', 'x$(touch pwned)', new fake.Memento());
@@ -946,6 +949,72 @@ test('approving the plan keeps what its steps say and the files you viewed, and 
     assert.deepStrictEqual([onDisk(again).plan, again.planPhase, again.approval, state.get(`prereview.plan:${review.filePath}`)], ['draft', 'draft', undefined, { thread: asked.id }]);
     again.dispose();
     await again.idle();
+  } finally {
+    r.cleanup();
+  }
+});
+
+test("an approval is of the plan in the file and happens once, reopening takes it back or tells the agent, and an approval since in another window ends this window's", async () => {
+  const r = await repo({ 'a.ts': lines('old') });
+  try {
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    await review.handOffForPlan();
+    agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 's', title: 'Version 1' }] }));
+    await until(() => steps(review.data).length === 1);
+    const shown = planHash(steps(review.data));
+    // The agent rewrites the step just before the click, before Prereview reads the file again
+    const before = onDisk(review);
+    fs.writeFileSync(review.filePath, JSON.stringify({ ...before, walkthrough: { steps: [{ id: 's', title: 'Version 2' }] } }));
+    await assert.rejects(review.approvePlan(shown), /changed the plan since/);
+    assert.deepStrictEqual([onDisk(review).plan, review.approval], ['draft', undefined]);
+    fs.writeFileSync(review.filePath, JSON.stringify(before));
+    // A double click approves once
+    await Promise.all([review.approvePlan(shown), review.approvePlan(shown)]);
+    const approvals = () => onDisk(review).threads.flatMap((t: any) => t.comments).filter((c: any) => c.body === PLAN_APPROVED).length;
+    assert.deepStrictEqual([approvals(), !!review.approval], [1, true]);
+    // Reopened before the agent answers, the approval is taken back
+    await review.reopenPlan();
+    assert.deepStrictEqual([approvals(), onDisk(review).plan], [0, 'draft']);
+    // Once the agent answered it, reopening tells the agent instead
+    await review.approvePlan();
+    agentWrites(review, (data) => data.threads[0].comments.push({ author: 'agent', body: 'Building.' }));
+    await until(() => review.data.threads[0].comments.length === 3);
+    await review.reopenPlan();
+    assert.deepStrictEqual(onDisk(review).threads[0].comments.map((c: any) => c.body).slice(-2), ['Building.', PLAN_REOPENED]);
+    // Reopened and approved again in another window, the plan is no longer the one this window approved
+    await review.approvePlan();
+    assert.ok(review.approval);
+    const other = await Review.load(review.filePath, new fake.Memento(), r.root);
+    await other.reopenPlan();
+    await other.approvePlan();
+    other.dispose();
+    await other.idle();
+    await review.refresh();
+    assert.deepStrictEqual([review.planPhase, review.approval], ['approved', undefined]);
+    review.dispose();
+    await review.idle();
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('the round that builds the plan is told from the file, so a window that did not approve it flags no step for being built either', async () => {
+  const r = await repo({ 'a.ts': lines('old') });
+  try {
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    await review.handOffForPlan();
+    agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 's', title: 'S', code: ['a.ts:1'] }] }));
+    await until(() => steps(review.data).length === 1);
+    await review.approvePlan();
+    review.dispose();
+    await review.idle();
+    const other = await Review.load(review.filePath, new fake.Memento(), r.root);
+    await other.handOff();
+    r.write('a.ts', lines('new'));
+    await other.refresh();
+    assert.strictEqual(other.stepChange(steps(other.data)[0]), undefined);
+    other.dispose();
+    await other.idle();
   } finally {
     r.cleanup();
   }

@@ -24,7 +24,7 @@
 4. The overview shows the plan in the walkthrough card. Comment on a step or on the plan as a whole, and hand the review back as today. The agent revises its steps and replies; **Note updated** marks the steps it rewrote.
 5. **Approve plan.** Prereview keeps the approval, writes `"plan": "approved"`, and replies in the thread that you approve the plan and the agent should build it, which makes it the agent's turn. Hand the review back.
 6. The agent builds it, keeping each step's id, and the title and body of each step it builds as planned, and points the entries at the changes. Where it builds a step differently it changes the step and says why; work the plan didn't have goes in new steps; a step it didn't build stays, saying why. It replies in the thread.
-7. You review the code as today, with the plan as the walkthrough and Prereview's facts on it. **Reopen plan** goes back to a draft and forgets the approval.
+7. You review the code as today, with the plan as the walkthrough and Prereview's facts on it. **Reopen plan** goes back to a draft and forgets the approval. It takes the approval comment back if the agent hasn't answered it, and otherwise replies that the plan is a draft again, so whose turn it is stays right.
 
 ## 3. The review file
 
@@ -60,8 +60,9 @@
 ## 4. What Prereview keeps and works out
 
 - **Its record** (workspace state, `prereview.plan:<file>`, cleared by Finish like the others): the thread the plan was asked for in, and the approval: when, each step's id, title, body and `attention` in order, the blob id of each changed file, written to the object store as a hand-off's are, and which of those files you had viewed. Only those were approved: files you hadn't viewed, such as changes made before the plan, are used to tell what changed since the approval, never flagged as approved files that changed. Without a record, as in another window, an approved plan says it wasn't approved there and isn't compared with anything.
-- **Approve** refuses a plan whose steps differ from the ones the overview showed, so an agent edit that arrives as you click isn't approved unread.
-- **The round that builds the plan** takes no step records at its hand-off: building changes the code under every step, which would otherwise flag each step whose text the agent kept as **Changed since described**. From the next hand-off on, steps are followed as in any walkthrough.
+- **Approve** compares the plan in the file, as it writes the approval, with the one the overview showed, and refuses if they differ, so an agent edit that arrives as you click isn't approved unread. A plan the file already says is approved isn't approved again, so a double click adds one comment.
+- **An approval holds** while the comment that made it is the file's latest approval. Approved again from another window, the plan is no longer the one this window approved, and isn't compared with it.
+- **The round that builds the plan**, the first hand-off since the file says the plan is approved, takes no step records: building changes the code under every step, which would otherwise flag each step whose text the agent kept as **Changed since described**. Each hand-off keeps the plan's phase to tell, so this holds in every window. From the next hand-off on, steps are followed as in any walkthrough.
 - **Not built** (stage 2): an approved step with no change under its entries since the approval: no hunk it claims has lines that changed since then, or a file it claims a hunk in that wasn't changed at approval. Tests written first, or changes made before the plan, don't count as building it.
 - **Changed since approved** (stage 2): an approved step whose title, body or `attention` differs from the approval. The card shows the approved text and the current text as a diff. Entries aren't compared: building the plan changes them.
 - **Not in the approved plan** (stage 2): a step the approval doesn't have.
@@ -73,9 +74,9 @@
 
 - **A review without changes** offers the plan prompt in its empty state, with Copy and Send to agent terminal. Once asked, the card's row says the agent was asked for a plan.
 - **The card head** says the agent wrote a plan, with **Draft** or **Approved**. A draft offers **Approve plan**; an approved plan says when you approved it, or that it wasn't approved in this window, and offers **Reopen plan**, which asks first.
-- **Entries in a draft**: one in a file that doesn't exist yet says **new file**; one in an unchanged file or on unchanged lines has no flag, since nothing is built yet. Steps of a draft have no **Mark reviewed**.
+- **Entries in a draft**: one in a file that doesn't exist yet says **new file**; one in an unchanged file or on unchanged lines has no flag, since nothing is built yet. A draft has no tour, and its steps have no **Mark reviewed**, so reading a plan never marks its steps reviewed.
 - **The status card** follows the threads. A draft that no thread is waiting on is **Plan ready for review**, with Approve plan.
-- **Without changes**, a plan still gets the comment box, and the empty state asks for comments on its steps. A draft doesn't offer a review agent, which would flag every step not built yet.
+- **Without changes**, a plan still gets the comment box, and the empty state asks for comments on its steps. A draft doesn't offer a review agent anywhere, as it would flag every step not built yet.
 - **Stage 2** adds a summary under the card head ("3 of 5 approved steps built · 1 changed · 1 added · 1 dropped"), the pills on steps, the approved text's diff in a changed step, **Dropped from the plan**, the approved files changed since, and the same facts in Copy as Markdown.
 
 ## 6. Stages

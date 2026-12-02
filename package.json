@@ -550,7 +550,7 @@
         },
         {
           "command": "prereview.continueWalkthrough",
-          "when": "view == prereview.files && prereview.hasWalkthrough",
+          "when": "view == prereview.files && prereview.hasWalkthrough && prereview.plan != draft",
           "group": "navigation@0"
         },
         {
@@ -635,12 +635,12 @@
         },
         {
           "command": "prereview.copyReviewAgentPrompt",
-          "when": "view == prereview.files && prereview.active",
+          "when": "view == prereview.files && prereview.active && prereview.plan != draft",
           "group": "2_reviewAgent@1"
         },
         {
           "command": "prereview.sendToReviewAgentTerminal",
-          "when": "view == prereview.files && prereview.active",
+          "when": "view == prereview.files && prereview.active && prereview.plan != draft",
           "group": "2_reviewAgent@2"
         }
       ],
@@ -984,11 +984,11 @@
         },
         {
           "command": "prereview.copyReviewAgentPrompt",
-          "when": "prereview.active"
+          "when": "prereview.active && prereview.plan != draft"
         },
         {
           "command": "prereview.sendToReviewAgentTerminal",
-          "when": "prereview.active"
+          "when": "prereview.active && prereview.plan != draft"
         },
         {
           "command": "prereview.copyWalkthroughPrompt",
@@ -1016,7 +1016,7 @@
         },
         {
           "command": "prereview.continueWalkthrough",
-          "when": "prereview.hasWalkthrough"
+          "when": "prereview.hasWalkthrough && prereview.plan != draft"
         },
         {
           "command": "prereview.nextStop",

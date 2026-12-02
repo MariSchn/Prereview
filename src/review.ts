@@ -13,6 +13,7 @@ import {
   REVIEWER,
   PLAN_APPROVED,
   PLAN_PROMPT,
+  PLAN_REOPENED,
   PLAN_REQUEST,
   PlanPhase,
   REVIEW_AGENT_PROMPT,
@@ -323,7 +324,8 @@ export class Review implements vscode.Disposable {
   // The version of a thread's file when the reviewer last commented in it
   private commented: Record<string, { file: string; id: string }>;
   // The version of each file when the review was last handed to the agent, and what each step said then
-  private handoff?: { at: string; ids: Record<string, string>; steps?: Record<string, SavedRecord> };
+  // The version of each file when the review was last handed to the agent, what each step said then, and the plan's phase
+  private handoff?: { at: string; ids: Record<string, string>; steps?: Record<string, SavedRecord>; plan?: PlanPhase };
   private generated = new Set<string>();
   private generatedFor?: string;
   // What takes back each resolve, reopen and viewed tick of the reviewer, the last one at the end
@@ -658,6 +660,8 @@ export class Review implements vscode.Disposable {
 
   // What to send an agent so it reviews the changes before the reviewer does, from the prereview.reviewAgentPrompt setting
   reviewAgentPrompt(): string {
+    // It would flag every step of the plan, none of which is built yet
+    if (this.planPhase === 'draft') throw new Error('The plan is still a draft, with no code built from it to review.');
     return agentPrompt(vscode.workspace.getConfiguration('prereview').get<string>('reviewAgentPrompt') || REVIEW_AGENT_PROMPT, this.filePath);
   }
 
@@ -741,9 +745,10 @@ export class Review implements vscode.Disposable {
     // `plan` the agent dropped
     const lost = !this.data.plan && this.planPhase;
     await ((this.data.rewrite || lost) && !this.fileError ? this.update((doc) => lost && doc.setPlan(lost)) : this.syncLines());
-    // The round that builds an approved plan changes the code under every step, so its steps get no records to be
-    // flagged against; Changed since approved says how they changed
-    const building = !!this.approval && !(this.handoff && this.handoff.at >= this.approval.at);
+    // The round that builds an approved plan, the first hand-off since the file says it is approved, changes the code
+    // under every step, so its steps get no records to be flagged against
+    const phase = this.planPhase;
+    const building = phase === 'approved' && this.handoff?.plan !== 'approved';
     const files = this.files;
     const ids = await this.blobsOf(files, true);
     files.forEach((f, i) => ids[i] && this.setBlob(f.path, ids[i]!));
@@ -764,7 +769,12 @@ export class Review implements vscode.Disposable {
       }
       return { hash: stepHash(s), title: s.title, written: writtenEntries(s), ...now, described: now.blobs, stale: [], lost: [] };
     };
-    this.handoff = { at: new Date().toISOString(), ids: blobs, steps: building ? {} : Object.fromEntries(steps(this.data).map((s, i) => [s.id, record(s, i)])) };
+    this.handoff = {
+      at: new Date().toISOString(),
+      ids: blobs,
+      steps: building ? {} : Object.fromEntries(steps(this.data).map((s, i) => [s.id, record(s, i)])),
+      ...(phase ? { plan: phase } : {}),
+    };
     void this.state.update(handoffKey(this.filePath), this.handoff);
     // A mark is followed the same way while the step says the same as when it was marked
     const followed = (id: string, mark: StepMark) => {
@@ -839,50 +849,77 @@ export class Review implements vscode.Disposable {
     return this.data.plan ?? (this.planRecord && (this.planRecord.approval ? 'approved' : 'draft'));
   }
 
-  // What the reviewer approved in this window, while the plan is approved. Without it, the plan may have been approved in
-  // another window, or the file changed by the agent, and there is nothing to compare the code with.
+  // What the reviewer approved in this window, while the plan is approved by the comment that approved it here. Without
+  // it, the plan was approved in another window, or again there since, or the file was changed by the agent, and there is
+  // nothing to compare the code with.
   get approval(): PlanApproval | undefined {
-    return this.planPhase === 'approved' ? this.planRecord?.approval : undefined;
+    const approval = this.planRecord?.approval;
+    return this.planPhase === 'approved' && approval?.comment === latestApproval(this.data.threads) ? approval : undefined;
   }
 
-  // Approves the plan as it is now, or refuses if it isn't the one the overview showed (`shown`, its planHash): keeps what
-  // each step says, the version of each changed file and which of them the reviewer viewed, to show later how the agent
-  // built it, and asks the agent to build it, in the thread the plan was asked for in while it is open
+  // Approves the plan as it is in the file, if it is the one the reviewer read (`shown`, the planHash of the plan on
+  // screen, or else the plan Prereview last read), and isn't approved yet: keeps what each step says, the version of each
+  // changed file and which of them the reviewer viewed, to show later how the agent built it, and asks the agent to build
+  // it, in the thread the plan was asked for in while it is open
   async approvePlan(shown?: string): Promise<void> {
     if (this.fileError) throw new Error(`${path.basename(this.filePath)} ${describeFileError(this.fileError)}. Fix it before you approve the plan.`);
-    const list = steps(this.data);
-    if (!list.length) throw new Error('The plan has no steps to approve yet.');
-    if (shown !== undefined && shown !== planHash(list)) throw new Error('The agent changed the plan since the overview showed it. Read it again before you approve it.');
+    if (!steps(this.data).length) throw new Error('The plan has no steps to approve yet.');
+    const read = shown ?? planHash(steps(this.data));
     const files = this.files;
     const viewed = files.filter((f) => this.viewState(f) === 'viewed').map((f) => f.path);
     const ids = await this.blobsOf(files, true);
     files.forEach((f, i) => ids[i] && this.setBlob(f.path, ids[i]!));
     const blobs = Object.fromEntries(files.flatMap((f, i) => (ids[i] ? [[f.path, ids[i]!]] : [])));
-    const approval = { at: new Date().toISOString(), steps: list.map(approvedStep), blobs, viewed };
+    const at = new Date().toISOString();
     await this.updatePlan((doc, record) => {
+      // A second click, or an approval from another window, leaves the approval as it is
+      if (doc.data.plan === 'approved') return record;
+      // The agent may have changed the plan since Prereview last read the file
+      const list = steps(doc.data);
+      if (planHash(list) !== read) throw new Error('The agent changed the plan since the overview showed it. Read it again before you approve it.');
       doc.setPlan('approved');
+      const comment = newComment(PLAN_APPROVED);
       const asked = record?.thread;
-      if (!asked || !doc.data.threads.some((t) => t.id === asked && !t.resolved)) return { thread: doc.addThread({}, newComment(PLAN_APPROVED)), approval };
-      doc.addComment(asked, newComment(PLAN_APPROVED));
-      return { thread: asked, approval };
+      const open = !!asked && doc.data.threads.some((t) => t.id === asked && !t.resolved);
+      if (open) doc.addComment(asked, comment);
+      const thread = open ? asked : doc.addThread({}, comment);
+      return { thread, approval: { at, steps: list.map(approvedStep), blobs, viewed, comment: comment.id } };
     });
   }
 
-  // Takes the approval back: the plan is a draft again, and what Prereview kept of it is forgotten
+  // Takes the approval back: the plan is a draft again, and what Prereview kept of it is forgotten. An approval the agent
+  // hasn't answered yet is taken back with it; once it has, the agent is told the plan is a draft again.
   reopenPlan(): Promise<void> {
     return this.updatePlan((doc, record) => {
       doc.setPlan('draft');
-      return { thread: record?.thread };
+      const unanswered = doc.data.threads.filter((t) => {
+        const last = t.comments[t.comments.length - 1];
+        return !t.resolved && last?.author === REVIEWER && last.body === PLAN_APPROVED;
+      });
+      for (const t of unanswered) doc.deleteComment(t.id, t.comments[t.comments.length - 1].id);
+      const asked = record?.thread;
+      if (unanswered.length) return { thread: asked && doc.data.threads.some((t) => t.id === asked && t.comments.length > 1) ? asked : undefined };
+      if (asked && doc.data.threads.some((t) => t.id === asked && !t.resolved)) {
+        doc.addComment(asked, newComment(PLAN_REOPENED));
+        return { thread: asked };
+      }
+      return { thread: doc.addThread({}, newComment(PLAN_REOPENED)) };
     });
   }
 
-  // Edits the review file and what Prereview keeps of the plan together, so the views never show one without the other
+  // Edits the review file and what Prereview keeps of the plan together, so the views never show one without the other.
+  // The edit gets the record as it is when the file is read, after any edit queued before it.
   private async updatePlan(edit: (doc: ReviewDocument, record: PlanRecord | undefined) => PlanRecord | undefined): Promise<void> {
-    const before = this.planRecord;
+    let before: { record?: PlanRecord } | undefined;
     try {
-      await this.update((doc) => (this.planRecord = edit(doc, before)));
+      await this.update((doc) => {
+        const record = this.planRecord;
+        this.planRecord = edit(doc, record);
+        before = { record };
+      });
     } catch (e) {
-      this.planRecord = before;
+      // The file may not have been written
+      if (before) this.planRecord = before.record;
       throw e;
     }
     void this.state.update(planKey(this.filePath), this.planRecord);
@@ -1044,6 +1081,8 @@ export class Review implements vscode.Disposable {
 
   // The tour's steps and their stops
   async tourSteps(present?: Set<string>): Promise<TourStep[]> {
+    // A draft plan has no code to tour yet, and touring it would mark its steps reviewed
+    if (this.planPhase === 'draft') return [];
     const list = this.placedSteps();
     present ??= await this.filesAt(list.flatMap((s) => s.code.map((c) => c.file)).filter((p) => !changedFileOf(p, this.files)));
     const visited = new Set(this.tourState.visited);
@@ -1869,6 +1908,13 @@ function samePositions(a: Map<string, Position>, b: Map<string, Position>): bool
     if (!q || q.start !== p.start || q.end !== p.end || q.outdated !== p.outdated) return false;
   }
   return true;
+}
+
+// The reviewer's latest comment approving the plan, by its id
+function latestApproval(threads: Thread[]): string | undefined {
+  let latest: Comment | undefined;
+  for (const t of threads) for (const c of t.comments) if (c.author === REVIEWER && c.body === PLAN_APPROVED && (!latest || (c.createdAt ?? '') >= (latest.createdAt ?? ''))) latest = c;
+  return latest?.id;
 }
 
 function newComment(body: string) {

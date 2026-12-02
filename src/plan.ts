@@ -9,12 +9,14 @@ export interface PlanRecord {
 }
 
 // What the reviewer approved of the plan: when, what each step said, in order, the version of each changed file then,
-// which tells what changed since, and the files among them the reviewer had viewed, which the approval covers
+// which tells what changed since, the files among them the reviewer had viewed, which the approval covers, and the id of
+// the comment that approved it, which ties it to the file
 export interface PlanApproval {
   at: string;
   steps: ApprovedStep[];
   blobs: Record<string, string>;
   viewed: string[];
+  comment: string;
 }
 
 // What a step said when the plan was approved; a title Prereview filled in is kept empty, as it changes with the step's place
