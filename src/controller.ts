@@ -859,6 +859,7 @@ export class Controller implements vscode.Disposable {
           const uris = review.sinceApprovedUris(f);
           return [uris[1], ...uris];
         });
+        if (!review.approval) return vscode.window.showInformationMessage("The plan wasn't approved in this window, so Prereview can't tell what changed since.");
         if (!resources.length) return vscode.window.showInformationMessage('None of the files you viewed changed since you approved the plan.');
         return vscode.commands.executeCommand('vscode.changes', `Since approved: ${review.title}`, resources);
       }),
@@ -935,7 +936,6 @@ function statusText(counts: Record<ThreadStatus, number>, failing: number): stri
   return failing ? `$(error) ${text}${but}${failingLabel(failing)}` : `$(${icon}) ${text}`;
 }
 
-// Where to start in a step: its first stop not visited, or its first
 // How the open review's steps hold to the plan approved in its window, for Copy as Markdown
 async function planMarkdown(review: Review): Promise<Placed['plan']> {
   const facts = await review.planFacts();
@@ -944,6 +944,7 @@ async function planMarkdown(review: Review): Promise<Placed['plan']> {
   return { notBuilt: notBuilt ?? [], changed: [...changes.changed.keys()], added: [...changes.added], dropped: changes.dropped.map((d) => d.step.title) };
 }
 
+// Where to start in a step: its first stop not visited, or its first
 function firstStop(step: TourStep, visited: string[]): Stop {
   return step.stops.find((s) => !visited.includes(s.key)) ?? step.stops[0];
 }

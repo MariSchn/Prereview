@@ -483,7 +483,8 @@ export class Overview implements vscode.Disposable {
         // Notes don't show while comments are turned off; the card then follows the tour
         notesOff: vscode.workspace.getConfiguration('comments').get<boolean>('visible') === false,
       },
-      fix: [fixRequest(stale, uncovered.flatMap((u) => u.mentions)), notBuiltRequest(notBuilt)].filter(Boolean).join(' ') || undefined,
+      // Steps the agent changed since the approval say themselves why they aren't built
+      fix: [fixRequest(stale, uncovered.flatMap((u) => u.mentions)), notBuiltRequest(notBuilt.filter((id) => !against?.changed.has(id)))].filter(Boolean).join(' ') || undefined,
       plan: against && {
         // Of the approved steps still in the plan, how many have code since the approval, once that is known
         summary: [
