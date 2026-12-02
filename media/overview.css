@@ -1434,6 +1434,26 @@ body.vscode-high-contrast .entry.current {
   gap: 6px 12px;
 }
 
+.walkthrough-section.plan-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+
+.plan-row > .muted {
+  flex: 1 1 24ch;
+}
+
+.pill.plan-phase.draft {
+  border-color: color-mix(in srgb, var(--you) 60%, var(--border));
+}
+
+.pill.plan-phase.approved {
+  border-color: color-mix(in srgb, var(--resolved) 60%, var(--border));
+  color: var(--fg);
+}
+
 .uncovered .fix {
   margin-top: 8px;
 }

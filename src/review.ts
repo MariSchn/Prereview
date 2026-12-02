@@ -3,6 +3,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { orderFiles } from './fileTree';
 import { ChangedFile, Hunk, blobIds, catBlob, changedFiles, changedHunks, generatedPaths, git, hashObjects, ignoredPaths, indexFile, mapLimit, mergeBase, revParse, show, worktreeList, worktrees } from './git';
+import { PlanApproval, PlanRecord, approvedStep, planHash } from './plan';
 import { listReviews } from './reviewsView';
 import {
   AGENT_PROMPT,
@@ -10,6 +11,10 @@ import {
   Comment,
   FileError,
   REVIEWER,
+  PLAN_APPROVED,
+  PLAN_PROMPT,
+  PLAN_REQUEST,
+  PlanPhase,
   REVIEW_AGENT_PROMPT,
   ReviewData,
   WALKTHROUGH_PROMPT,
@@ -171,6 +176,11 @@ export function checkApprovalsKey(filePath: string): string {
   return `prereview.checkApprovals:${filePath}`;
 }
 
+// What Prereview keeps of the agent's plan
+function planKey(filePath: string): string {
+  return `prereview.plan:${filePath}`;
+}
+
 // Finds the review file of a pair, in any worktree, or creates it, and returns its path. A review of a branch
 // checked out in another worktree goes in that worktree, where the agent working there may write it.
 export async function createReview(root: string, base: string, target: string | null, state: vscode.Memento): Promise<string> {
@@ -195,7 +205,7 @@ export async function deleteReview(filePath: string, state: vscode.Memento): Pro
 }
 
 function clearState(filePath: string, state: vscode.Memento): void {
-  const keys = [viewedKey, anchorsKey, lastReadKey, seenKey, readKey, commentedKey, handoffKey, stepsKey, tourKey, checkReportsKey, checkRunsKey, checkApprovalsKey].map((key) => key(filePath));
+  const keys = [viewedKey, anchorsKey, lastReadKey, seenKey, readKey, commentedKey, handoffKey, stepsKey, tourKey, checkReportsKey, checkRunsKey, checkApprovalsKey, planKey].map((key) => key(filePath));
   for (const key of keys) void state.update(key, undefined);
 }
 
@@ -329,6 +339,8 @@ export class Review implements vscode.Disposable {
   private covered?: { steps: Step[]; files: ChangedFile[]; hunks: Map<string, Hunk[]>; checking: Checking; coverage: Coverage };
   // The steps the reviewer marked reviewed, by id
   private marks: Record<string, StepMark>;
+  // What Prereview keeps of the plan: the thread it was asked for in, and what the reviewer approved
+  private planRecord?: PlanRecord;
   // The steps of `data` with their entries on the lines their code is on now, and by step id, the files where code
   // under them changed since the step's record, and since the mark it was worked out for
   private placement?: {
@@ -367,6 +379,7 @@ export class Review implements vscode.Disposable {
     this.handoff = state.get(handoffKey(filePath));
     this.marks = state.get(stepsKey(filePath)) ?? {};
     this.tourState = state.get(tourKey(filePath)) ?? { visited: [] };
+    this.planRecord = state.get(planKey(filePath));
     this.listeners = [
       vscode.workspace.onDidChangeTextDocument((e) => {
         if (e.contentChanges.length) this.edited(e.document.uri);
@@ -558,6 +571,7 @@ export class Review implements vscode.Disposable {
       this.marks,
       this.tourState,
       this.placement?.key,
+      this.planRecord,
     ]);
     if (snapshot === this.snapshot) return;
     this.snapshot = snapshot;
@@ -647,9 +661,19 @@ export class Review implements vscode.Disposable {
     return agentPrompt(vscode.workspace.getConfiguration('prereview').get<string>('reviewAgentPrompt') || REVIEW_AGENT_PROMPT, this.filePath);
   }
 
+  // What to send the agent, with the task, so it plans the change before making it, offered only while the review has
+  // no walkthrough
+  planPrompt(): string {
+    const state = walkthroughState(this.data);
+    if (state === 'unsafeNames') throw new Error("Prereview doesn't offer the plan prompt for branch names with characters a shell treats specially.");
+    if (state !== 'none') throw new Error(this.data.plan ? 'The review already has a plan.' : 'The review already has a walkthrough.');
+    return agentPrompt(PLAN_PROMPT, this.filePath);
+  }
+
   // What to send the agent so it writes a walkthrough, offered only while the review has none
   walkthroughPrompt(): string {
     const state = walkthroughState(this.data);
+    if (this.planPhase) throw new Error("The review starts from the agent's plan, which is its walkthrough.");
     if (state === 'unsafeNames') throw new Error("Prereview doesn't offer the walkthrough prompt for branch names with characters a shell treats specially.");
     if (state !== 'none') throw new Error('The review already has a walkthrough.');
     return agentPrompt(WALKTHROUGH_PROMPT, this.filePath);
@@ -713,8 +737,13 @@ export class Review implements vscode.Disposable {
 
   // Notes every file as it is now, when the review goes to the agent, to show later what the agent changed
   async handOff(): Promise<void> {
-    // A file the agent would read out-of-date instructions or missing step ids in is written again
-    await (this.data.rewrite && !this.fileError ? this.update(() => undefined) : this.syncLines());
+    // A file the agent would read out-of-date instructions or missing step ids in is written again, as is one whose
+    // `plan` the agent dropped
+    const lost = !this.data.plan && this.planPhase;
+    await ((this.data.rewrite || lost) && !this.fileError ? this.update((doc) => lost && doc.setPlan(lost)) : this.syncLines());
+    // The round that builds an approved plan changes the code under every step, so its steps get no records to be
+    // flagged against; Changed since approved says how they changed
+    const building = !!this.approval && !(this.handoff && this.handoff.at >= this.approval.at);
     const files = this.files;
     const ids = await this.blobsOf(files, true);
     files.forEach((f, i) => ids[i] && this.setBlob(f.path, ids[i]!));
@@ -735,7 +764,7 @@ export class Review implements vscode.Disposable {
       }
       return { hash: stepHash(s), title: s.title, written: writtenEntries(s), ...now, described: now.blobs, stale: [], lost: [] };
     };
-    this.handoff = { at: new Date().toISOString(), ids: blobs, steps: Object.fromEntries(steps(this.data).map((s, i) => [s.id, record(s, i)])) };
+    this.handoff = { at: new Date().toISOString(), ids: blobs, steps: building ? {} : Object.fromEntries(steps(this.data).map((s, i) => [s.id, record(s, i)])) };
     void this.state.update(handoffKey(this.filePath), this.handoff);
     // A mark is followed the same way while the step says the same as when it was marked
     const followed = (id: string, mark: StepMark) => {
@@ -793,6 +822,67 @@ export class Review implements vscode.Disposable {
     return this.update((doc) => doc.addWalkthrough());
   }
 
+  // Writes the review file before the agent plans the change in it: as a draft plan, with an empty walkthrough to write
+  // it in, the instructions on how, and a comment asking for it, which the agent's reply to ends the round. Nothing is
+  // noted to compare with later, as the agent doesn't change the code yet.
+  async handOffForPlan(): Promise<void> {
+    const asked = this.planRecord?.thread;
+    let thread = asked;
+    await this.update((doc) => {
+      doc.addPlan();
+      if (!asked || !doc.data.threads.some((t) => t.id === asked && !t.resolved)) thread = doc.addThread({}, newComment(PLAN_REQUEST));
+    });
+    if (thread !== asked) this.savePlan({ ...this.planRecord, thread });
+  }
+
+  // Whether the review starts from the agent's plan, and whether it is approved, as the file says. Without the key, which
+  // only Prereview writes, the phase Prereview kept stands until the next hand-off writes it back.
+  get planPhase(): PlanPhase | undefined {
+    return this.data.plan ?? (this.planRecord && (this.planRecord.approval ? 'approved' : 'draft'));
+  }
+
+  // What the reviewer approved in this window, while the plan is approved. Without it, the plan may have been approved in
+  // another window, or the file changed by the agent, and there is nothing to compare the code with.
+  get approval(): PlanApproval | undefined {
+    return this.planPhase === 'approved' ? this.planRecord?.approval : undefined;
+  }
+
+  // Approves the plan as it is now, or refuses if it isn't the one the overview showed (`shown`, its planHash): keeps what
+  // each step says, the version of each changed file and which of them the reviewer viewed, to show later how the agent
+  // built it, and asks the agent to build it, in the thread the plan was asked for in while it is open
+  async approvePlan(shown?: string): Promise<void> {
+    if (this.fileError) throw new Error(`${path.basename(this.filePath)} ${describeFileError(this.fileError)}. Fix it before you approve the plan.`);
+    const list = steps(this.data);
+    if (!list.length) throw new Error('The plan has no steps to approve yet.');
+    if (shown !== undefined && shown !== planHash(list)) throw new Error('The agent changed the plan since the overview showed it. Read it again before you approve it.');
+    const files = this.files;
+    const viewed = files.filter((f) => this.viewState(f) === 'viewed').map((f) => f.path);
+    const ids = await this.blobsOf(files, true);
+    files.forEach((f, i) => ids[i] && this.setBlob(f.path, ids[i]!));
+    const blobs = Object.fromEntries(files.flatMap((f, i) => (ids[i] ? [[f.path, ids[i]!]] : [])));
+    const approval = { at: new Date().toISOString(), steps: list.map(approvedStep), blobs, viewed };
+    const asked = this.planRecord?.thread;
+    let thread = asked;
+    await this.update((doc) => {
+      doc.setPlan('approved');
+      if (asked && doc.data.threads.some((t) => t.id === asked && !t.resolved)) doc.addComment(asked, newComment(PLAN_APPROVED));
+      else thread = doc.addThread({}, newComment(PLAN_APPROVED));
+    });
+    this.savePlan({ thread, approval });
+  }
+
+  // Takes the approval back: the plan is a draft again, and what Prereview kept of it is forgotten
+  async reopenPlan(): Promise<void> {
+    await this.update((doc) => doc.setPlan('draft'));
+    this.savePlan({ thread: this.planRecord?.thread });
+  }
+
+  private savePlan(record: PlanRecord): void {
+    this.planRecord = record;
+    void this.state.update(planKey(this.filePath), record);
+    this.announce(false);
+  }
+
   get handedOff(): string | undefined {
     return this.handoff?.at;
   }
@@ -837,7 +927,7 @@ export class Review implements vscode.Disposable {
 
   // The title a step had at the hand-off, for threads about a step that is gone since
   handedOffTitle(id: string): string | undefined {
-    return this.handoff?.steps?.[id]?.title;
+    return this.handoff?.steps?.[id]?.title || this.approval?.steps.find((s) => s.id === id)?.title || undefined;
   }
 
   // Whether every changed file a step names is viewed, or the reviewer marked it and it is as it was then

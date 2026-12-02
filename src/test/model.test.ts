@@ -6,6 +6,8 @@ import { test } from 'node:test';
 import {
   AGENT_INSTRUCTIONS,
   CHECKS_INSTRUCTIONS,
+  PLAN_AGENT_INSTRUCTIONS,
+  PLAN_INSTRUCTIONS,
   REVIEWER,
   ReviewDocument,
   WALKTHROUGH_AGENT_INSTRUCTIONS,
@@ -630,6 +632,26 @@ test('the empty walkthrough is added only on request, and only to a file without
   assert.deepStrictEqual(JSON.parse(existing.toString()).walkthrough, { steps: [{ id: 'a', title: 'A' }] });
 });
 
+test('a plan is a draft unless the file says it is approved, and is written after the target with the plan instructions', () => {
+  const phase = (plan: unknown) => parseReview(JSON.stringify({ base: 'main', threads: [], plan })).plan;
+  assert.deepStrictEqual([phase('draft'), phase('approved'), phase('Approved'), phase(true), parseReview(JSON.stringify({ base: 'main' })).plan], ['draft', 'approved', 'draft', 'draft', undefined]);
+  const doc = new ReviewDocument(JSON.stringify({ threads: [], base: 'main', walkthrough: { steps: [{ id: 'a', title: 'A' }] }, notes: 1 }));
+  doc.addPlan();
+  const written = JSON.parse(doc.toString());
+  assert.deepStrictEqual(Object.keys(written), ['agentInstructions', 'title', 'description', 'base', 'target', 'plan', 'threads', 'walkthrough', 'notes']);
+  assert.deepStrictEqual([written.plan, written.agentInstructions, written.walkthrough], ['draft', PLAN_AGENT_INSTRUCTIONS, { steps: [{ id: 'a', title: 'A' }] }]);
+  // Asking for a plan again keeps the phase, and setting it changes only the phase
+  doc.setPlan('approved');
+  doc.addPlan();
+  assert.strictEqual(JSON.parse(doc.toString()).plan, 'approved');
+  const empty = new ReviewDocument(JSON.stringify({ base: 'main', threads: [] }));
+  empty.addPlan();
+  assert.deepStrictEqual(JSON.parse(empty.toString()).walkthrough, { steps: [] });
+  // The plan's instructions come before the walkthrough's, which they build on
+  assert.ok(PLAN_AGENT_INSTRUCTIONS.includes(PLAN_INSTRUCTIONS + ' If `walkthrough.steps` is empty'));
+  assert.ok(PLAN_AGENT_INSTRUCTIONS.endsWith(WALKTHROUGH_AGENT_INSTRUCTIONS.slice(WALKTHROUGH_AGENT_INSTRUCTIONS.indexOf('If `walkthrough.steps` is empty'))));
+});
+
 test('a file needs writing again when its instructions are not the ones for it, or a step id was filled in', () => {
   const rewrite = (file: object) => !!parseReview(JSON.stringify({ base: 'main', threads: [], ...file })).rewrite;
   assert.deepStrictEqual(
@@ -641,8 +663,10 @@ test('a file needs writing again when its instructions are not the ones for it, 
       rewrite({ agentInstructions: WALKTHROUGH_AGENT_INSTRUCTIONS, walkthrough: { steps: [{ id: 'a' }, { id: 3 }] } }),
       rewrite({ agentInstructions: WALKTHROUGH_AGENT_INSTRUCTIONS, walkthrough: { steps: [{ title: 'No id' }] } }),
       rewrite({ agentInstructions: WALKTHROUGH_AGENT_INSTRUCTIONS }),
+      rewrite({ agentInstructions: WALKTHROUGH_AGENT_INSTRUCTIONS, plan: 'draft', walkthrough: { steps: [] } }),
+      rewrite({ agentInstructions: PLAN_AGENT_INSTRUCTIONS, plan: 'draft', walkthrough: { steps: [] } }),
     ],
-    [false, true, true, true, false, true, true],
+    [false, true, true, true, false, true, true, true, false],
   );
 });
 

@@ -79,11 +79,15 @@ export interface Check {
   unapplied?: string[];
 }
 
+// Whether the review starts from the agent's plan, and whether the reviewer approved it, as the file says
+export type PlanPhase = 'draft' | 'approved';
+
 export interface ReviewData {
   title: string;
   description: string;
   base: string;
   target: string | null;
+  plan?: PlanPhase;
   threads: Thread[];
   // Entries in `threads` that could not be read
   unreadable?: number;
@@ -168,8 +172,8 @@ export const WALKTHROUGH_INSTRUCTIONS =
   'Give a step that only renames, moves, reformats or regenerates code "mechanical": true, and "renames": {"<old name>": "<new name>"} for the identifiers it renames. ' +
   'Add "attention" only for what needs a careful look or what you are unsure of. A thread with `step` is about that step.';
 
-export const WALKTHROUGH_AGENT_INSTRUCTIONS =
-  ABOUT +
+// The instructions of a file with a walkthrough after ABOUT, which those of a file with a plan share
+const WALKTHROUGH_REST =
   WALKTHROUGH_INSTRUCTIONS +
   ' ' +
   THREADS +
@@ -183,6 +187,23 @@ export const WALKTHROUGH_AGENT_INSTRUCTIONS =
   'and change nothing else: not the code, `title`, `description`, `walkthrough`, `checks` or other threads. ' +
   'As a review agent, do not edit `walkthrough`; use it to find your way, but review every change, also in mechanical steps and in code no step covers, and where a step misdescribes the code, open a thread as above with "step": "<id>". ' +
   END;
+
+export const WALKTHROUGH_AGENT_INSTRUCTIONS = ABOUT + WALKTHROUGH_REST;
+
+// What to do with a review that starts from the agent's plan, in a draft and once the reviewer approved it, ahead of
+// how to write and keep the walkthrough, which the plan is. In a draft it comes before what follows it, which is
+// about code.
+export const PLAN_INSTRUCTIONS =
+  '`plan` says this review starts from your plan; only the reviewer changes it. ' +
+  'While it is "draft", this paragraph comes before the rest of these instructions: change no code apart from what the reviewer asks you to write first, such as tests, and leave `checks` as it is; ' +
+  'write `walkthrough.steps` as your plan for the change the reviewer asked for (in your conversation or in a general comment), one step per part of the change, in the order to read it, ' +
+  'each with what you will change and why in `body`, in `code` the lines you will change as they are now ("<path>:<start>-<end>") and the files you will add ("<path>"), ' +
+  'and in `attention` what you want the reviewer to weigh in on; address each thread in your plan rather than in the code, and reply to it. ' +
+  'Once `plan` is "approved", build the plan, following the rest of these instructions: keep each step\'s `id`, keep the `title` and `body` of each step you build as planned, and point its `code` at your changes; ' +
+  'where you build a step differently, change the step and say why in it; put work the plan did not have in new steps; ' +
+  'and keep each step you did not build, saying why in its `body`. The reviewer sees how each step changed since they approved it.';
+
+export const PLAN_AGENT_INSTRUCTIONS = ABOUT + PLAN_INSTRUCTIONS + ' ' + WALKTHROUGH_REST;
 
 export type CommentKind = 'nit' | 'question' | 'blocking';
 
@@ -214,6 +235,14 @@ export const REVIEW_AGENT_PROMPT = 'Review the changes for the code review in ${
 // What to send the agent that made the change so it writes a walkthrough of it
 export const WALKTHROUGH_PROMPT =
   'Write the walkthrough for the code review in ${path}, and fill in its title, description and checks if they are empty. The file explains how. Do not change the code. Leave the existing threads as they are.';
+
+// The reviewer's comments that ask the agent for a plan and approve it, so that each round ends with the agent's reply
+export const PLAN_REQUEST = 'Please plan this change before you make it, as this file explains, and reply here once the plan is ready.';
+export const PLAN_APPROVED = 'I approve the plan. Please build it as this file explains, and reply here once it is built.';
+
+// What to send the agent, with the task, so it plans the change in the review before it makes it
+export const PLAN_PROMPT =
+  'Before you change any code, write your plan into the code review in ${path}, and fill in its title and description. The file explains how. Then wait until the reviewer approves the plan.';
 
 export function agentPrompt(template: string, filePath: string): string {
   checkPastable(filePath);
@@ -538,6 +567,7 @@ export class ReviewDocument {
       description: typeof raw.description === 'string' ? raw.description : '',
       base: raw.base,
       target: typeof raw.target === 'string' ? raw.target : null,
+      ...('plan' in raw ? { plan: raw.plan === 'approved' ? 'approved' : 'draft' } : {}),
       threads,
       ...(unreadable ? { unreadable } : {}),
       ...(walkthrough ? { walkthrough } : {}),
@@ -593,6 +623,17 @@ export class ReviewDocument {
   // Adds the empty walkthrough the walkthrough prompt asks the agent to fill in, unless the file has one
   addWalkthrough(): void {
     if (!('walkthrough' in this.raw)) this.raw.walkthrough = { steps: [] };
+  }
+
+  // Makes the review start from the agent's plan, a draft unless the file says otherwise, with an empty walkthrough
+  // for the agent to write it in
+  addPlan(): void {
+    if (!('plan' in this.raw)) this.raw.plan = 'draft';
+    this.addWalkthrough();
+  }
+
+  setPlan(phase: PlanPhase): void {
+    this.raw.plan = phase;
   }
 
   addThread(location: Pick<Thread, 'file' | 'side' | 'startLine' | 'endLine' | 'snippet' | 'step'>, comment: Comment): string {
@@ -651,13 +692,14 @@ export class ReviewDocument {
   }
 
   toString(): string {
-    const { agentInstructions, title, description, base, target, threads, walkthrough, ...rest } = this.raw;
+    const { agentInstructions, title, description, base, target, plan, threads, walkthrough, ...rest } = this.raw;
     const out = {
       agentInstructions: instructionsFor(this.raw),
       title: typeof title === 'string' ? title : '',
       description: typeof description === 'string' ? description : '',
       base,
       target: typeof target === 'string' ? target : null,
+      ...('plan' in this.raw ? { plan } : {}),
       threads: Array.isArray(threads) ? threads.map((t: any) => this.written(t)) : (threads ?? []),
       ...('walkthrough' in this.raw ? { walkthrough: Array.isArray(walkthrough?.steps) ? { ...walkthrough, steps: walkthrough.steps.map((s: any) => this.writtenStep(s)) } : walkthrough } : {}),
       ...rest,
@@ -711,8 +753,10 @@ function commentKey(threadId: string, commentId: string): string {
   return `${threadId}\n${commentId}`;
 }
 
-// The instructions Prereview writes into a file: with a `walkthrough` key, also how to write and keep it
+// The instructions Prereview writes into a file: with a `walkthrough` key, also how to write and keep it, and with a
+// `plan` key, also how to plan the change in it
 function instructionsFor(raw: any): string {
+  if ('plan' in raw) return PLAN_AGENT_INSTRUCTIONS;
   return 'walkthrough' in raw ? WALKTHROUGH_AGENT_INSTRUCTIONS : AGENT_INSTRUCTIONS;
 }
 
