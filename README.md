@@ -71,7 +71,7 @@ Prereview needs VS Code 1.99 or later and a local git repository. It is not publ
 
 You can keep several reviews at once, one per agent or branch. **Reviews** lists them with whose turn it is. Click one to switch.
 
-<img src="docs/assets/overview.png" width="880" alt="The review overview, with the agent's description and a thread waiting on you">
+<img src="docs/assets/overview.png" width="880" alt="The review overview, with the agent's description, its walkthrough of the change, the checks it reports and a thread waiting on you">
 
 <img src="docs/assets/comment.png" width="880" alt="A comment on a changed line, shown in the diff">
 
