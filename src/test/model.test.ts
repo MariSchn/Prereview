@@ -451,6 +451,11 @@ test('reviewMarkdown puts the walkthrough after the description and before the c
   // The empty walkthrough the prompt adds has no section
   const empty = parseReview(JSON.stringify({ title: 'T', base: 'main', target: null, threads: [], walkthrough: { steps: [] } }));
   assert.doesNotMatch(reviewMarkdown(empty, () => undefined, { summary: '', rows: [] }), /Walkthrough/);
+  // Text that is only whitespace leaves no empty code span behind
+  const blank = parseReview(JSON.stringify({ base: 'main', target: null, threads: [], walkthrough: { steps: [{ id: 's', title: ' ', attention: '  ', code: [{ file: 'a.ts', note: '  ' }] }] } }), { roots: ['/repo'] });
+  const text = reviewMarkdown(blank, () => undefined, { summary: '', rows: [] });
+  assert.match(text, /### 1\n\n- `a\.ts`\n/);
+  assert.doesNotMatch(text, /``/);
 });
 
 test('commentKind reads a nit:, question: or blocking: prefix', () => {

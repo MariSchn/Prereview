@@ -1412,22 +1412,28 @@ export interface Hint {
 // One-line hints in review diffs, on the first changed line of each entry, naming its step and note, and of each change
 // no step claims, except where the tour's `current` step shows its notes: a step's id, or null for the changes no step
 // claims. Hints on one line are joined.
-export function walkthroughHints(steps: Step[], files: ChangedFile[], hunks: Map<string, Hunk[]> | undefined, current?: string | null): Hint[] {
+// `shown` holds the places, as hintPlace gives them, where the tour shows a note instead
+export function walkthroughHints(steps: Step[], files: ChangedFile[], hunks: Map<string, Hunk[]> | undefined, shown = new Set<string>()): Hint[] {
   if (!steps.length) return [];
   const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
   const plan = tourSteps(steps, files, hunks, { present: new Set(), visited: new Set(), reviewed: () => false, since: () => undefined });
   const found = new Map<string, { file: string; line: number; texts: Set<string> }>();
   for (const t of plan) {
-    if ((t.step?.id ?? null) === current) continue;
     for (const stop of t.stops) {
+      const key = hintPlace(stop);
+      if (shown.has(key)) continue;
       const note = t.step?.code[stop.entry!].note;
-      const key = JSON.stringify([stop.file, stop.line]);
       const hint = found.get(key) ?? { file: stop.file, line: stop.line, texts: new Set<string>() };
       hint.texts.add(t.step ? `Step ${t.number}${t.step.untitled ? '' : ` · ${oneLine(t.step.title)}`}${note ? `: ${oneLine(note)}` : ''}` : 'Not in the walkthrough');
       found.set(key, hint);
     }
   }
   return [...found.values()].map(({ file, line, texts }) => ({ file, line, text: [...texts].join('; ') }));
+}
+
+// A stop's place for a hint: its file and line
+export function hintPlace(stop: { file: string; line: number }): string {
+  return JSON.stringify([stop.file, stop.line]);
 }
 
 // The tour's stops for the changes no step claims: one per hunk, or without hunks, one per file no step names

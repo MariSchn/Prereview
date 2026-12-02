@@ -286,18 +286,20 @@ function walkthroughMarkdown(written: ReviewData['walkthrough'], placed?: { step
   if (!list.length && !written.unreadable) return [];
   const count = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
   const inline = (text: string) => codeSpan(text.replace(/\s+/g, ' ').trim());
+  // Text that is only whitespace is left out, as an empty code span would show as two backticks
+  const has = (text?: string): text is string => !!text?.trim();
   const at = (file: string, s?: Span) => inline(s ? `${file}:${s.start}${s.end === s.start ? '' : `-${s.end}`}` : file);
   const out = [`## Walkthrough · ${count(list.length, 'step')}`, ''];
   list.forEach((step, i) => {
-    out.push(`### ${i + 1}${step.untitled ? '' : ` · ${inline(step.title)}`}${step.mechanical ? ' · Mechanical' : ''}`, '');
-    if (step.body) {
+    out.push(`### ${i + 1}${step.untitled || !has(step.title) ? '' : ` · ${inline(step.title)}`}${step.mechanical ? ' · Mechanical' : ''}`, '');
+    if (has(step.body)) {
       const fence = '`'.repeat(Math.max(3, ...(step.body.match(/`+/g) ?? []).map((run) => run.length + 1)));
       out.push(`${fence}markdown`, step.body, fence, '');
     }
-    if (step.attention) out.push(`Look closely: ${inline(step.attention)}`, '');
+    if (has(step.attention)) out.push(`Look closely: ${inline(step.attention)}`, '');
     for (const c of step.code) {
       const lines = c.startLine === undefined ? undefined : { start: c.startLine, end: c.endLine ?? c.startLine };
-      out.push(`- ${at(c.file, lines)}${c.note ? ` · ${inline(c.note)}` : ''}`);
+      out.push(`- ${at(c.file, lines)}${has(c.note) ? ` · ${inline(c.note)}` : ''}`);
     }
     if (step.unreadable) out.push(`- ${step.unreadable === 1 ? '1 entry' : `${step.unreadable} entries`} can't be read`);
     if (step.code.length || step.unreadable) out.push('');

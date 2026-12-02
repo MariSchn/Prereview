@@ -10,7 +10,7 @@ import { FileError, Thread, ThreadStatus, checkPastable, countStatuses, describe
 import { Overview, VIEW_TYPE, confirmDelete } from './overview';
 import { Review, ReviewChange, SCHEME, contentProvider, createReview, deleteReview } from './review';
 import { ReviewEntry, ReviewsView, Suggestion, allReviews, countsLabel, entryLabel, reviewRoot } from './reviewsView';
-import { Stop, TourStep, currentStop, steps, uncoveredChanges, walkthroughState } from './walkthrough';
+import { Stop, TourStep, currentStop, hintPlace, steps, uncoveredChanges, walkthroughState } from './walkthrough';
 
 const ACTIVE_KEY = 'prereview.activeReview';
 const TERMINAL_KEY = 'prereview.agentTerminal';
@@ -382,7 +382,7 @@ export class Controller implements vscode.Disposable {
     } else {
       this.notes.hide();
     }
-    this.comments.showTourStep(review && at && !this.notesHidden ? (at.step.step?.id ?? null) : undefined);
+    this.comments.showTourStops(new Set(review && at && !this.notesHidden ? at.step.stops.map(hintPlace) : []));
     void vscode.commands.executeCommand('setContext', 'prereview.inStep', documents);
   }
 

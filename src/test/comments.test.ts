@@ -186,10 +186,10 @@ test("hints in a review diff name each entry's step, and the changes no step cla
     fake.showEditors(review.baseUri('a.ts'), review.headUri('a.ts'));
     const [base, head] = fake.window.visibleTextEditors;
     assert.deepStrictEqual([hints(base), hints(head)], [[], [[3, 'Step 1 · One: Shouts'], [15, 'Not in the walkthrough']]]);
-    // The step whose notes the tour shows gets no hints
-    controller.showTourStep('one');
+    // Where the tour shows a note there's no hint
+    controller.showTourStops(new Set([JSON.stringify(['a.ts', 3])]));
     assert.deepStrictEqual(hints(head), [[15, 'Not in the walkthrough']]);
-    controller.showTourStep(null);
+    controller.showTourStops(new Set([JSON.stringify(['a.ts', 15])]));
     assert.deepStrictEqual(hints(head), [[3, 'Step 1 · One: Shouts']]);
     controller.dispose();
     fake.showEditors();

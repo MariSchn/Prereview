@@ -993,6 +993,12 @@ test('grouped by step, a file is under each step naming it, with ids of its own,
     assert.deepStrictEqual(boxes(view.getChildren()), [false, false, false, true]);
     const one = view.getChildren()[0];
     assert.deepStrictEqual(boxes(one.kind === 'folder' ? one.children : []), [false]);
+    const uncovered = view.getChildren().find((n) => n.kind === 'folder' && n.name === 'Not in the walkthrough');
+    assert.ok(uncovered?.kind === 'folder' && uncovered.children.length);
+    // Its folders have no box either; its files do, one by one
+    const folders = uncovered.kind === 'folder' ? uncovered.children.filter((n) => n.kind === 'folder') : [];
+    assert.ok(folders.length);
+    assert.deepStrictEqual(boxes(folders), folders.map(() => false));
     review.dispose();
     await review.idle();
   } finally {

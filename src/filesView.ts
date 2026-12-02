@@ -129,7 +129,7 @@ export class FilesView implements vscode.TreeDataProvider<TreeNode<ChangedFile>>
       }
       // A step's files are ticked one by one or with the step, as a file can have changes in other steps too; so are
       // the folders in it
-      if (group?.id || this.ids.get(node)?.startsWith('step:')) return item;
+      if (group?.id || /^(step:|uncovered\/)/.test(this.ids.get(node) ?? '')) return item;
       const viewed = flatten(node.children).every((f) => this.review!.viewState(f) === 'viewed');
       item.checkboxState = {
         state: viewed ? vscode.TreeItemCheckboxState.Checked : vscode.TreeItemCheckboxState.Unchecked,

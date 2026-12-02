@@ -38,6 +38,7 @@ import {
   uncoveredChanges,
   unsafeNames,
   valueRenames,
+  hintPlace,
   walkthroughHints,
   walkthroughState,
   writtenEntries,
@@ -249,7 +250,7 @@ test("hints name the step and note at each entry's first changed line, and the c
     { ...entries('cart', [{ file: 'a.ts', startLine: 10, endLine: 11, note: 'total()\nand more' }, { file: 'README.md' }]), title: 'The\ncart' },
     entries('api', [{ file: 'b.ts' }, { file: 'gone.ts' }, { file: 'a.ts', startLine: 11, endLine: 11 }]),
   ];
-  const hints = (current?: string | null) => walkthroughHints(list, files, hunks, current).map((h) => [h.file, h.line, h.text]);
+  const hints = (shown?: [string, number][]) => walkthroughHints(list, files, hunks, new Set((shown ?? []).map(([file, line]) => hintPlace({ file, line })))).map((h) => [h.file, h.line, h.text]);
   assert.deepStrictEqual(hints(), [
     // An unchanged file has no diff to show a hint in
     ['a.ts', 10, 'Step 1 · The cart: total() and more'],
@@ -258,8 +259,9 @@ test("hints name the step and note at each entry's first changed line, and the c
     ['a.ts', 11, 'Step 2 · api'],
     ['a.ts', 30, 'Not in the walkthrough'],
   ]);
-  assert.deepStrictEqual(hints('cart').map((h) => h[2]), ['Step 2 · api', 'Step 2 · api', 'Step 2 · api', 'Not in the walkthrough']);
-  assert.deepStrictEqual(hints(null).map((h) => h[2]), ['Step 1 · The cart: total() and more', 'Step 2 · api', 'Step 2 · api', 'Step 2 · api']);
+  // Only where the tour shows a note there's no hint, such as at a re-reviewed step's changed stops but not its others
+  assert.deepStrictEqual(hints([['a.ts', 10]]).map((h) => h[2]), ['Step 2 · api', 'Step 2 · api', 'Step 2 · api', 'Not in the walkthrough']);
+  assert.deepStrictEqual(hints([['a.ts', 30]]).map((h) => h[2]), ['Step 1 · The cart: total() and more', 'Step 2 · api', 'Step 2 · api', 'Step 2 · api']);
   // Without a walkthrough there are no hints
   assert.deepStrictEqual(walkthroughHints([], files, undefined), []);
   // Steps naming the same line share its hint, and a step without a title goes by its number

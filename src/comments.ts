@@ -76,7 +76,8 @@ export class CommentsController implements vscode.Disposable {
     after: { color: new vscode.ThemeColor('prereview.walkthroughHintForeground'), margin: '0 0 0 2em' },
   });
   // The step whose notes the tour shows, null for the changes no step claims, and the hints at the other steps' code
-  private tourStep?: string | null;
+  // Where the tour shows notes, so the code there gets no hints
+  private noted = new Set<string>();
   private stepHints: Hint[] = [];
   private readonly listeners: vscode.Disposable[];
   private review?: Review;
@@ -201,14 +202,14 @@ export class CommentsController implements vscode.Disposable {
       }
     }
     this.decorateThreads();
-    this.stepHints = walkthroughHints(review.placedSteps(), review.files, review.hunks, this.tourStep);
+    this.stepHints = walkthroughHints(review.placedSteps(), review.files, review.hunks, this.noted);
     this.decorateSteps();
   }
 
-  // The tour shows the notes of this step, so its code gets no hints
-  showTourStep(step: string | null | undefined): void {
-    if (step === this.tourStep) return;
-    this.tourStep = step;
+  // The tour shows notes at these places, as hintPlace gives them, so the code there gets no hints
+  showTourStops(places: Set<string>): void {
+    if ([...places].join('\n') === [...this.noted].join('\n')) return;
+    this.noted = places;
     this.render();
   }
 
