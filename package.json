@@ -197,6 +197,12 @@
         "category": "Prereview"
       },
       {
+        "command": "prereview.openSinceApproved",
+        "title": "Open Changes Since Plan Approved",
+        "category": "Prereview",
+        "icon": "$(history)"
+      },
+      {
         "command": "prereview.continueWalkthrough",
         "title": "Continue Walkthrough",
         "category": "Prereview",
@@ -1012,6 +1018,10 @@
         },
         {
           "command": "prereview.reopenPlan",
+          "when": "prereview.plan == approved"
+        },
+        {
+          "command": "prereview.openSinceApproved",
           "when": "prereview.plan == approved"
         },
         {

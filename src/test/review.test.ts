@@ -998,6 +998,68 @@ test("an approval is of the plan in the file and happens once, reopening takes i
   }
 });
 
+test('a step is built by changes under it since the approval, not by tests written first or changes made before the plan', async () => {
+  const r = await repo({ 'a.ts': lines(...numbered(20)), 'shared.ts': lines(...numbered(20)) });
+  try {
+    // Before the plan: tests the reviewer asked for first, and a change the reviewer didn't view
+    r.write('a.test.ts', lines('test one'));
+    const early = numbered(20);
+    early[0] = 'early';
+    r.write('shared.ts', lines(...early));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    await review.handOffForPlan();
+    agentWrites(
+      review,
+      (data) =>
+        (data.walkthrough = {
+          steps: [
+            { id: 'tests', title: 'Tests', code: ['a.test.ts'] },
+            { id: 'top', title: 'Top', code: ['shared.ts:1-3'] },
+            { id: 'bottom', title: 'Bottom', code: ['shared.ts:15-18'] },
+            { id: 'a', title: 'A', code: ['a.ts:5-6'] },
+            { id: 'gone', title: 'Gone', code: ['a.ts:10'] },
+          ],
+        }),
+    );
+    await until(() => steps(review.data).length === 5 && !!review.coverage());
+    await review.setViewed(review.files.filter((f) => f.path === 'a.test.ts'), true);
+    await review.approvePlan();
+    assert.deepStrictEqual((await review.planFacts())?.notBuilt, ['tests', 'top', 'bottom', 'a', 'gone']);
+    // The agent builds under `bottom` in the file changed before the plan, and under `a`, drops one step, rewrites one
+    // and adds one
+    const shared = [...early];
+    shared[15] = 'built';
+    r.write('shared.ts', lines(...shared));
+    const a = numbered(20);
+    a[4] = 'five';
+    r.write('a.ts', lines(...a));
+    agentWrites(review, (data) => {
+      data.walkthrough.steps = data.walkthrough.steps.filter((s: any) => s.id !== 'gone');
+      data.walkthrough.steps.find((s: any) => s.id === 'a').title = 'A, differently';
+      data.walkthrough.steps.push({ id: 'new', title: 'New', code: ['a.ts:5'] });
+    });
+    await until(() => steps(review.data).some((s) => s.id === 'new'));
+    await review.refresh();
+    const facts = (await review.planFacts())!;
+    assert.deepStrictEqual(facts.notBuilt, ['tests', 'top']);
+    assert.deepStrictEqual(
+      [[...facts.changes.changed.keys()], [...facts.changes.added], facts.changes.dropped.map((d) => [d.number, d.step.id])],
+      [['a'], ['new'], [[5, 'gone']]],
+    );
+    // Of the files changed at approval, only the ones viewed then are approved ones that changed since
+    assert.deepStrictEqual(review.approvedChangedSince(), []);
+    r.write('a.test.ts', lines('test one', 'weakened'));
+    await review.refresh();
+    assert.deepStrictEqual(review.approvedChangedSince().map((f) => f.path), ['a.test.ts']);
+    const [left] = review.sinceApprovedUris(review.approvedChangedSince()[0]);
+    assert.strictEqual(JSON.parse(left.query).blob, review.approval!.blobs['a.test.ts']);
+    review.dispose();
+    await review.idle();
+  } finally {
+    r.cleanup();
+  }
+});
+
 test('the round that builds the plan is told from the file, so a window that did not approve it flags no step for being built either', async () => {
   const r = await repo({ 'a.ts': lines('old') });
   try {

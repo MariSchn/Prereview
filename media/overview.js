@@ -1189,9 +1189,38 @@
       }),
       w.steps.map((s) => part(`step:${s.id}`, [s, s.id === open, state.files.length, state.plan?.phase], () => stepRow(s, s.id === open))),
     );
+    // How the code holds to the plan approved in this window
+    const facts = w.plan;
+    const planFacts =
+      facts && (facts.summary || facts.files.length || facts.dropped.length)
+        ? part('plan-facts', facts, () =>
+            h(
+              'div',
+              { class: 'walkthrough-section plan-facts' },
+              facts.summary ? hintFact(facts.summary) : null,
+              facts.files.length
+                ? hintFact(
+                    h('span', {}, `Changed since you approved the plan: ${facts.files.join(', ')}`),
+                    button('Show changes since approved', 'ghost', command('openSinceApproved'), 'history', 'since-approved'),
+                  )
+                : null,
+              facts.dropped.length
+                ? [
+                    h('div', { class: 'section-label' }, 'Dropped from the plan'),
+                    h(
+                      'ul',
+                      { class: 'entries' },
+                      facts.dropped.map((d) => h('li', { class: 'entry' }, h('span', { class: 'step-number' }, d.number), h('span', { class: 'entry-note' }, d.title))),
+                    ),
+                  ]
+                : null,
+            ),
+          )
+        : null;
     return place(card, [
       head,
       planRow,
+      planFacts,
       resume,
       w.budget ? part('walkthrough-budget', w.budget, () => h('div', { class: 'walkthrough-section budget' }, icon('prereview', 'mark'), h('span', {}, w.budget))) : null,
       w.unreadable ? part('walkthrough-unreadable', w.unreadable, () => unreadableRow(`${plural(w.unreadable, 'step')} in the walkthrough can't be read.`)) : null,
@@ -1328,6 +1357,9 @@
           ? h('span', { class: 'pill fact', title: "Code this step points at changed since the agent described it, and the agent didn't update the step" }, icon('prereview', 'mark'), 'Changed since described')
           : null,
         s.change === 'rewritten' ? h('span', { class: 'pill fact', title: 'The agent rewrote this step since you handed off' }, icon('prereview', 'mark'), 'Note updated') : null,
+        s.plan?.notBuilt ? h('span', { class: 'pill fact', title: 'No code under this step changed since you approved the plan' }, icon('prereview', 'mark'), 'Not built') : null,
+        s.plan?.changed ? h('span', { class: 'pill fact', title: 'What this step says changed since you approved the plan' }, icon('prereview', 'mark'), 'Changed since approved') : null,
+        s.plan?.added ? h('span', { class: 'pill fact', title: "The plan you approved didn't have this step" }, icon('prereview', 'mark'), 'Not in the approved plan') : null,
         s.state === 'changed'
           ? h('span', { class: 'pill fact', title: 'The step or the code it points at changed since you marked it reviewed' }, icon('prereview', 'mark'), 'Changed since reviewed')
           : null,
@@ -1345,6 +1377,14 @@
             'div',
             { class: 'step-body' },
             s.body ? linkify(h('div', { class: 'markdown', html: s.body })) : null,
+            s.plan?.changed
+              ? h(
+                  'div',
+                  { class: 'suggestion' },
+                  h('div', { class: 'suggestion-head' }, icon('prereview', 'mark'), h('span', { class: 'muted' }, 'Changed since you approved the plan: what it said then, and what it says now')),
+                  miniDiff(s.plan.changed.removed, s.plan.changed.added, s.plan.changed.more),
+                )
+              : null,
             s.nothing ? fact(h('span', {}, 'Nothing changes here any more.')) : null,
             s.changedFiles
               ? fact(

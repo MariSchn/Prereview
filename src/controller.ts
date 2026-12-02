@@ -6,7 +6,7 @@ import { CommentsController, ReviewComment, WalkthroughNotes } from './comments'
 import { TreeNode, flatten } from './fileTree';
 import { FileItem, FilesView, Grouping } from './filesView';
 import { ChangedFile, branches, commitOf, defaultBase, git, gitVersion, repoRoot, submodules, worktrees } from './git';
-import { FileError, Thread, ThreadStatus, checkPastable, countStatuses, describeFileError, hasControlCharacter, reviewMarkdown, tildify, unlinked } from './model';
+import { FileError, Placed, Thread, ThreadStatus, checkPastable, countStatuses, describeFileError, hasControlCharacter, reviewMarkdown, tildify, unlinked } from './model';
 import { Overview, VIEW_TYPE, confirmDelete } from './overview';
 import { Review, ReviewChange, SCHEME, contentProvider, createReview, deleteReview } from './review';
 import { ReviewEntry, ReviewsView, Suggestion, allReviews, countsLabel, entryLabel, reviewRoot } from './reviewsView';
@@ -640,7 +640,7 @@ export class Controller implements vscode.Disposable {
         return pos && { start: pos.start, end: pos.end };
       },
       checks,
-      review && { steps: review.placedSteps(), uncovered: uncoveredChanges(review.placedSteps(), review.files, review.coverage()) },
+      review && { steps: review.placedSteps(), uncovered: uncoveredChanges(review.placedSteps(), review.files, review.coverage()), plan: await planMarkdown(review) },
     );
     return { text, checks: checks.rows };
   }
@@ -852,6 +852,16 @@ export class Controller implements vscode.Disposable {
         if (!resources.length) return vscode.window.showInformationMessage('Nothing changed since you handed the review to the agent.');
         return vscode.commands.executeCommand('vscode.changes', `Since hand-off: ${review.title}`, resources);
       }),
+      command('prereview.openSinceApproved', () => {
+        const review = this.review;
+        if (!review) return;
+        const resources = review.ordered(review.approvedChangedSince()).map((f) => {
+          const uris = review.sinceApprovedUris(f);
+          return [uris[1], ...uris];
+        });
+        if (!resources.length) return vscode.window.showInformationMessage('None of the files you viewed changed since you approved the plan.');
+        return vscode.commands.executeCommand('vscode.changes', `Since approved: ${review.title}`, resources);
+      }),
       command('prereview.openUnviewedChanges', () => {
         const review = this.review;
         if (!review) return;
@@ -926,6 +936,14 @@ function statusText(counts: Record<ThreadStatus, number>, failing: number): stri
 }
 
 // Where to start in a step: its first stop not visited, or its first
+// How the open review's steps hold to the plan approved in its window, for Copy as Markdown
+async function planMarkdown(review: Review): Promise<Placed['plan']> {
+  const facts = await review.planFacts();
+  if (!facts) return undefined;
+  const { changes, notBuilt } = facts;
+  return { notBuilt: notBuilt ?? [], changed: [...changes.changed.keys()], added: [...changes.added], dropped: changes.dropped.map((d) => d.step.title) };
+}
+
 function firstStop(step: TourStep, visited: string[]): Stop {
   return step.stops.find((s) => !visited.includes(s.key)) ?? step.stops[0];
 }

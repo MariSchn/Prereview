@@ -19,7 +19,7 @@ import {
   unlinked,
   withoutSuggestion,
 } from './model';
-import { planHash } from './plan';
+import { approvedStep, notBuiltRequest, planHash, stepText, textDiff } from './plan';
 import { Position, Review } from './review';
 import { Claim, checkLabel, currentStop, entryFlag, filesInSteps, fixRequest, hunkSpan, moveLabel, notInWalkthrough, stepFiles, stopKeys, steps, threadInStep, walkthroughState } from './walkthrough';
 
@@ -61,7 +61,7 @@ interface ThreadView {
 }
 
 export const VIEW_TYPE = 'prereview.overview';
-const COMMANDS = ['openAllChanges', 'openAllSinceViewed', 'openSinceHandoff', 'openUnviewedChanges', 'finishReview', 'refresh', 'sendWalkthroughPromptToTerminal', 'sendPlanPromptToTerminal', 'runChecks', 'stopChecks'];
+const COMMANDS = ['openAllChanges', 'openAllSinceViewed', 'openSinceHandoff', 'openUnviewedChanges', 'finishReview', 'refresh', 'sendWalkthroughPromptToTerminal', 'sendPlanPromptToTerminal', 'openSinceApproved', 'runChecks', 'stopChecks'];
 const CONTEXT = 2;
 
 export async function confirmDelete(): Promise<boolean> {
@@ -449,6 +449,11 @@ export class Overview implements vscode.Disposable {
       };
     });
     const changes = list.map((s) => review.stepChange(s));
+    // How the steps hold to the plan approved in this window
+    const facts = await review.planFacts();
+    const against = facts?.changes;
+    const notBuilt = facts?.notBuilt ?? [];
+    const approvedFiles = review.approvedChangedSince();
     const states = list.map((s) => review.stepState(s));
     // A step without changed files doesn't count toward progress
     const counted = list.map((s) => stepFiles(s, files).length > 0);
@@ -478,7 +483,20 @@ export class Overview implements vscode.Disposable {
         // Notes don't show while comments are turned off; the card then follows the tour
         notesOff: vscode.workspace.getConfiguration('comments').get<boolean>('visible') === false,
       },
-      fix: fixRequest(stale, uncovered.flatMap((u) => u.mentions)),
+      fix: [fixRequest(stale, uncovered.flatMap((u) => u.mentions)), notBuiltRequest(notBuilt)].filter(Boolean).join(' ') || undefined,
+      plan: against && {
+        // Of the approved steps still in the plan, how many have code since the approval, once that is known
+        summary: [
+          facts.notBuilt ? `${list.length - against.added.size - notBuilt.length} of ${list.length - against.added.size} approved steps built` : '',
+          against.changed.size ? `${against.changed.size} changed since approved` : '',
+          against.added.size ? `${against.added.size} added` : '',
+          against.dropped.length ? `${against.dropped.length} dropped` : '',
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        dropped: against.dropped.map((d) => ({ number: d.number, title: d.step.title || `Step ${d.number}` })),
+        files: approvedFiles.map((f) => f.path),
+      },
       steps: await Promise.all(
         list.map(async (s, i) => {
           const sizes = covered?.steps[i];
@@ -541,6 +559,17 @@ export class Overview implements vscode.Disposable {
             nothing: !draft && !!sizes && flags.some((f) => f === undefined) && sizes.claims.every((n, k) => flags[k] !== undefined || !n),
             change: change?.kind,
             changedFiles: change?.kind === 'stale' ? change.files : undefined,
+            plan: against && {
+              added: against.added.has(s.id),
+              notBuilt: notBuilt.includes(s.id),
+              // What the step said when the plan was approved, as a diff with what it says now
+              changed: against.changed.has(s.id)
+                ? (() => {
+                    const { removed, added } = textDiff(stepText(against.changed.get(s.id)!), stepText(approvedStep(s)));
+                    return { removed: removed.slice(0, MINI_DIFF), added: added.slice(0, MINI_DIFF), more: Math.max(removed.length - MINI_DIFF, 0) + Math.max(added.length - MINI_DIFF, 0) };
+                  })()
+                : undefined,
+            },
             canOpen: stepFiles(s, files).length > 0,
             open: threads.filter((t) => !t.resolved).length,
             threads: threads.map((t) => ({ id: t.id, status: threadStatus(t), author: authorName(t.comments[0]?.author ?? ''), text: excerpt(t.comments[0]?.body ?? '') })),

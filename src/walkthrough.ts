@@ -120,8 +120,9 @@ export interface Claim {
 }
 
 export interface StepCoverage {
-  // How many hunks each entry claims
+  // How many hunks each entry claims, and the hunks the step claims, each with the first of its entries claiming it
   claims: number[];
+  claimed: Claim[];
   // The lines of the hunks the step claims
   added: number;
   deleted: number;
@@ -219,6 +220,7 @@ export function coverage(steps: Step[], files: ChangedFile[], hunks: Map<string,
       const claimed = [...found].map(([hunk, { file, entry }]): Claim => ({ file: file.path, entry, hunk }));
       return {
         claims: counts,
+        claimed,
         added,
         deleted,
         large: added + deleted > LARGE,
