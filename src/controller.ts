@@ -4,18 +4,19 @@ import * as vscode from 'vscode';
 import { CheckRow, Checks, failingLabel } from './checks';
 import { CommentsController, ReviewComment, WalkthroughNotes } from './comments';
 import { TreeNode, flatten } from './fileTree';
-import { FileItem, FilesView } from './filesView';
+import { FileItem, FilesView, Grouping } from './filesView';
 import { ChangedFile, branches, commitOf, defaultBase, git, gitVersion, repoRoot, submodules, worktrees } from './git';
 import { FileError, Thread, ThreadStatus, checkPastable, countStatuses, describeFileError, hasControlCharacter, reviewMarkdown, tildify, unlinked } from './model';
 import { Overview, VIEW_TYPE, confirmDelete } from './overview';
 import { Review, ReviewChange, SCHEME, contentProvider, createReview, deleteReview } from './review';
 import { ReviewEntry, ReviewsView, Suggestion, allReviews, countsLabel, entryLabel, reviewRoot } from './reviewsView';
-import { Stop, TourStep, currentStop, steps, walkthroughState } from './walkthrough';
+import { Stop, TourStep, currentStop, steps, uncoveredChanges, walkthroughState } from './walkthrough';
 
 const ACTIVE_KEY = 'prereview.activeReview';
 const TERMINAL_KEY = 'prereview.agentTerminal';
 const REVIEW_AGENT_TERMINAL_KEY = 'prereview.reviewAgentTerminal';
 const HIDE_VIEWED_KEY = 'prereview.hideViewed';
+const GROUPING_KEY = 'prereview.grouping';
 const NOTES_HIDDEN_KEY = 'prereview.notesHidden';
 
 // Which prompt to give an agent: the agent's, the review agent's, or the one asking the agent for a walkthrough
@@ -100,7 +101,7 @@ export class Controller implements vscode.Disposable {
         },
       }),
       vscode.window.onDidChangeActiveTextEditor((editor) => {
-        this.reveal(editor?.document.uri);
+        this.reveal(editor && this.review?.fileOf(editor.document.uri));
         this.updateActiveFile();
       }),
       // Threads in a file that is on screen count as looked at
@@ -125,6 +126,8 @@ export class Controller implements vscode.Disposable {
     ];
     this.files.hideViewed = context.workspaceState.get<boolean>(HIDE_VIEWED_KEY) ?? false;
     void vscode.commands.executeCommand('setContext', 'prereview.hidingViewed', this.files.hideViewed);
+    this.files.grouping = context.workspaceState.get<Grouping>(GROUPING_KEY) ?? 'folder';
+    void vscode.commands.executeCommand('setContext', 'prereview.grouping', this.files.grouping);
     this.notesHidden = context.workspaceState.get<boolean>(NOTES_HIDDEN_KEY) ?? false;
     void vscode.commands.executeCommand('setContext', 'prereview.notesHidden', this.notesHidden);
     this.restored = this.restore();
@@ -321,11 +324,15 @@ export class Controller implements vscode.Disposable {
     this.reviewsTree.badge = awaiting ? { value: awaiting, tooltip: `${awaiting} thread${awaiting === 1 ? '' : 's'} awaiting you` } : undefined;
   }
 
-  // Selects the file of the active diff in Changed Files
-  private reveal(uri?: vscode.Uri): void {
-    const file = uri && this.review?.fileOf(uri);
-    const node = file && this.files.nodeOf(file.path);
-    if (node && this.tree.visible) void Promise.resolve(this.tree.reveal(node, { select: true, focus: false })).catch(() => undefined);
+  // Selects a file in Changed Files. Grouped by step, a file is under each step naming it: the tour selects it under its
+  // current step, and elsewhere a file already selected stays selected where it is.
+  private reveal(file?: ChangedFile): void {
+    if (!file || !this.tree.visible) return;
+    const selected = this.tree.selection[0];
+    // Grouped by step, a file selected under one of its steps stays there
+    if (this.files.grouping === 'step' && !this.touring && selected?.kind === 'file' && selected.file.path === file.path) return;
+    const node = this.files.nodeOf(file.path, this.touring ? (this.review!.tour.step ?? null) : undefined);
+    if (node) void Promise.resolve(this.tree.reveal(node, { select: true, focus: false })).catch(() => undefined);
   }
 
   // The active review, or the given one, as Markdown, with the lines its threads are on now
@@ -375,6 +382,7 @@ export class Controller implements vscode.Disposable {
     } else {
       this.notes.hide();
     }
+    this.comments.showTourStep(review && at && !this.notesHidden ? (at.step.step?.id ?? null) : undefined);
     void vscode.commands.executeCommand('setContext', 'prereview.inStep', documents);
   }
 
@@ -396,6 +404,8 @@ export class Controller implements vscode.Disposable {
       await vscode.commands.executeCommand('vscode.diff', ...review.sinceReviewedUris(step, file), title, { preview: true, selection, viewColumn });
     } else await openDiff(review, file, selection, beside);
     await this.updateTour();
+    // The diff may already be open, as when the tour moves on in the same file, so no editor change reveals the file
+    this.reveal(file);
   }
 
   // Opens the current stop, or the first stop of the first step not reviewed
@@ -583,7 +593,14 @@ export class Controller implements vscode.Disposable {
     this.files.refresh();
   }
 
-  // The active review, or the given one, as Markdown, with its checks as the Checks card shows them
+  private setGrouping(grouping: Grouping): void {
+    this.files.grouping = grouping;
+    void this.context.workspaceState.update(GROUPING_KEY, grouping);
+    void vscode.commands.executeCommand('setContext', 'prereview.grouping', grouping);
+    this.files.refresh();
+  }
+
+  // The active review, or the given one, as Markdown, with its checks as the Checks card shows them and its walkthrough
   private async markdown(entry?: ReviewEntry): Promise<{ text: string; checks: CheckRow[] } | undefined> {
     const review = entry && entry.filePath !== this.review?.filePath ? undefined : this.review;
     // A file that can't be read has no comments to copy, unless it is the active review, which keeps the last ones read
@@ -598,6 +615,7 @@ export class Controller implements vscode.Disposable {
         return pos && { start: pos.start, end: pos.end };
       },
       checks,
+      review && { steps: review.placedSteps(), uncovered: uncoveredChanges(review.placedSteps(), review.files, review.coverage()) },
     );
     return { text, checks: checks.rows };
   }
@@ -797,6 +815,8 @@ export class Controller implements vscode.Disposable {
       }),
       command('prereview.hideViewedFiles', () => this.setHideViewed(true)),
       command('prereview.showViewedFiles', () => this.setHideViewed(false)),
+      command('prereview.groupByStep', () => this.setGrouping('step')),
+      command('prereview.groupByFolder', () => this.setGrouping('folder')),
       command('prereview.openReviewFile', async (entry?: { filePath: string; error?: FileError }) => {
         const filePath = entry?.filePath ?? this.review?.filePath;
         if (!filePath) return;

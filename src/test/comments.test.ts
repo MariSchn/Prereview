@@ -156,6 +156,108 @@ test("the tour's notes sit above their code without a reply box, link mentions t
   }
 });
 
+test("hints in a review diff name each entry's step, and the changes no step claims, except where the tour shows notes", async () => {
+  const root = tempDir();
+  const numbered = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`);
+  try {
+    await git(root, ['init', '-q', '-b', 'main']);
+    await git(root, ['config', 'user.email', 't@t']);
+    await git(root, ['config', 'user.name', 't']);
+    fs.writeFileSync(path.join(root, 'a.ts'), numbered.join('\n') + '\n');
+    await git(root, ['add', '.']);
+    await git(root, ['commit', '-qm', 'base']);
+    fs.mkdirSync(path.join(root, '.prereview'));
+    fs.writeFileSync(path.join(root, '.prereview', '.gitignore'), '*\n');
+    fs.writeFileSync(path.join(root, 'a.ts'), numbered.map((l, i) => (i === 2 || i === 14 ? l.toUpperCase() : l)).join('\n') + '\n');
+    const review = await Review.open(root, 'main', null, new fake.Memento());
+    const data = JSON.parse(fs.readFileSync(review.filePath, 'utf8'));
+    fs.writeFileSync(review.filePath, JSON.stringify({ ...data, walkthrough: { steps: [{ id: 'one', title: 'One', code: [{ file: 'a.ts', startLine: 3, endLine: 3, note: 'Shouts' }] }] } }));
+    await review.refresh();
+    for (let i = 0; i < 100 && !review.coverage(); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+    const controller = new CommentsController(fake.Uri.file('/media') as any);
+    controller.setReview(review);
+    // The file on disk shows hints only while its review diff is on show
+    fake.showEditors(review.headUri('a.ts'));
+    const hints = (editor: any) =>
+      [...editor.decorations].flatMap(([type, list]: [any, any[]]) =>
+        type.options.after?.color.id === 'prereview.walkthroughHintForeground' ? list.map((d) => [d.range.start.line + 1, d.renderOptions.after.contentText]) : [],
+      );
+    assert.deepStrictEqual(hints(fake.window.visibleTextEditors[0]), []);
+    fake.showEditors(review.baseUri('a.ts'), review.headUri('a.ts'));
+    const [base, head] = fake.window.visibleTextEditors;
+    assert.deepStrictEqual([hints(base), hints(head)], [[], [[3, 'Step 1 · One: Shouts'], [15, 'Not in the walkthrough']]]);
+    // The step whose notes the tour shows gets no hints
+    controller.showTourStep('one');
+    assert.deepStrictEqual(hints(head), [[15, 'Not in the walkthrough']]);
+    controller.showTourStep(null);
+    assert.deepStrictEqual(hints(head), [[3, 'Step 1 · One: Shouts']]);
+    controller.dispose();
+    fake.showEditors();
+    review.dispose();
+    await review.idle();
+  } finally {
+    removeDir(root);
+  }
+});
+
+test('grouped by step, the tour selects its file under the current step, also when the next stop is in the same diff', async () => {
+  const root = tempDir();
+  const numbered = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`);
+  try {
+    await git(root, ['init', '-q', '-b', 'main']);
+    await git(root, ['config', 'user.email', 't@t']);
+    await git(root, ['config', 'user.name', 't']);
+    fs.writeFileSync(path.join(root, 'a.ts'), numbered.join('\n') + '\n');
+    await git(root, ['add', '.']);
+    await git(root, ['commit', '-qm', 'base']);
+    fs.mkdirSync(path.join(root, '.prereview'));
+    fs.writeFileSync(path.join(root, '.prereview', '.gitignore'), '*\n');
+    fs.writeFileSync(path.join(root, 'a.ts'), numbered.map((l, i) => ([2, 9, 17].includes(i) ? l.toUpperCase() : l)).join('\n') + '\n');
+    fake.workspace.workspaceFolders = [{ uri: fake.Uri.file(root) }];
+    const state = new fake.Memento();
+    const filePath = await createReview(root, 'main', null, state);
+    const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const walkthrough = { steps: [{ id: 'one', title: 'One', code: ['a.ts:3'] }, { id: 'two', title: 'Two', code: ['a.ts:10'] }] };
+    fs.writeFileSync(filePath, JSON.stringify({ ...data, walkthrough }));
+    const contexts: Record<string, unknown> = {};
+    const listeners = [
+      fake.commands.registerCommand('setContext', (key: string, value: unknown) => (contexts[key] = value)),
+      fake.commands.registerCommand('vscode.diff', () => undefined),
+    ];
+    let controller = new Controller({ workspaceState: state, extensionUri: fake.Uri.file(root) } as any);
+    await controller.restored;
+    const review = (await controller.open(filePath))!;
+    for (let i = 0; i < 100 && !review.coverage(); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+    const { tree, files } = controller as any;
+    const revealed: string[] = [];
+    tree.visible = true;
+    tree.reveal = async (node: any) => {
+      while (files.getParent(node)) node = files.getParent(node);
+      revealed.push(node.name);
+    };
+    await fake.commands.executeCommand('prereview.groupByStep');
+    assert.deepStrictEqual([contexts['prereview.grouping'], files.grouping], ['step', 'step']);
+    // Each stop is in the diff already open, so only the tour moving on reveals its file
+    await fake.commands.executeCommand('prereview.continueWalkthrough');
+    await fake.commands.executeCommand('prereview.nextStop');
+    await fake.commands.executeCommand('prereview.nextStop');
+    assert.deepStrictEqual(revealed, ['Step 1 · One', 'Step 2 · Two', 'Not in the walkthrough']);
+    controller.dispose();
+    await review.idle();
+    // The grouping is kept for the workspace
+    controller = new Controller({ workspaceState: state, extensionUri: fake.Uri.file(root) } as any);
+    await controller.restored;
+    assert.strictEqual((controller as any).files.grouping, 'step');
+    const reopened = (controller as any).review;
+    controller.dispose();
+    await reopened?.idle();
+    for (const listener of listeners) listener.dispose();
+  } finally {
+    fake.workspace.workspaceFolders = undefined;
+    removeDir(root);
+  }
+});
+
 test('V on a stop walks the tour: a step is reviewed once each of its stops was visited, then come the changes no step claims', async () => {
   const root = tempDir();
   const numbered = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`);

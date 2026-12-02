@@ -35,8 +35,10 @@ import {
   stopKeys,
   threadInStep,
   tourSteps,
+  uncoveredChanges,
   unsafeNames,
   valueRenames,
+  walkthroughHints,
   walkthroughState,
   writtenEntries,
 } from '../walkthrough';
@@ -234,6 +236,52 @@ test('the tour takes the steps in order, then the changes no step claims, then t
     ],
   );
   assert.deepStrictEqual([steps[0].stops[0].key, steps[2].stops[0].key], [stopKeys(list[1])[0], hunkKey('a.ts', hunks.get('a.ts')!, hunks.get('a.ts')![1])]);
+});
+
+test("hints name the step and note at each entry's first changed line, and the changes no step claims, except where the tour shows notes", () => {
+  const files = [changed('a.ts'), changed('b.ts'), { ...changed('gone.ts'), status: 'D' as const }];
+  const hunks = new Map([
+    ['a.ts', [lines(10, 2), lines(30, 1)]],
+    ['b.ts', [lines(5, 1)]],
+    ['gone.ts', [{ start: 0, added: 0, deleted: 4 }]],
+  ]);
+  const list = [
+    { ...entries('cart', [{ file: 'a.ts', startLine: 10, endLine: 11, note: 'total()\nand more' }, { file: 'README.md' }]), title: 'The\ncart' },
+    entries('api', [{ file: 'b.ts' }, { file: 'gone.ts' }, { file: 'a.ts', startLine: 11, endLine: 11 }]),
+  ];
+  const hints = (current?: string | null) => walkthroughHints(list, files, hunks, current).map((h) => [h.file, h.line, h.text]);
+  assert.deepStrictEqual(hints(), [
+    // An unchanged file has no diff to show a hint in
+    ['a.ts', 10, 'Step 1 · The cart: total() and more'],
+    ['b.ts', 5, 'Step 2 · api'],
+    ['gone.ts', 1, 'Step 2 · api'],
+    ['a.ts', 11, 'Step 2 · api'],
+    ['a.ts', 30, 'Not in the walkthrough'],
+  ]);
+  assert.deepStrictEqual(hints('cart').map((h) => h[2]), ['Step 2 · api', 'Step 2 · api', 'Step 2 · api', 'Not in the walkthrough']);
+  assert.deepStrictEqual(hints(null).map((h) => h[2]), ['Step 1 · The cart: total() and more', 'Step 2 · api', 'Step 2 · api', 'Step 2 · api']);
+  // Without a walkthrough there are no hints
+  assert.deepStrictEqual(walkthroughHints([], files, undefined), []);
+  // Steps naming the same line share its hint, and a step without a title goes by its number
+  const same = [entries('one', [{ file: 'b.ts' }]), { ...entries('two', [{ file: 'b.ts', note: 'Its use' }]), title: 'Step 2', untitled: true }];
+  assert.deepStrictEqual(walkthroughHints(same, files, hunks).filter((h) => h.file === 'b.ts').map((h) => h.text), ['Step 1 · one; Step 2: Its use']);
+});
+
+test('the changes no step claims are listed by file in the reading order, with their lines where a step names the file', () => {
+  const files = [changed('a.ts'), changed('b.ts'), changed('c.ts'), changed('yarn.lock', true)];
+  const hunks = new Map([
+    ['a.ts', [lines(10, 2), lines(30, 1)]],
+    ['b.ts', [lines(5, 1)]],
+    ['c.ts', [lines(1, 1)]],
+    ['yarn.lock', [lines(1, 1)]],
+  ]);
+  const list = [entries('one', [{ file: 'c.ts' }, { file: 'a.ts', startLine: 10, endLine: 11 }])];
+  assert.deepStrictEqual(uncoveredChanges(list, files, coverage(list, files, hunks)), [
+    { file: 'a.ts', lines: [{ start: 30, end: 30 }] },
+    { file: 'b.ts', lines: [] },
+  ]);
+  // Without hunks, the files no step names
+  assert.deepStrictEqual(uncoveredChanges(list, files, undefined), [{ file: 'b.ts', lines: [] }]);
 });
 
 test("a note goes above the entry's first changed line, after the line a deletion follows, or above the entry without changes", () => {

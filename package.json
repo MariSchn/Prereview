@@ -274,6 +274,18 @@
         "icon": "$(eye)"
       },
       {
+        "command": "prereview.groupByStep",
+        "title": "Group by Step",
+        "category": "Prereview",
+        "icon": "$(list-ordered)"
+      },
+      {
+        "command": "prereview.groupByFolder",
+        "title": "Group by Folder",
+        "category": "Prereview",
+        "icon": "$(list-tree)"
+      },
+      {
         "command": "prereview.openSinceComment",
         "title": "Show Changes Since My Comment",
         "icon": "$(history)"
@@ -497,6 +509,16 @@
           "highContrast": "editorCodeLens.foreground",
           "highContrastLight": "editorCodeLens.foreground"
         }
+      },
+      {
+        "id": "prereview.walkthroughHintForeground",
+        "description": "Color of the hint after a change in a review diff that names its walkthrough step, or says no step explains it.",
+        "defaults": {
+          "dark": "editorCodeLens.foreground",
+          "light": "editorCodeLens.foreground",
+          "highContrast": "editorCodeLens.foreground",
+          "highContrastLight": "editorCodeLens.foreground"
+        }
       }
     ],
     "menus": {
@@ -570,6 +592,16 @@
           "command": "prereview.showViewedFiles",
           "when": "view == prereview.files && prereview.active && prereview.hidingViewed",
           "group": "navigation@6"
+        },
+        {
+          "command": "prereview.groupByStep",
+          "when": "view == prereview.files && prereview.hasWalkthrough && prereview.grouping != step",
+          "group": "3_view@1"
+        },
+        {
+          "command": "prereview.groupByFolder",
+          "when": "view == prereview.files && prereview.hasWalkthrough && prereview.grouping == step",
+          "group": "3_view@1"
         },
         {
           "command": "prereview.copyReviewPath",
@@ -1009,6 +1041,14 @@
         {
           "command": "prereview.showViewedFiles",
           "when": "prereview.active && prereview.hidingViewed"
+        },
+        {
+          "command": "prereview.groupByStep",
+          "when": "prereview.hasWalkthrough && prereview.grouping != step"
+        },
+        {
+          "command": "prereview.groupByFolder",
+          "when": "prereview.hasWalkthrough && prereview.grouping == step"
         }
       ]
     },

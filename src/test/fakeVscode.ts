@@ -79,7 +79,15 @@ export class Range {
 
 export class MarkdownString {
   isTrusted?: unknown;
-  constructor(readonly value = '') {}
+  constructor(public value = '') {}
+  appendText(text: string): this {
+    this.value += text;
+    return this;
+  }
+  appendMarkdown(text: string): this {
+    this.value += text;
+    return this;
+  }
 }
 
 export enum ColorThemeKind {
@@ -168,6 +176,17 @@ export class TabInputTextDiff {
     readonly original: Uri,
     readonly modified: Uri,
   ) {}
+}
+
+export enum TreeItemCollapsibleState {
+  None = 0,
+  Collapsed = 1,
+  Expanded = 2,
+}
+
+export enum TreeItemCheckboxState {
+  Unchecked = 0,
+  Checked = 1,
 }
 
 export class TreeItem {
@@ -291,7 +310,7 @@ export class Terminal {
 
 export const window = {
   terminals: [] as Terminal[],
-  createTreeView: () => ({ dispose() {}, reveal: async () => {}, visible: false, onDidChangeCheckboxState: never }),
+  createTreeView: () => ({ dispose() {}, reveal: async () => {}, visible: false, selection: [], onDidChangeCheckboxState: never }),
   createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
   registerFileDecorationProvider: () => ({ dispose() {} }),
   registerWebviewPanelSerializer: () => ({ dispose() {} }),
@@ -309,7 +328,7 @@ export const window = {
   onDidChangeTextEditorSelection: never,
   visibleTextEditors: [] as unknown[],
   tabGroups: { all: [] as { activeTab?: { input: unknown } }[], onDidChangeTabs: changeTabs.event, onDidChangeTabGroups: never },
-  createTextEditorDecorationType: () => ({ dispose() {} }),
+  createTextEditorDecorationType: (options: unknown) => ({ options, dispose() {} }),
   showInputBox: async (options?: { validateInput?: (value: string) => string | undefined }) => {
     const value = inputs.shift();
     const error = value === undefined ? undefined : options?.validateInput?.(value);
@@ -436,7 +455,10 @@ export function showTabs(...inputs: unknown[]): void {
 
 // Shows editors on these documents. VS Code reports the text box of each comment widget as an editor too.
 export function showEditors(...uris: Uri[]): void {
-  window.visibleTextEditors = uris.map((uri) => ({ document: { uri }, selection: new Range(0, 0, 0, 0), setDecorations() {} }));
+  window.visibleTextEditors = uris.map((uri) => {
+    const decorations = new Map<unknown, unknown[]>();
+    return { document: { uri }, selection: new Range(0, 0, 0, 0), decorations, setDecorations: (type: unknown, options: unknown[]) => decorations.set(type, options) };
+  });
   changeVisibleEditors.fire(window.visibleTextEditors);
 }
 

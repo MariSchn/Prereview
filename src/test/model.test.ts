@@ -373,6 +373,86 @@ test('reviewMarkdown lists the checks as the Checks card shows them, their agent
   assert.doesNotMatch(reviewMarkdown({ ...data, unreadableChecks: 0 }, () => undefined, { summary: 'Nothing reported yet', rows: [] }), /Checks/);
 });
 
+test('reviewMarkdown puts the walkthrough after the description and before the checks, its agent text in code spans and blocks', () => {
+  const walkthrough = {
+    steps: [
+      {
+        id: 'cart',
+        title: 'The cart @team #12',
+        body: 'Uses `total()`:\n\n```ts\nx()\n```\nSee https://example.com',
+        attention: 'Rounded once,\n\nafter tax',
+        code: [{ file: 'src/cart.ts', startLine: 40, endLine: 96, note: 'applyDiscount() for @someone' }, 'src/pricing.ts:12', 'test/cart.test.ts', { file: 'x.ts', lines: '1-2' }],
+      },
+      { mechanical: true, code: ['src/money.ts'] },
+      'not a step',
+    ],
+  };
+  const data = parseReview(JSON.stringify({ title: 'T', description: 'D', base: 'main', target: null, threads: [], walkthrough, checks: [{ name: 'Tests', result: 'passed' }] }));
+  const rows = [{ name: 'Tests', status: 'Reported passed by the agent' }];
+  const uncovered = [
+    { file: 'src/legacy/promo.ts', lines: [] },
+    { file: 'src/api/checkout.ts', lines: [{ start: 140, end: 141 }, { start: 150, end: 150 }] },
+  ];
+  const placed = (data.walkthrough as Walkthrough).steps.map((s, i) => (i ? s : { ...s, code: [{ ...s.code[0], startLine: 42, endLine: 98 }, ...s.code.slice(1)] }));
+  assert.strictEqual(
+    reviewMarkdown(data, () => undefined, { summary: '1 reported', rows }, { steps: placed, uncovered }),
+    [
+      '# T',
+      '',
+      'main ↔ working tree',
+      '',
+      'D',
+      '',
+      '## Walkthrough · 2 steps',
+      '',
+      '### 1 · `The cart @team #12`',
+      '',
+      '````markdown',
+      'Uses `total()`:',
+      '',
+      '```ts',
+      'x()',
+      '```',
+      'See https://example.com',
+      '````',
+      '',
+      'Look closely: `Rounded once, after tax`',
+      '',
+      // Entries where their code is now
+      '- `src/cart.ts:42-98` · `applyDiscount() for @someone`',
+      '- `src/pricing.ts:12`',
+      '- `test/cart.test.ts`',
+      "- 1 entry can't be read",
+      '',
+      // A step without a title goes by its number
+      '### 2 · Mechanical',
+      '',
+      '- `src/money.ts`',
+      '',
+      "1 step in the review file can't be read",
+      '',
+      '### Not in the walkthrough',
+      '',
+      '- `src/legacy/promo.ts`',
+      '- `src/api/checkout.ts:140-141`, `src/api/checkout.ts:150`',
+      '',
+      '## Checks · 1 reported',
+      '',
+      '- **`Tests`** · Reported passed by the agent',
+      '',
+    ].join('\n'),
+  );
+  // A review that isn't open gives its steps as written, and nothing about the changes
+  const closed = reviewMarkdown(data, () => undefined, { summary: '', rows: [] });
+  assert.match(closed, /`src\/cart\.ts:40-96`/);
+  assert.doesNotMatch(closed, /Not in the walkthrough/);
+  const unreadable = parseReview(JSON.stringify({ title: 'T', base: 'main', target: null, threads: [], walkthrough: [] }));
+  assert.match(reviewMarkdown(unreadable, () => undefined, { summary: '', rows: [] }), /## Walkthrough\n\nThe walkthrough in the review file can't be read\./);
+  // The empty walkthrough the prompt adds has no section
+  const empty = parseReview(JSON.stringify({ title: 'T', base: 'main', target: null, threads: [], walkthrough: { steps: [] } }));
+  assert.doesNotMatch(reviewMarkdown(empty, () => undefined, { summary: '', rows: [] }), /Walkthrough/);
+});
+
 test('commentKind reads a nit:, question: or blocking: prefix', () => {
   assert.deepStrictEqual(['nit: rename', 'Question: why?', ' blocking: leaks', 'nitpick', 'a nit: no'].map(commentKind), ['nit', 'question', 'blocking', undefined, undefined]);
 });
