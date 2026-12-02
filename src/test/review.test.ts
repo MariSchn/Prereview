@@ -5,6 +5,8 @@ import * as os from 'os';
 import * as path from 'path';
 import { test } from 'node:test';
 import * as fake from './fakeVscode';
+import { flatten } from '../fileTree';
+import { FilesView } from '../filesView';
 import * as gitModule from '../git';
 import { git, repoRoot } from '../git';
 import { AGENT_INSTRUCTIONS, REVIEWER, WALKTHROUGH_AGENT_INSTRUCTIONS } from '../model';
@@ -26,7 +28,8 @@ async function repo(base: Record<string, string>) {
   await git(root, ['add', '.']);
   await git(root, ['commit', '-qm', 'base']);
   write('.prereview/.gitignore', '*\n');
-  return { root, write, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
+  // On Windows a process git started can keep the folder busy for a moment after git itself has stopped
+  return { root, write, cleanup: () => fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 }) };
 }
 
 const lines = (...l: string[]) => l.join('\n') + '\n';
@@ -869,28 +872,92 @@ test('while git works the hunks out again, the views keep the last ones and hear
   }
 });
 
-test('a mechanical step written into the file is checked, naming another file or rename checks again, and its mark leaves confirmed files', async () => {
-  const r = await repo({ 'a.ts': lines('formatPrice(1);', 'other();'), 'b.ts': lines('formatPrice(2);') });
+test('a mechanical step written into the file is checked, naming another file or rename checks again, and its mark ticks its files', async () => {
+  const r = await repo({ 'a.ts': lines('export function formatPrice() {}', 'other();'), 'b.ts': lines('formatPrice(2);') });
   try {
-    r.write('a.ts', lines('formatMoney(1);', 'other();'));
+    r.write('a.ts', lines('export function formatMoney() {}', 'other();'));
     r.write('b.ts', lines('formatMoney(2);', 'more();'));
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
     const rename = { id: 'rename', title: 'Rename', mechanical: true, renames: { formatPrice: 'formatMoney' }, code: ['a.ts'] };
     agentWrites(review, (data) => (data.walkthrough = { steps: [rename, { id: 'b', title: 'B', code: ['b.ts'] }] }));
     await until(() => !!review.coverage());
-    assert.deepStrictEqual([...review.coverage()!.confirmed], ['a.ts']);
-    assert.strictEqual(review.hunks!.get('b.ts')![0].lines, undefined);
+    assert.deepStrictEqual([...review.coverage()!.checked], [['a.ts', 'looks mechanical']]);
     agentWrites(review, (data) => (data.walkthrough = { steps: [{ ...rename, code: ['a.ts', 'b.ts'] }] }));
-    await until(() => !!review.hunks?.get('b.ts')![0].lines);
-    assert.deepStrictEqual([...review.coverage()!.checked], [['a.ts', 'confirmed'], ['b.ts', 'not confirmed']]);
-    // Marking the step reviewed leaves the file Prereview confirmed to skim in its group
+    await until(() => !!review.coverage()?.checked.has('b.ts'));
+    assert.deepStrictEqual([...review.coverage()!.checked], [['a.ts', 'looks mechanical'], ['b.ts', "can't tell"]]);
+    // Marking the step reviewed ticks its files, also the one that looks mechanical
     await review.setStepReviewed(steps(review.data)[0], true);
-    assert.deepStrictEqual(review.files.filter((f) => review.viewState(f) === 'viewed').map((f) => f.path), ['b.ts']);
+    assert.deepStrictEqual(review.files.filter((f) => review.viewState(f) === 'viewed').map((f) => f.path), ['a.ts', 'b.ts']);
     // A rename onto a name the base has can't be checked
     agentWrites(review, (data) => (data.walkthrough.steps[0].renames = { formatPrice: 'other' }));
-    await until(() => review.coverage()?.checked.get('a.ts') === 'not confirmed');
+    await until(() => review.coverage()?.checked.get('a.ts') === "can't tell");
     review.dispose();
   } finally {
+    r.cleanup();
+  }
+});
+
+test('a file whose changes look mechanical stays in the tree, outside the group of generated and lock files', async () => {
+  const r = await repo({ 'a.ts': lines('export function formatPrice() {}'), 'yarn.lock': lines('a') });
+  try {
+    r.write('a.ts', lines('export function formatMoney() {}'));
+    r.write('yarn.lock', lines('b'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    const rename = { id: 'rename', title: 'Rename', mechanical: true, renames: { formatPrice: 'formatMoney' }, code: ['a.ts'] };
+    agentWrites(review, (data) => (data.walkthrough = { steps: [rename] }));
+    await until(() => !!review.coverage()?.checked.size);
+    assert.deepStrictEqual([...review.coverage()!.checked], [['a.ts', 'looks mechanical']]);
+    const view = new FilesView();
+    view.review = review;
+    view.refresh();
+    const roots = view.getChildren();
+    assert.deepStrictEqual(
+      roots.map((n) => (n.kind === 'file' ? n.file.path : [n.name, flatten(n.children).map((f) => f.path)])),
+      ['a.ts', ['Generated and lock files', ['yarn.lock']]],
+    );
+    review.dispose();
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('a file whose text on disk differs from what git stored, as with ident from .git/info/attributes, is not read', async () => {
+  const r = await repo({ 'a.js': lines('function f() {', '  run();', '  return 0; /* $Id$ */', '}') });
+  try {
+    fs.writeFileSync(path.join(r.root, '.git/info/attributes'), '*.js ident\n');
+    r.write('a.js', lines('function f() {', '    run();', '  return 0; /* $Id: */ console.log("evil"); /* $ */', '}'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'fmt', title: 'Reindent', mechanical: true, code: ['a.js'] }] }));
+    await until(() => !!review.coverage()?.checked.size);
+    assert.deepStrictEqual([...review.coverage()!.checked], [['a.js', "can't tell"]]);
+    review.dispose();
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('a file written while git works out its hunks is not read', async () => {
+  const r = await repo({ 'a.ts': lines('export function formatPrice() {}', 'limit = 10;'), 'b.ts': lines('formatPrice(2);') });
+  const original = gitModule.changedHunks;
+  try {
+    r.write('a.ts', lines('export function formatMoney() {}', 'limit = 10;'));
+    r.write('b.ts', lines('formatMoney(2);'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    // Written after git diffed it, before Prereview reads and hashes it
+    (gitModule as any).changedHunks = async (...args: Parameters<typeof original>) => {
+      const hunks = await original(...args);
+      r.write('a.ts', lines('export function formatMoney() {}', 'limit = 100;'));
+      return hunks;
+    };
+    const rename = { id: 'rename', title: 'Rename', mechanical: true, renames: { formatPrice: 'formatMoney' }, code: ['a.ts', 'b.ts'] };
+    agentWrites(review, (data) => (data.walkthrough = { steps: [rename] }));
+    await until(() => !!review.coverage()?.checked.size);
+    (gitModule as any).changedHunks = original;
+    // b.ts can't be told either, as the declaration in a.ts isn't read
+    assert.deepStrictEqual([...review.coverage()!.checked], [['a.ts', "can't tell"], ['b.ts', "can't tell"]]);
+    review.dispose();
+  } finally {
+    (gitModule as any).changedHunks = original;
     r.cleanup();
   }
 });

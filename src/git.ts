@@ -100,8 +100,14 @@ export async function generatedPaths(cwd: string, paths: string[]): Promise<Set<
   const generated = new Set(paths.filter((p) => LOCK_FILES.test(p)));
   const rest = paths.filter((p) => !generated.has(p));
   if (!rest.length) return generated;
-  // With -z, each answer is the path, the attribute and its value
-  const parts = (await git(cwd, ['check-attr', '-z', '--stdin', 'linguist-generated'], rest.join('\0') + '\0').catch(() => '')).split('\0');
+  // Marks from the repository's info/attributes, which no diff shows, aren't trusted: with any rule there, only lock
+  // files count
+  const info = await git(cwd, ['rev-parse', '--git-path', 'info/attributes']).then((out) => fs.readFile(path.resolve(cwd, out.trim()), 'utf8')).catch(() => '');
+  if (info.split('\n').some((line) => line.trim() && !line.trim().startsWith('#'))) return generated;
+  // With -z, each answer is the path, the attribute and its value; the user's attributes file, which no diff shows
+  // either and the repository's config can point anywhere, isn't read
+  const args = ['-c', 'core.attributesFile=', 'check-attr', '-z', '--stdin', 'linguist-generated'];
+  const parts = (await git(cwd, args, rest.join('\0') + '\0').catch(() => '')).split('\0');
   for (let i = 0; i + 2 < parts.length; i += 3) if (parts[i + 2] === 'set' || parts[i + 2] === 'true') generated.add(parts[i]);
   return generated;
 }
@@ -287,6 +293,8 @@ export async function ignoredPaths(cwd: string, paths: string[]): Promise<Set<st
 interface Hashed {
   size: number;
   mtimeMs: number;
+  ctimeMs: number;
+  ino: number;
   id: string;
 }
 
@@ -300,7 +308,7 @@ export async function hashObjects(dir: string, files: string[], write: boolean, 
   const ids: (string | undefined)[] = [];
   const regular: number[] = [];
   // Taken before hashing, so a write while git reads the file can't be cached as the version it hashed
-  const stats: { size: number; mtimeMs: number }[] = [];
+  const stats: Omit<Hashed, 'id'>[] = [];
   await Promise.all(
     files.map(async (file, i) => {
       const full = path.join(dir, file);
@@ -312,9 +320,11 @@ export async function hashObjects(dir: string, files: string[], write: boolean, 
           const known = hashed.get(cacheKey(full, global));
           // A file changed within the same mtime tick as it was hashed can look unchanged, so recent ones are hashed again
           const settled = Date.now() - stat.mtimeMs > 2000;
-          if (!write && settled && known?.size === stat.size && known.mtimeMs === stat.mtimeMs) ids[i] = known.id;
+          // The change time too, which a write can't set back as it can the modification time
+          const same = known?.size === stat.size && known.mtimeMs === stat.mtimeMs && known.ctimeMs === stat.ctimeMs && known.ino === stat.ino;
+          if (!write && settled && same) ids[i] = known!.id;
           else regular.push(i);
-          stats[i] = stat;
+          stats[i] = { size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, ino: stat.ino };
         }
       } catch {
         ids[i] = undefined;
@@ -333,7 +343,7 @@ export async function hashObjects(dir: string, files: string[], write: boolean, 
     }
     regular.forEach((i, k) => {
       ids[i] = out[k];
-      if (out[k]) remember(hashed, cacheKey(path.join(dir, files[i]), global), { size: stats[i].size, mtimeMs: stats[i].mtimeMs, id: out[k]! });
+      if (out[k]) remember(hashed, cacheKey(path.join(dir, files[i]), global), { ...stats[i], id: out[k]! });
     });
   }
   return ids;
@@ -421,8 +431,8 @@ export interface Hunk {
   id?: string;
   // Its lines differ only in leading or trailing whitespace, which VS Code's diff doesn't mark by default
   whitespace?: true;
-  // Its removed and added lines, kept only for the files asked for
-  lines?: { removed: string[]; added: string[] };
+  // Its removed and added lines, kept only for the files asked for, and the line the removed ones start at
+  lines?: { removed: string[]; added: string[]; from: number };
   // Its file's header changes the mode, as for a rename that also makes it executable
   mode?: true;
 }
@@ -463,28 +473,56 @@ export async function changedHunks(
 // Whether a word occurs as a whole word in the files of a commit or, in a checkout, of its tracked and untracked files,
 // with `base`'s attributes, as for changedHunks; also when git can't tell
 export async function hasWord(root: string, base: string, where: { ref?: string; dir?: string }, word: string): Promise<boolean> {
+  return (await grepLines(root, base, where, ['-w', '-F', '-e', word]))?.length !== 0;
+}
+
+export interface GrepLine {
+  file: string;
+  line: number;
+  text: string;
+}
+
+// The lines git grep finds with these options in the files of a commit or, in a checkout, of its tracked and untracked
+// files, limited to `paths`, with `base`'s attributes, as for changedHunks; undefined when git can't tell or finds
+// a binary file
+export async function grepLines(root: string, base: string, where: { ref?: string; dir?: string }, options: string[], paths: string[] = []): Promise<GrepLine[] | undefined> {
   const attr = hasAttrSource(await gitVersion()) ? [`--attr-source=${rev(base)}`] : [];
-  const grep = [...attr, 'grep', '-w', '-q', '-F', '-e', word];
-  const found = (out: Promise<string>) => out.then(() => true, (e: GitError) => e.exitCode !== 1);
+  const grep = (extra: string[], ref: string[]) => [...attr, 'grep', '-n', '-z', ...options, ...extra, ...ref, '--', ...paths];
+  const read = (out: Promise<string>, prefix = '') =>
+    out.then(
+      (text) => {
+        const found: GrepLine[] = [];
+        for (const record of text.split('\n').filter(Boolean)) {
+          const [file, line, ...rest] = record.split('\0');
+          if (!rest.length || !file.startsWith(prefix) || !/^\d+$/.test(line)) return undefined;
+          found.push({ file: file.slice(prefix.length), line: Number(line), text: rest.join('\0') });
+        }
+        return found;
+      },
+      (e: GitError) => (e.exitCode === 1 ? [] : undefined),
+    );
   const { dir } = where;
-  if (!dir) return found(git(root, [...grep, rev(where.ref!), '--']));
+  if (!dir) return read(git(root, grep([], [rev(where.ref!)])), `${where.ref}:`);
   const run: Git = (args, input, options) => git(dir, args, input, options);
   // --untracked skips tracked files that match an ignore pattern, so both are asked
   return withOwnIndex(dir, [], async (index) => {
     if (index) await unhide(run, index);
-    return (await found(run(grep, undefined, { env: index }))) || found(run([...grep, '--untracked'], undefined, { env: index }));
-  }).catch(() => true);
+    const both = await Promise.all([read(run(grep([], []), undefined, { env: index })), read(run(grep(['--untracked'], []), undefined, { env: index }))]);
+    if (!both[0] || !both[1]) return undefined;
+    return [...new Map([...both[0], ...both[1]].map((m) => [`${m.file}\0${m.line}`, m])).values()];
+  }).catch(() => undefined);
 }
 
-const HUNK = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+const HUNK = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
 // The hunks of each file in a patch, by its new path or, if it was deleted, its old one; no hunks for a file with a
 // header that can't be read
 function parsePatch(out: string): Map<string, { deleted: boolean; mode?: boolean; hunks?: Hunk[] }> {
   const found = new Map<string, { deleted: boolean; mode?: boolean; hunks?: Hunk[] }>();
   let file: { line: string; from?: string; to?: string; deleted: boolean; mode?: boolean; header: boolean; hunks?: Hunk[] } | undefined;
-  // The lines of the hunk being read
+  // The lines of the hunk being read, and the line its removed ones start at
   let body: { removed: string[]; added: string[] } | undefined;
+  let from: number | undefined;
   const close = () => {
     const hunk = file?.hunks?.[file.hunks.length - 1];
     const lines = body;
@@ -493,7 +531,7 @@ function parsePatch(out: string): Map<string, { deleted: boolean; mode?: boolean
     if (!lines || !hunk) return;
     const { removed, added } = lines;
     hunk.id = createHash('sha1').update(JSON.stringify(lines)).digest('hex');
-    hunk.lines = lines;
+    hunk.lines = { ...lines, from: from! };
     if (removed.length && removed.length === added.length && removed.every((l, i) => l.trim() === added[i].trim())) hunk.whitespace = true;
   };
   const finish = () => {
@@ -516,8 +554,9 @@ function parsePatch(out: string): Map<string, { deleted: boolean; mode?: boolean
       file.header = false;
       const m = HUNK.exec(line);
       if (!m) file.hunks = undefined;
-      else file.hunks?.push({ start: Number(m[2]), added: Number(m[3] ?? 1), deleted: Number(m[1] ?? 1) });
+      else file.hunks?.push({ start: Number(m[3]), added: Number(m[4] ?? 1), deleted: Number(m[2] ?? 1) });
       body = { removed: [], added: [] };
+      from = m ? Number(m[1]) : undefined;
     } else if (body) {
       if (line.startsWith('-')) body.removed.push(line.slice(1));
       else if (line.startsWith('+')) body.added.push(line.slice(1));

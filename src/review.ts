@@ -2,7 +2,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { orderFiles } from './fileTree';
-import { ChangedFile, Hunk, blobIds, catBlob, changedFiles, changedHunks, generatedPaths, git, hashObjects, ignoredPaths, mergeBase, revParse, show, worktreeList, worktrees } from './git';
+import { ChangedFile, Hunk, blobIds, catBlob, changedFiles, changedHunks, generatedPaths, git, hashObjects, ignoredPaths, mapLimit, mergeBase, revParse, show, worktreeList, worktrees } from './git';
 import { listReviews } from './reviewsView';
 import {
   AGENT_PROMPT,
@@ -36,7 +36,9 @@ import {
   unlinked,
 } from './model';
 import {
+  Checking,
   Coverage,
+  FileText,
   SavedRecord,
   StepChange,
   StepMark,
@@ -46,10 +48,13 @@ import {
   TourStep,
   changedFileOf,
   checkableRenames,
+  reflection,
+  valueRenames,
   completedFiles,
   coverage,
   entryLines,
   existingFiles,
+  fileText,
   followedRecord,
   hunkKey,
   isStopOf,
@@ -284,10 +289,10 @@ export class Review implements vscode.Disposable {
   // What the hunks were worked out for, and a count of the times that changed
   private hunksFor?: string;
   private hunksVersion = 0;
-  // What checking the mechanical steps took when the hunks were worked out, and the declared renames it can check
+  // What checking the mechanical steps took when the hunks were worked out, and what Prereview checks them with
   private mechanicalFor?: string;
-  private renamable = new Set<string>();
-  private covered?: { steps: Step[]; files: ChangedFile[]; hunks: Map<string, Hunk[]>; renamable: Set<string>; coverage: Coverage };
+  private checking: Checking = { renamable: new Set(), texts: new Map() };
+  private covered?: { steps: Step[]; files: ChangedFile[]; hunks: Map<string, Hunk[]>; checking: Checking; coverage: Coverage };
   // The steps the reviewer marked reviewed, by id
   private marks: Record<string, StepMark>;
   // The steps of `data` with their entries on the lines their code is on now, and by step id, the files where code
@@ -671,9 +676,9 @@ export class Review implements vscode.Disposable {
     const { files, hunks } = this;
     if (!hunks) return undefined;
     const list = this.placedSteps();
-    const { renamable } = this;
-    if (this.covered?.steps !== list || this.covered.files !== files || this.covered.hunks !== hunks || this.covered.renamable !== renamable) {
-      this.covered = { steps: list, files, hunks, renamable, coverage: coverage(list, files, hunks, renamable) };
+    const { checking } = this;
+    if (this.covered?.steps !== list || this.covered.files !== files || this.covered.hunks !== hunks || this.covered.checking !== checking) {
+      this.covered = { steps: list, files, hunks, checking, coverage: coverage(list, files, hunks, checking) };
     }
     return this.covered.coverage;
   }
@@ -786,22 +791,14 @@ export class Review implements vscode.Disposable {
     });
   }
 
-  // Of these files, the ones not yet viewed that every step naming them is reviewed for, with each hunk no step claims
-  // visited, apart from those Prereview confirmed every change of, which are left to skim in their group
+  // Of these files, the ones not yet viewed that every step naming them is reviewed for, with each hunk no step claims visited
   completed(files: ChangedFile[]): ChangedFile[] {
     const { hunks } = this;
-    const covered = this.coverage();
-    if (!hunks || !covered) return [];
+    if (!hunks) return [];
     const visited = new Set(this.tourState.visited);
     const list = this.placedSteps();
-    const done = completedFiles(
-      list,
-      (s) => this.stepState(s) === 'reviewed',
-      files,
-      hunks,
-      (file, h) => visited.has(hunkKey(file, hunks.get(file)!, h)) || covered.checks.get(h)?.result === 'confirmed',
-    );
-    return done.filter((f) => this.viewState(f) !== 'viewed' && !covered.confirmed.has(f.path));
+    const done = completedFiles(list, (s) => this.stepState(s) === 'reviewed', files, hunks, (file, h) => visited.has(hunkKey(file, hunks.get(file)!, h)));
+    return done.filter((f) => this.viewState(f) !== 'viewed');
   }
 
   private async saveMarks(marks: Record<string, StepMark>): Promise<void> {
@@ -1162,13 +1159,20 @@ export class Review implements vscode.Disposable {
     if (key === this.hunksFor && !this.coverageError) return;
     // The last hunks stay until these replace them, so the views keep showing coverage while git runs
     let hunks: Map<string, Hunk[]> | undefined;
-    let renamable = new Set<string>();
+    let checking: Checking = { renamable: new Set(), texts: new Map() };
     let error: string | undefined;
     if (key) {
       const target = { ref: this.targetDir ? undefined : this.targetSha, dir: this.targetDir };
       try {
-        hunks = await changedHunks(this.root, this.baseSha, target, this.files, new Set(needs.files));
-        renamable = await checkableRenames(this.root, this.baseSha, target, needs.renames);
+        // With renames, the lines of every file, to find what else binds a new name
+        const keep = needs.renames.length ? this.files.map((f) => f.path) : needs.files;
+        hunks = await changedHunks(this.root, this.baseSha, target, this.files, new Set(keep));
+        const renamable = await checkableRenames(this.root, this.baseSha, target, needs.renames, hunks);
+        const [asValue, reflected] = needs.renames.length
+          ? await Promise.all([valueRenames(this.root, this.baseSha, needs.renames), reflection(this.root, this.baseSha, target)])
+          : [new Set<string>(), new Set<string>()];
+        const texts = await this.mechanicalTexts(needs.files);
+        checking = { renamable, texts, asValue, reflection: reflected };
       } catch (e) {
         error = (e as Error).message;
       }
@@ -1176,8 +1180,31 @@ export class Review implements vscode.Disposable {
     if (key !== this.hunksFor) this.hunksVersion++;
     this.hunksFor = key;
     this.hunks = hunks;
-    this.renamable = renamable;
+    this.checking = checking;
     this.coverageError = error;
+  }
+
+  // The two versions of each of these changed files, which tell their code from their literals, the one under review
+  // read from: in a checkout the one on disk, stored so it can be read as it was hashed, and left out when it isn't the
+  // one hashed before git worked out the hunks, as lines written since are in no hunk, or when git's filters stored
+  // other text than is on disk, as `ident` from .git/info/attributes can, apart from line endings
+  private async mechanicalTexts(paths: string[]): Promise<Map<string, FileText>> {
+    const files = paths.flatMap((p) => this.files.find((f) => f.path === p && f.status !== 'D') ?? []);
+    const ids = this.targetDir ? await hashObjects(this.targetDir, files.map((f) => f.path), true) : files.map((f) => f.blob);
+    const texts = new Map<string, FileText>();
+    await mapLimit(
+      files.map((f, i) => [f, ids[i]] as const),
+      8,
+      async ([f, id]) => {
+        if (!id || f.status === 'A' || (this.targetDir && id !== this.blobs.get(f.path))) return;
+        const disk = this.targetDir ? fs.readFile(path.join(this.targetDir, f.path), 'utf8') : undefined;
+        const read = await Promise.all([show(this.root, this.baseSha, f.oldPath), catBlob(this.root, id), disk]).catch(() => undefined);
+        const lf = (text: string) => text.replace(/\r\n/g, '\n');
+        if (!read || (read[2] !== undefined && lf(read[2]) !== lf(read[1]))) return;
+        texts.set(f.path, fileText(f.path, read[0], read[1]));
+      },
+    );
+    return texts;
   }
 
   // Steps read from a write to the review file alone get their hunks from a full refresh, which isn't awaited, as this

@@ -20,20 +20,7 @@ import {
   withoutSuggestion,
 } from './model';
 import { Position, Review } from './review';
-import {
-  currentStop,
-  entryFlag,
-  filesInSteps,
-  fixRequest,
-  hunkSpan,
-  mechanicalStopKey,
-  notInWalkthrough,
-  stepFiles,
-  stopKeys,
-  steps,
-  threadInStep,
-  walkthroughState,
-} from './walkthrough';
+import { checkLabel, currentStop, entryFlag, filesInSteps, fixRequest, hunkSpan, notInWalkthrough, stepFiles, stopKeys, steps, threadInStep, walkthroughState } from './walkthrough';
 
 // Lines of each side a change of a mechanical step shows in the card
 const MINI_DIFF = 12;
@@ -92,8 +79,8 @@ export class Overview implements vscode.Disposable {
     private readonly checks: Checks,
     // Stops the review's checks before it goes to the agent that made the change
     private readonly stopChecks: (filePath: string) => Promise<void>,
-    // Opens a stop of the walkthrough tour by its key, or the file and line if it isn't one
-    private readonly openStop: (key: string, file: string, line?: number) => Promise<void>,
+    // Opens a stop of the walkthrough tour by its key, at the line `at` if given, or the file and line if it isn't one
+    private readonly openStop: (key: string, file: string, line?: number, at?: number) => Promise<void>,
   ) {}
 
   setReview(review: Review | undefined): void {
@@ -251,7 +238,10 @@ export class Overview implements vscode.Disposable {
         return;
       }
       case 'openStop':
-        if (typeof message.path === 'string') await this.openStop(String(message.key), message.path, typeof message.line === 'number' ? message.line : undefined);
+        if (typeof message.path === 'string') {
+          const number = (value: unknown) => (typeof value === 'number' ? value : undefined);
+          await this.openStop(String(message.key), message.path, number(message.line), number(message.at));
+        }
         return;
       case 'continueWalkthrough':
         return vscode.commands.executeCommand('prereview.continueWalkthrough', { beside: true });
@@ -450,7 +440,7 @@ export class Overview implements vscode.Disposable {
       state,
       unreadable: (review.data.walkthrough as Walkthrough).unreadable,
       budget: covered
-        ? `Read ${covered.read} line${covered.read === 1 ? '' : 's'}${covered.skim ? ` · Skim ${covered.skim}, confirmed` : ''}${covered.generated ? ` · ${covered.generated} generated` : ''}`
+        ? `Read ${covered.read} line${covered.read === 1 ? '' : 's'}${covered.generated ? ` · ${covered.generated} generated` : ''}`
         : review.coverageError && `Prereview can't work out which changes the steps cover: ${review.coverageError}`,
       progress: review.progress(),
       tour: {
@@ -469,8 +459,6 @@ export class Overview implements vscode.Disposable {
           const threads = review.data.threads.filter((t) => threadInStep(s, t, review.position(t), files));
           const flags = s.code.map((c) => entryFlag(c, files, present));
           const keys = stopKeys(s);
-          // A mechanical step's stops are its changes Prereview couldn't confirm, so an entry opens its first
-          const stops = plan.find((t) => t.step?.id === s.id)?.stops ?? [];
           const checked = sizes?.checks ?? [];
           const shown = checked.filter((c) => c.check.diff);
           return {
@@ -480,21 +468,23 @@ export class Overview implements vscode.Disposable {
             body: s.body ? await this.markdown(s.body) : undefined,
             attention: s.attention ? await this.markdown(s.attention) : undefined,
             mechanical: !!s.mechanical,
-            // What Prereview made of the changes only mechanical steps claim: the ones it lists as diffs, and how many others it couldn't confirm
+            // What Prereview made of the changes only mechanical steps claim, as hints: how many look mechanical, the ones it
+            // lists as diffs, and how many others it can't tell about
             checked: checked.length
               ? {
-                  confirmed: checked.filter((c) => c.check.result === 'confirmed').length,
+                  looks: checked.filter((c) => c.check.result === 'looks mechanical').length,
                   total: checked.length,
-                  others: checked.filter((c) => c.check.result !== 'confirmed' && !shown.includes(c)).length,
-                  shown: shown.map(({ file, hunk, check }) => {
+                  others: checked.filter((c) => c.check.result !== 'looks mechanical' && !shown.includes(c)).length,
+                  shown: shown.map(({ file, entry, hunk, check }) => {
                     const at = hunkSpan(hunk);
                     const lines = hunk.lines ?? { removed: [], added: [] };
                     return {
-                      key: mechanicalStopKey(s, file, review.hunks?.get(file) ?? [], hunk),
+                      // The stop of the first entry claiming it
+                      key: keys[entry],
                       path: file,
                       line: at?.start,
                       lines: at && span(at, '–'),
-                      text: `${check.result === 'disproved' ? 'Disproved' : 'Not confirmed'}: ${check.reason}`,
+                      text: checkLabel(check),
                       removed: lines.removed.slice(0, MINI_DIFF),
                       added: lines.added.slice(0, MINI_DIFF),
                       more: Math.max(lines.removed.length - MINI_DIFF, 0) + Math.max(lines.added.length - MINI_DIFF, 0),
@@ -520,8 +510,8 @@ export class Overview implements vscode.Disposable {
             code: s.code.map((c, k) => {
               const claims = sizes?.claims[k] ?? 0;
               return {
-                key: stops.find((stop) => stop.entry === k)?.key ?? keys[k],
-                current: current?.step === s.id && current.entry === k,
+                key: keys[k],
+                current: current?.key === keys[k],
                 // A renamed file named by its old path shows and opens at its new one
                 file: files.find((f) => f.oldPath === c.file && f.path !== c.file && !files.some((g) => g.path === c.file))?.path ?? c.file,
                 line: c.startLine,

@@ -1283,10 +1283,9 @@
         h('span', { class: 'step-number' }, s.number),
         h('span', { class: 'step-title' }, s.title),
         s.attention ? h('span', { class: 'pill attention' }, 'Look closely') : null,
-        s.mechanical
-          ? s.checked && s.checked.confirmed === s.checked.total
-            ? h('span', { class: 'pill fact', title: 'Prereview confirmed that each change is a declared rename, whitespace or a file moved unchanged' }, icon('prereview', 'mark'), 'Mechanical, confirmed')
-            : h('span', { class: 'pill', title: "The agent says this step only renames, moves, reformats or regenerates code. Prereview hasn't confirmed it." }, 'Mechanical')
+        s.mechanical ? h('span', { class: 'pill', title: 'The agent says this step only renames, moves, reformats or regenerates code' }, 'Mechanical') : null,
+        s.checked && s.checked.looks === s.checked.total
+          ? h('span', { class: 'pill fact', title: "Each change looks like only the declared renames or whitespace to Prereview, a hint that doesn't replace reading it" }, icon('prereview', 'mark'), 'Looks mechanical')
           : null,
         s.large ? h('span', { class: 'pill fact', title: 'Over 400 changed lines to read' }, icon('prereview', 'mark'), 'Large step') : null,
         s.change === 'stale'
@@ -1376,13 +1375,13 @@
     );
   }
 
-  // What Prereview made of a mechanical step's changes, with the ones that need reading most as diffs
+  // What Prereview made of a mechanical step's changes, as hints, with the ones that need reading most as diffs
   function mechanicalChecks(c) {
     const fact = (...children) => h('div', { class: 'entry fact' }, icon('prereview', 'mark'), ...children);
     return h(
       'div',
       { class: 'mechanical-checks' },
-      fact(h('span', {}, `${c.confirmed} of ${plural(c.total, 'change')} confirmed.`)),
+      fact(h('span', {}, `${c.looks} of ${plural(c.total, 'change')} look mechanical.`)),
       c.shown.map((d) =>
         h(
           'div',
@@ -1392,7 +1391,7 @@
             { class: 'suggestion-head' },
             h(
               'button',
-              { class: 'plain entry-link', type: 'button', title: 'Open in diff', 'data-key': d.key, onclick: () => post({ type: 'openStop', key: d.key, path: d.path, line: d.line }) },
+              { class: 'plain entry-link', type: 'button', title: 'Open in diff', 'data-key': d.key, onclick: () => post({ type: 'openStop', key: d.key, path: d.path, line: d.line, at: d.line }) },
               filePath(d.path),
               d.lines ? h('span', { class: 'entry-lines' }, d.lines) : null,
             ),
@@ -1401,7 +1400,7 @@
           miniDiff(d.removed, d.added, d.more),
         ),
       ),
-      c.others ? fact(h('span', {}, `${plural(c.others, 'other change')} not confirmed.`)) : null,
+      c.others ? fact(h('span', {}, `Can't tell for ${plural(c.others, 'other change')}.`)) : null,
     );
   }
 

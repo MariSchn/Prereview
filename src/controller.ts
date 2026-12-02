@@ -69,7 +69,7 @@ export class Controller implements vscode.Disposable {
       (thread) => (this.review ? openThread(this.review, thread) : Promise.resolve()),
       this.checks,
       (filePath) => this.stopChecks(filePath),
-      (key, file, line) => this.openStopByKey(key, file, line),
+      (key, file, line, at) => this.openStopByKey(key, file, line, at),
     );
     this.statusItem.command = 'prereview.openOverview';
     this.disposables = [
@@ -395,7 +395,7 @@ export class Controller implements vscode.Disposable {
     const at = currentStop(plan, review.tour);
     if (at && !at.step.reviewed) return this.openStop(at.step.stops[at.index], beside);
     const next = plan.find((t) => !t.reviewed && t.stops.length);
-    if (!next) return void vscode.window.showInformationMessage(wholeWalkthrough(review));
+    if (!next) return void vscode.window.showInformationMessage("That's the whole walkthrough.");
     await this.openStop(firstStop(next, review.tour.visited), beside);
   }
 
@@ -456,7 +456,7 @@ export class Controller implements vscode.Disposable {
     const plan = await review.tourSteps();
     const i = plan.findIndex((t) => t.step?.id === from.step?.id);
     const next = [...plan.slice(i + 1), ...plan.slice(0, i + 1)].find((t) => !t.reviewed && t.stops.length);
-    if (!next) return void vscode.window.showInformationMessage(wholeWalkthrough(review));
+    if (!next) return void vscode.window.showInformationMessage("That's the whole walkthrough.");
     await this.openStop(firstStop(next, review.tour.visited));
   }
 
@@ -478,12 +478,13 @@ export class Controller implements vscode.Disposable {
     await vscode.commands.executeCommand('vscode.changes', `Since reviewed: ${step.title}`, resources);
   }
 
-  // A stop clicked in the overview, which opens beside it; one that isn't a stop now opens like a mention
-  private async openStopByKey(key: string, file: string, line?: number): Promise<void> {
+  // A stop clicked in the overview, which opens beside it, at a change of it shown on the card at that change's line;
+  // one that isn't a stop now opens like a mention
+  private async openStopByKey(key: string, file: string, line?: number, at?: number): Promise<void> {
     const review = this.review;
     if (!review) return;
     const stop = (await review.tourSteps()).flatMap((t) => t.stops).find((s) => s.key === key);
-    await (stop ? this.openStop(stop, true) : this.openPath(file, line));
+    await (stop ? this.openStop(stop, true, at ?? stop.line) : this.openPath(file, line));
   }
 
   // A mention in a note keeps the tour: a stop of the current step at the line becomes the current one, and anything
@@ -825,14 +826,6 @@ function statusText(counts: Record<ThreadStatus, number>): string {
   if (counts.awaitingAgent) return `$(comment-discussion) ${counts.awaitingAgent} awaiting agent`;
   if (counts.resolved) return '$(pass) All threads resolved';
   return '$(comment-discussion) Review';
-}
-
-// The end of the tour, with the files of mechanical steps Prereview confirmed that are left to skim
-function wholeWalkthrough(review: Review): string {
-  const confirmed = review.coverage()?.confirmed;
-  const left = review.files.filter((f) => confirmed?.has(f.path) && review.viewState(f) !== 'viewed').length;
-  if (!left) return "That's the whole walkthrough.";
-  return `That's the whole walkthrough. ${left} confirmed mechanical file${left === 1 ? ' is' : 's are'} left to skim in Changed Files.`;
 }
 
 // Where to start in a step: its first stop not visited, or its first

@@ -454,6 +454,56 @@ test('generatedPaths finds lock files and files marked linguist-generated', asyn
   }
 });
 
+test("generatedPaths takes no linguist-generated mark when .git/info/attributes has rules, which no diff shows", async () => {
+  const r = await tempRepo({ '.gitattributes': 'gen/** linguist-generated\n', 'a.ts': 'a\n' });
+  try {
+    fs.writeFileSync(path.join(r.root, '.git/info/attributes'), '# none\n');
+    assert.deepStrictEqual([...(await generatedPaths(r.root, ['gen/api.ts', 'src/auth.ts']))], ['gen/api.ts']);
+    fs.writeFileSync(path.join(r.root, '.git/info/attributes'), 'src/auth.ts linguist-generated\n');
+    assert.deepStrictEqual([...(await generatedPaths(r.root, ['gen/api.ts', 'src/auth.ts', 'package-lock.json']))], ['package-lock.json']);
+  } finally {
+    r.cleanup();
+  }
+});
+
+test("generatedPaths takes no linguist-generated mark from the user's attributes file, wherever the config points it", async () => {
+  const r = await tempRepo({ '.gitattributes': 'gen/** linguist-generated\n', 'a.ts': 'a\n' });
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prereview-'));
+  const xdg = process.env.XDG_CONFIG_HOME;
+  try {
+    fs.writeFileSync(path.join(home, 'attributes'), 'src/auth.ts linguist-generated\n');
+    await git(r.root, ['config', 'core.attributesFile', path.join(home, 'attributes')]);
+    assert.deepStrictEqual([...(await generatedPaths(r.root, ['gen/api.ts', 'src/auth.ts']))], ['gen/api.ts']);
+    await git(r.root, ['config', '--unset', 'core.attributesFile']);
+    fs.mkdirSync(path.join(home, 'git'));
+    fs.renameSync(path.join(home, 'attributes'), path.join(home, 'git', 'attributes'));
+    process.env.XDG_CONFIG_HOME = home;
+    assert.deepStrictEqual([...(await generatedPaths(r.root, ['gen/api.ts', 'src/auth.ts']))], ['gen/api.ts']);
+  } finally {
+    if (xdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = xdg;
+    fs.rmSync(home, { recursive: true, force: true });
+    r.cleanup();
+  }
+});
+
+test('hashObjects hashes a file again when its change time moved, though its size and modification time were put back', async () => {
+  const r = await tempRepo({ 'a.ts': 'if (a < b) run();\n' });
+  try {
+    const file = path.join(r.root, 'a.ts');
+    const past = new Date(Date.now() - 3600_000);
+    fs.utimesSync(file, past, past);
+    const [v1] = await hashObjects(r.root, ['a.ts'], false);
+    fs.writeFileSync(file, 'if (a > b) run();\n');
+    fs.utimesSync(file, past, past);
+    const [v2] = await hashObjects(r.root, ['a.ts'], false);
+    assert.notStrictEqual(v2, v1);
+    assert.strictEqual(v2, (await hashObjects(r.root, ['a.ts'], true))[0]);
+  } finally {
+    r.cleanup();
+  }
+});
+
 const hunk = (start: number, added: number, deleted = added) => ({ start, added, deleted });
 const NO_LINES = { start: 0, added: 0, deleted: 0 };
 // The hunks of each file, without the hash of their lines
@@ -628,7 +678,7 @@ test('changedHunks keeps the lines of the files asked for, and marks the hunks o
     fs.chmodSync(path.join(r.root, 'b.ts'), 0o755);
     const files = await changedFiles(r.root, r.base, { dir: r.root });
     const hunks = await changedHunks(r.root, r.base, { dir: r.root }, files, new Set(['a.ts']));
-    assert.deepStrictEqual(hunks.get('a.ts')![0].lines, { removed: ['two'], added: ['TWO'] });
+    assert.deepStrictEqual(hunks.get('a.ts')![0].lines, { removed: ['two'], added: ['TWO'], from: 2 });
     assert.strictEqual(hunks.get('a.ts')![0].mode, undefined);
     assert.strictEqual(hunks.get('b.ts')![0].lines, undefined);
     assert.strictEqual(hunks.get('b.ts')![0].mode, true);
