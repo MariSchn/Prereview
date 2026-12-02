@@ -54,6 +54,8 @@ export class Controller implements vscode.Disposable {
   // Counts the updates of the tour's notes, so a slow one doesn't replace a later one
   private tourVersion = 0;
   readonly restored: Promise<void>;
+  // The context keys as last set, so VS Code is only told what changed
+  private readonly contexts = new Map<string, string>();
 
   constructor(private readonly context: vscode.ExtensionContext) {
     this.comments = new CommentsController(vscode.Uri.joinPath(context.extensionUri, 'media'));
@@ -119,17 +121,18 @@ export class Controller implements vscode.Disposable {
           }
         } catch (e) {
           vscode.window.showErrorMessage(`Prereview: ${unlinked((e as Error).message)}`);
-          this.files.refresh();
+          // The checkbox shows the click, which didn't take
+          this.files.redraw();
         }
       }),
       ...this.registerCommands(),
     ];
     this.files.hideViewed = context.workspaceState.get<boolean>(HIDE_VIEWED_KEY) ?? false;
-    void vscode.commands.executeCommand('setContext', 'prereview.hidingViewed', this.files.hideViewed);
+    void this.setContext('prereview.hidingViewed', this.files.hideViewed);
     this.files.grouping = context.workspaceState.get<Grouping>(GROUPING_KEY) ?? 'folder';
-    void vscode.commands.executeCommand('setContext', 'prereview.grouping', this.files.grouping);
+    void this.setContext('prereview.grouping', this.files.grouping);
     this.notesHidden = context.workspaceState.get<boolean>(NOTES_HIDDEN_KEY) ?? false;
-    void vscode.commands.executeCommand('setContext', 'prereview.notesHidden', this.notesHidden);
+    void this.setContext('prereview.notesHidden', this.notesHidden);
     this.restored = this.restore();
   }
 
@@ -178,7 +181,7 @@ export class Controller implements vscode.Disposable {
   private async repository(): Promise<string | undefined> {
     const folder = vscode.workspace.workspaceFolders?.[0];
     const root = folder && (await repoRoot(folder.uri.fsPath).catch(() => undefined));
-    void vscode.commands.executeCommand('setContext', 'prereview.noRepository', !!folder && !root);
+    void this.setContext('prereview.noRepository', !!folder && !root);
     if (root) this.reviews.setRoot(root);
     this.repositoryWatcher?.dispose();
     this.repositoryWatcher = undefined;
@@ -208,7 +211,7 @@ export class Controller implements vscode.Disposable {
     this.listener = next?.onDidChange((change) => this.updateUi(change));
     next?.onDidRefresh(() => void this.checks.update(next));
     void this.checks.update(next);
-    void Promise.resolve(vscode.commands.executeCommand('setContext', 'prereview.active', !!next)).then(() => {
+    void Promise.resolve(this.setContext('prereview.active', !!next)).then(() => {
       if (this.review === next) this.updateUi({ external: false });
     });
     this.context.workspaceState.update(ACTIVE_KEY, next?.filePath);
@@ -250,15 +253,21 @@ export class Controller implements vscode.Disposable {
     void this.updateTour();
     const noFiles = !!review && review.files.length === 0;
     const clean = noFiles && !review.changesError && review.data.threads.length === 0;
-    const setContext = (key: string, value: unknown) => vscode.commands.executeCommand('setContext', key, value);
-    setContext('prereview.noFiles', noFiles);
-    setContext('prereview.hasUpdated', !!review?.files.some((f) => review.viewState(f) === 'updated'));
-    setContext('prereview.noChanges', clean);
-    setContext('prereview.emptyDiff', noFiles && !clean && !review?.changesError);
-    setContext('prereview.changedSinceHandoff', !!review?.changedSinceHandoff().length);
-    setContext('prereview.canUndo', !!review?.canUndo);
-    setContext('prereview.walkthrough', review && walkthroughState(review.data));
-    setContext('prereview.hasWalkthrough', !!review && steps(review.data).length > 0);
+    void this.setContext('prereview.noFiles', noFiles);
+    void this.setContext('prereview.hasUpdated', !!review?.files.some((f) => review.viewState(f) === 'updated'));
+    void this.setContext('prereview.noChanges', clean);
+    void this.setContext('prereview.emptyDiff', noFiles && !clean && !review?.changesError);
+    void this.setContext('prereview.changedSinceHandoff', !!review?.changedSinceHandoff().length);
+    void this.setContext('prereview.canUndo', !!review?.canUndo);
+    void this.setContext('prereview.walkthrough', review && walkthroughState(review.data));
+    void this.setContext('prereview.hasWalkthrough', !!review && steps(review.data).length > 0);
+  }
+
+  private setContext(key: string, value: unknown): Thenable<unknown> {
+    const json = JSON.stringify(value) ?? 'undefined';
+    if (this.contexts.get(key) === json) return Promise.resolve();
+    this.contexts.set(key, json);
+    return vscode.commands.executeCommand('setContext', key, value);
   }
 
   // Whose turn it is, and the checks that fail on the code now, in the status bar
@@ -305,9 +314,9 @@ export class Controller implements vscode.Disposable {
         if (state === 'updated') documents.updated.push(uri);
       }
     }
-    void vscode.commands.executeCommand('setContext', 'prereview.viewedDocuments', documents.viewed);
-    void vscode.commands.executeCommand('setContext', 'prereview.unviewedDocuments', documents.unviewed);
-    void vscode.commands.executeCommand('setContext', 'prereview.updatedDocuments', documents.updated);
+    void this.setContext('prereview.viewedDocuments', documents.viewed);
+    void this.setContext('prereview.unviewedDocuments', documents.unviewed);
+    void this.setContext('prereview.updatedDocuments', documents.updated);
   }
 
   // A multi-diff editor's title bar has the multi-diff itself as its resource, so there the viewed buttons
@@ -315,8 +324,8 @@ export class Controller implements vscode.Disposable {
   private updateActiveFile(): void {
     const file = this.activeFile();
     const state = file && this.review?.viewState(file);
-    void vscode.commands.executeCommand('setContext', 'prereview.activeFile', state && (state === 'viewed' ? 'viewed' : 'unviewed'));
-    void vscode.commands.executeCommand('setContext', 'prereview.activeFileUpdated', state === 'updated');
+    void this.setContext('prereview.activeFile', state && (state === 'viewed' ? 'viewed' : 'unviewed'));
+    void this.setContext('prereview.activeFileUpdated', state === 'updated');
   }
 
   private updateBadge(): void {
@@ -383,7 +392,7 @@ export class Controller implements vscode.Disposable {
       this.notes.hide();
     }
     this.comments.showTourStops(new Set(review && at && !this.notesHidden ? at.step.stops.map(hintPlace) : []));
-    void vscode.commands.executeCommand('setContext', 'prereview.inStep', documents);
+    void this.setContext('prereview.inStep', documents);
   }
 
   // Opens a stop of the tour: in its diff in the preview tab, with the cursor on its first changed line, or for an entry
@@ -530,7 +539,7 @@ export class Controller implements vscode.Disposable {
   private setNotesHidden(hidden: boolean): void {
     this.notesHidden = hidden;
     void this.context.workspaceState.update(NOTES_HIDDEN_KEY, hidden);
-    void vscode.commands.executeCommand('setContext', 'prereview.notesHidden', hidden);
+    void this.setContext('prereview.notesHidden', hidden);
     void this.updateTour();
   }
 
@@ -589,14 +598,14 @@ export class Controller implements vscode.Disposable {
   private setHideViewed(hide: boolean): void {
     this.files.hideViewed = hide;
     void this.context.workspaceState.update(HIDE_VIEWED_KEY, hide);
-    void vscode.commands.executeCommand('setContext', 'prereview.hidingViewed', hide);
+    void this.setContext('prereview.hidingViewed', hide);
     this.files.refresh();
   }
 
   private setGrouping(grouping: Grouping): void {
     this.files.grouping = grouping;
     void this.context.workspaceState.update(GROUPING_KEY, grouping);
-    void vscode.commands.executeCommand('setContext', 'prereview.grouping', grouping);
+    void this.setContext('prereview.grouping', grouping);
     this.files.refresh();
   }
 

@@ -200,6 +200,47 @@ test("hints in a review diff name each entry's step, and the changes no step cla
   }
 });
 
+test('VS Code is only told about context keys whose value changed', async () => {
+  const root = tempDir();
+  try {
+    await git(root, ['init', '-q', '-b', 'main']);
+    await git(root, ['config', 'user.email', 't@t']);
+    await git(root, ['config', 'user.name', 't']);
+    fs.writeFileSync(path.join(root, 'a.ts'), 'one\n');
+    await git(root, ['add', '.']);
+    await git(root, ['commit', '-qm', 'base']);
+    fs.mkdirSync(path.join(root, '.prereview'));
+    fs.writeFileSync(path.join(root, '.prereview', '.gitignore'), '*\n');
+    fs.writeFileSync(path.join(root, 'a.ts'), 'two\n');
+    fake.workspace.workspaceFolders = [{ uri: fake.Uri.file(root) }];
+    const state = new fake.Memento();
+    const filePath = await createReview(root, 'main', null, state);
+    const sent: [string, unknown][] = [];
+    const listener = fake.commands.registerCommand('setContext', (key: string, value: unknown) => sent.push([key, value]));
+    const controller = new Controller({ workspaceState: state, extensionUri: fake.Uri.file(root) } as any);
+    await controller.restored;
+    const review = (await controller.open(filePath))!;
+    await review.idle();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.ok(sent.some(([key, value]) => key === 'prereview.active' && value === true));
+    sent.length = 0;
+    // A general comment changes no context key; a viewed tick changes the ones about viewed files
+    await review.addThread({}, 'general');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepStrictEqual(sent.slice(), []);
+    await review.setViewed(review.files, true);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.ok(sent.length > 0);
+    assert.ok(sent.every(([key]) => /viewed|Viewed|Updated|updated|canUndo/.test(key)), JSON.stringify(sent));
+    listener.dispose();
+    controller.dispose();
+    await review.idle();
+  } finally {
+    fake.workspace.workspaceFolders = undefined;
+    removeDir(root);
+  }
+});
+
 test('grouped by step, the tour selects its file under the current step, also when the next stop is in the same diff', async () => {
   const root = tempDir();
   const numbered = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`);

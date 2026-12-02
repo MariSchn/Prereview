@@ -430,6 +430,56 @@ test('a file git ignored is refreshed once it is added anyway, and a reply is re
   }
 });
 
+test("writes in .git that can't change the review don't refresh it: other checkouts' indexes and other branches", async () => {
+  const r = await repo({ 'a.ts': lines('one') });
+  const agent = `${r.root}-agent`;
+  const other = `${r.root}-other`;
+  try {
+    await git(r.root, ['worktree', 'add', '-q', '-b', 'agent', agent]);
+    await git(r.root, ['worktree', 'add', '-q', '-b', 'other', other]);
+    fs.writeFileSync(path.join(agent, 'a.ts'), lines('two'));
+    const review = await Review.open(r.root, 'main', 'agent', new fake.Memento());
+    const runs = refreshes(review);
+    const record = (dir: string) => path.basename(fs.readFileSync(path.join(dir, '.git'), 'utf8').trim().replace(/^gitdir: /, ''));
+    const touch = (file: string) => fake.touch(path.join(r.root, '.git', file));
+    for (const file of ['index', `worktrees/${record(other)}/index`, 'refs/heads/other', 'refs/heads/agent2', 'refs/tags/v1']) touch(file);
+    await sleep(600);
+    assert.strictEqual(runs(), 0);
+    // The agent's index, its branch, the base and a folder of refs holding one do
+    const relevant = [`worktrees/${record(agent)}/index`, 'refs/heads/agent', 'refs/remotes/main', 'refs/heads', 'HEAD'];
+    for (const [i, file] of relevant.entries()) {
+      touch(file);
+      await until(() => runs() === i + 1);
+    }
+    assert.strictEqual(runs(), relevant.length);
+    review.dispose();
+    await review.idle();
+  } finally {
+    for (const dir of [agent, other]) {
+      await git(r.root, ['worktree', 'remove', '--force', dir]).catch(() => undefined);
+      removeDir(dir);
+    }
+    r.cleanup();
+  }
+});
+
+test("a working-tree review refreshes when the branch checked out moves, which HEAD compares with", async () => {
+  const r = await repo({ 'a.ts': lines('one') });
+  try {
+    await git(r.root, ['checkout', '-q', '-b', 'feature']);
+    r.write('a.ts', lines('two'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    const runs = refreshes(review);
+    fake.touch(path.join(r.root, '.git', 'refs', 'heads', 'feature'));
+    await until(() => runs() === 1);
+    assert.strictEqual(runs(), 1);
+    review.dispose();
+    await review.idle();
+  } finally {
+    r.cleanup();
+  }
+});
+
 test('a review opened from a linked worktree notices branches move, though their refs are outside it', async () => {
   const r = await repo({ 'a.ts': lines('one') });
   const linked = `${r.root}-linked`;
@@ -862,6 +912,45 @@ test('a walkthrough written into the file alone gets its hunks, and the views he
   }
 });
 
+test("a comment, a reply and a viewed tick don't wait for a refresh asking git, and the tick holds after it", async () => {
+  const r = await repo({ 'a.ts': lines('one'), 'b.ts': lines('x') });
+  const original = gitModule.hashObjects;
+  try {
+    r.write('a.ts', lines('two'));
+    r.write('b.ts', lines('y'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let waiting = false;
+    // Held once the refresh knows which files it notes the versions of; the actions' own hashing goes through
+    (gitModule as any).hashObjects = async (...args: Parameters<typeof original>) => {
+      if (!args[2]) (waiting = true), await gate;
+      return original(...args);
+    };
+    const refreshed = review.refresh();
+    await until(() => waiting);
+    const b = () => review.files.find((f) => f.path === 'b.ts')!;
+    let done = false;
+    const actions = (async () => {
+      await review.addThread({ file: 'a.ts', startLine: 1, endLine: 1 }, 'why?');
+      await review.reply(review.data.threads[0].id, 'and?');
+      await review.setViewed([b()], true);
+      done = true;
+    })();
+    await until(() => done);
+    assert.deepStrictEqual([done, review.data.threads[0]?.comments.length, review.viewState(b())], [true, 2, 'viewed']);
+    release();
+    await Promise.all([refreshed, actions]);
+    // The refresh asked git before b.ts was viewed, so it didn't note its version; the tick's stays
+    assert.deepStrictEqual([review.viewState(b()), review.data.threads[0].comments.length], ['viewed', 2]);
+    review.dispose();
+    await review.idle();
+  } finally {
+    (gitModule as any).hashObjects = original;
+    r.cleanup();
+  }
+});
+
 test('while git works the hunks out again, the views keep the last ones and hear when the new ones arrive', async () => {
   const r = await repo({ 'a.ts': lines(...numbered(30)) });
   const original = gitModule.changedHunks;
@@ -938,6 +1027,38 @@ test('a file whose changes look mechanical stays in the tree, outside the group 
       roots.map((n) => (n.kind === 'file' ? n.file.path : [n.name, flatten(n.children).map((f) => f.path)])),
       ['a.ts', ['Generated and lock files', ['yarn.lock']]],
     );
+    review.dispose();
+    await review.idle();
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('Changed Files is only sent again when something it shows changed, and redrawn on request', async () => {
+  const r = await repo({ 'a.ts': lines('one'), 'b.ts': lines('x') });
+  try {
+    r.write('a.ts', lines('two'));
+    r.write('b.ts', lines('y'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    const view = new FilesView();
+    view.review = review;
+    let sent = 0;
+    view.onDidChangeTreeData(() => sent++);
+    view.refresh();
+    const a = view.nodeOf('a.ts');
+    view.refresh();
+    // A comment on no file and an agent reply change nothing in the tree
+    await review.addThread({}, 'general');
+    view.refresh();
+    assert.deepStrictEqual([sent, view.nodeOf('a.ts')], [1, a]);
+    await review.addThread({ file: 'a.ts', startLine: 1, endLine: 1 }, 'here');
+    view.refresh();
+    await review.setViewed([review.files[1]], true);
+    view.refresh();
+    assert.strictEqual(sent, 3);
+    assert.match(view.getTreeItem(view.nodeOf('a.ts')!).description as string, /1 open/);
+    view.redraw();
+    assert.strictEqual(sent, 4);
     review.dispose();
     await review.idle();
   } finally {
