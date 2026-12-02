@@ -519,6 +519,8 @@ export class Checks implements vscode.Disposable {
   private queue: Promise<unknown> = Promise.resolve();
   // Run requests, one at a time, so two quick clicks neither queue a check twice nor ask twice
   private asks: Promise<void> = Promise.resolve();
+  // Runs being started, which ask git for the code's version before VS Code has the task
+  private readonly starting = new Set<Promise<void>>();
   private started = false;
   // The open review's version, or why it couldn't be taken
   private current?: { filePath: string; version?: string; error?: string };
@@ -863,7 +865,10 @@ export class Checks implements vscode.Disposable {
   private next(dir: string): void {
     if (this.jobs.some((j) => j.dir === dir && j.state !== 'queued' && !j.stopped)) return;
     const job = this.jobs.find((j) => j.dir === dir && j.state === 'queued');
-    if (job) void this.start(job);
+    if (!job) return;
+    const started = this.start(job);
+    this.starting.add(started);
+    void started.finally(() => this.starting.delete(started));
   }
 
   // Saves the checkout's files as task.saveBeforeRun says, takes the version of the code, checks the approval again,
@@ -1082,10 +1087,11 @@ export class Checks implements vscode.Disposable {
     return this.state.get<Record<string, string>>(checkReportsKey(filePath)) ?? {};
   }
 
-  // Resolves once the work queued so far, such as stamping, and the run requests are done
+  // Resolves once the work queued so far, such as stamping, the run requests and the runs being started are done
   async idle(): Promise<void> {
     await this.asks.catch(() => {});
     await this.queue;
+    while (this.starting.size) await Promise.all(this.starting);
   }
 
   private enqueue(fn: () => Promise<void>): Promise<void> {
