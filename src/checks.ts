@@ -593,10 +593,12 @@ export class Checks implements vscode.Disposable {
   async view(review: Review) {
     const current = this.current?.filePath === review.filePath ? this.current : undefined;
     const hint = this.hint(review);
+    const pins = this.pins(review.root);
     const rows = this.rows(review.filePath, review.root, review.data.checks ?? [], current?.version).map(({ check, row, run }) => {
       const command = check.command;
       if (command === undefined) return row;
-      row.refusal = refusal(check, this.windows);
+      // A pin runs as you pinned it, whatever the agent attached to its report of the same command
+      row.refusal = refusal(pins.includes(command) ? commandCheck(command) : check, this.windows);
       if (row.refusal) row.run = undefined;
       if (run?.outcome === 'failed' && current?.version !== undefined && run.after === current.version && review.targetDir) row.draft = failureDraft(command, review.targetDir, run.exitCode);
       return row;
@@ -797,7 +799,10 @@ export class Checks implements vscode.Disposable {
   // The review's commands, reported, pinned or only run by you, that Prereview would run
   private commands(review: Review): (Check & { command: string })[] {
     const checks = review.data.checks ?? [];
-    const reported = checks.filter((c): c is Check & { command: string } => c.command !== undefined);
+    const pins = this.pins(review.root);
+    const reported = checks
+      .filter((c): c is Check & { command: string } => c.command !== undefined)
+      .map((c) => (pins.includes(c.command) ? { ...c, unapplied: undefined } : c));
     const extra = this.unreported(review.filePath, review.root, checks).map((command) => commandCheck(command));
     return [...reported, ...extra].filter((c) => !refusal(c, this.windows));
   }
@@ -1075,6 +1080,12 @@ export class Checks implements vscode.Disposable {
 
   private stamps(filePath: string): Record<string, string> {
     return this.state.get<Record<string, string>>(checkReportsKey(filePath)) ?? {};
+  }
+
+  // Resolves once the work queued so far, such as stamping, and the run requests are done
+  async idle(): Promise<void> {
+    await this.asks.catch(() => {});
+    await this.queue;
   }
 
   private enqueue(fn: () => Promise<void>): Promise<void> {

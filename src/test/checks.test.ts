@@ -134,7 +134,9 @@ test('reports are stamped with the code on disk when first read, in every review
     await older.update(opened);
     assert.strictEqual(Object.keys(state.get<object>(checkReportsKey(other))!).length, 2);
     opened.dispose();
+    await opened.idle();
     open.dispose();
+    await open.idle();
   } finally {
     removeDir(wt);
     r.cleanup();
@@ -169,6 +171,7 @@ test("the open review's reports are stamped from the file just read, and its row
     assert.deepStrictEqual(await tones(), ['reported']);
     await taking;
     open.dispose();
+    await open.idle();
   } finally {
     r.cleanup();
   }
@@ -364,10 +367,13 @@ async function running(checks: object[], base: Record<string, string> = { 'a.ts'
     checks: checker,
     rows,
     executed,
-    done: () => {
+    // Waits for git work still running in the repository, which on Windows keeps it from being removed
+    done: async () => {
       checker.dispose();
       review.dispose();
+      await review.idle();
       for (const t of [...fake.window.terminals]) t.dispose();
+      await Promise.all([checker.idle(), review.idle()]);
       r.cleanup();
     },
   };
@@ -438,7 +444,7 @@ test('checks run after approval, one at a time per checkout, and the approval is
     assert.match(fake.dialogs[1].detail!, /This change edits how checks run:\n {2}package\.json\n {4}test: "node t" → "node t --skip"/);
     assert.strictEqual(fake.tasks.executed.length, 2);
   } finally {
-    t.done();
+    await t.done();
   }
 });
 
@@ -485,7 +491,7 @@ test('Stop ends a run before and after its process starts, and only an end after
     assert.strictEqual((await t.checks.view(t.review)).runnable, false);
     assert.strictEqual(fake.tasks.executed.length, 3);
   } finally {
-    t.done();
+    await t.done();
   }
 });
 
@@ -503,7 +509,7 @@ test('a check VS Code refuses to start keeps the result it had and says why', as
     assert.match((await t.checks.view(t.review)).runError ?? '', /no task provider/);
   } finally {
     fake.tasks.executeTask = executeTask;
-    t.done();
+    await t.done();
   }
 });
 
@@ -529,7 +535,7 @@ test('two quick Run checks queue each check once, a hand-off keeps the result of
     assert.match((await t.rows())[0][3]!, /^Your run failed on this code · exit 1/);
     assert.strictEqual(await t.checks.isCheckTerminal(broken as any), false);
   } finally {
-    t.done();
+    await t.done();
   }
 });
 
@@ -551,7 +557,7 @@ test('an edit to a script while the save question is open asks for the approval 
     assert.strictEqual(fake.tasks.executed.length, 0);
   } finally {
     fake.settings.task = {};
-    t.done();
+    await t.done();
   }
 });
 
@@ -597,10 +603,11 @@ test('runs outlive the review being closed, follow task.saveBeforeRun, and a han
     await t.checks.handOff(reopened.filePath);
     assert.strictEqual(fake.tasks.executed[1].terminated, 1);
     reopened.dispose();
+    await reopened.idle();
   } finally {
     fake.settings.task = {};
     fake.workspace.textDocuments.length = 0;
-    t.done();
+    await t.done();
   }
 });
 
@@ -648,6 +655,7 @@ test('an approval is for one review, its base, target and checkout, and the bran
       assert.strictEqual(fake.dialogs.length, 5);
       assert.match((await t.checks.view(target)).runError!, /path has a hidden character or \$\{/);
       target.dispose();
+      await target.idle();
     } finally {
       for (const dir of [wt, `${wt}-\${x}`]) removeDir(dir);
     }
@@ -660,7 +668,7 @@ test('an approval is for one review, its base, target and checkout, and the bran
     await t.checks.read(t.root, [], undefined);
     assert.deepStrictEqual(keys(), before.filter((k) => k !== 'prereview.checkApprovals'));
   } finally {
-    t.done();
+    await t.done();
   }
 });
 
@@ -707,7 +715,7 @@ test('an approval covers what its own commands run, and earlier approvals stay w
     await t.executed(5);
     assert.strictEqual(await needs(), 0);
   } finally {
-    t.done();
+    await t.done();
   }
 });
 
@@ -746,7 +754,7 @@ test('the check before the first run catches an edit made while the dialog was o
     await t.checks.update(t.review);
     assert.deepStrictEqual((await t.rows())[0].slice(2), ['neutral', "No result · Prereview couldn't read the code after the run"]);
   } finally {
-    t.done();
+    await t.done();
   }
 });
 
@@ -762,8 +770,8 @@ test('pinned commands show in every review of the repository, run only with each
   try {
     const rows = async (review: Review) => (await t.checks.view(review)).rows.map((row) => [row.name, row.tone, row.status, row.pinned]);
     assert.ok((await t.checks.view(t.review)).rows[3].refusal);
-    // A reported command, one the agent couldn't run, and one you type, refused like a reported one. The agent's cwd
-    // still stops its entry.
+    // A reported command, one the agent couldn't run, and one you type, refused like a reported one. Once pinned, the
+    // cwd the agent attached to its report doesn't stop it.
     await t.checks.pin(t.review, 'command:npm run e2e');
     await t.checks.pin(t.review, 'command:npm test | tail');
     fake.inputs.push('npm run lint; true', '  npm run lint ');
@@ -777,8 +785,8 @@ test('pinned commands show in every review of the repository, run only with each
       ['Lint', 'reported', 'Reported passed by the agent', true],
     ]);
     const view = await t.checks.view(t.review);
-    assert.ok(view.rows[3].refusal);
-    assert.deepStrictEqual([view.summary, view.rows[3].run], ['3 reported · 1 not run', undefined]);
+    assert.strictEqual(view.rows[3].refusal, undefined);
+    assert.deepStrictEqual([view.summary, view.rows[3].run], ['3 reported · 1 not run', 'Run']);
 
     // Another review of the repository, with nothing reported, shows and runs them after its own approval
     await git(t.root, ['worktree', 'add', '-q', '-b', 'agent', wt]);
@@ -812,13 +820,14 @@ test('pinned commands show in every review of the repository, run only with each
     assert.deepStrictEqual(await rows(another), [['sh ci.sh', 'pending', 'Not reported by the agent', true]]);
     assert.deepStrictEqual((await t.checks.view(another)).edits, [{ file: 'ci.sh', label: 'ci.sh', detail: undefined }]);
     another.dispose();
+    await another.idle();
 
     // Approved for that review only; Run checks here includes the pinned check the agent couldn't run
     await t.checks.update(t.review);
     fake.answers.push(undefined);
     await t.checks.run(t.review);
-    assert.strictEqual(fake.dialogs[1].message, `Run 2 checks the agent reported, in ${tildify(t.root)}?`);
-    assert.match(fake.dialogs[1].detail!, /Commands:\n {2}npm test\n {2}npm run e2e\n {4}Not run here: Needs a token$/);
+    assert.strictEqual(fake.dialogs[1].message, `Run 3 checks the agent reported, in ${tildify(t.root)}?`);
+    assert.match(fake.dialogs[1].detail!, /Commands:\n {2}npm test\n {2}npm run e2e\n {4}Not run here: Needs a token\n {2}npm run lint$/);
     assert.strictEqual(fake.tasks.executed.length, 2);
 
     await t.checks.unpin(t.review, 'command:npm run lint');
@@ -829,8 +838,9 @@ test('pinned commands show in every review of the repository, run only with each
     await deleteReview(t.review.filePath, t.state);
     assert.deepStrictEqual((await rows(other)).map((row) => [row[0], row[3]]), [['npm run e2e', true], ['npm run lint', undefined]]);
     other.dispose();
+    await other.idle();
   } finally {
-    t.done();
+    await t.done();
     removeDir(wt);
     elsewhere.cleanup();
   }
@@ -860,7 +870,9 @@ test('a review without a checkout to run in says why, and Run is off', async () 
     const oddLoaded = await Review.load(odd.filePath, state, r.root);
     assert.strictEqual((await checks.view(oddLoaded)).hint, 'Check out odd\\u2028x in a worktree to run its checks');
     oddLoaded.dispose();
+    await oddLoaded.idle();
     checks.dispose();
+    await checks.idle();
   } finally {
     r.cleanup();
   }
