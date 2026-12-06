@@ -6,10 +6,11 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   release:
-    name: Package and draft the release
+    name: Package, publish and draft the release
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -33,6 +34,9 @@ jobs:
       - run: npm test
       - name: Package the extension
         run: npx vsce package
+
+      - name: Publish to the Marketplace
+        run: npx vsce publish --oidc --packagePath "prereview-${{ steps.version.outputs.version }}.vsix"
 
       - name: Draft the GitHub release
         env:
