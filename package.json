@@ -2,7 +2,7 @@
   "name": "prereview",
   "displayName": "Prereview",
   "description": "Review your coding agent's changes like a GitHub pull request, locally in your editor.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "marischn",
   "license": "MIT",
   "icon": "media/logo.png",
