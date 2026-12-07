@@ -35,7 +35,7 @@ Prereview is the review step without the pull request. The comments live on the 
 - **Checks.** See how the agent says it verified the change: what it ran, what it couldn't run and why, and which results are out of date. Run the commands yourself from the overview.
 - **Plans.** Review the agent's plan before it writes code, approve it, and see where the code departs from it.
 - **Review agents.** Let another agent review the change first. Its comments come in as threads, and you choose which ones the agent that made the change takes up.
-- **Local.** No account, backend or telemetry. A review is a JSON file in your repository, ignored by git.
+- **Local.** No account, backend or telemetry. A review is a JSON file in `.prereview/`, ignored by git.
 
 <img src="docs/assets/overview.png" width="880" alt="The review overview, with the agent's description, its walkthrough of the change, the checks it reports and a thread waiting on you">
 

@@ -34,10 +34,6 @@ Click **Copy prompt for agent** and paste it into Claude Code, Codex, Cursor, or
 
 Replies show up on their own and are marked **New** until you look at the thread. File mentions like `src/cart.ts:27` in them open the diff. The badge on the Prereview icon counts threads waiting on you. **Open Changes Since Hand-Off** shows what the agent changed since you sent the review, and the history button on a thread shows what changed since your last comment in it.
 
-## Finish a review
-
-**Finish review** deletes the review and its comments. To keep them, copy the review as Markdown first, from the same dialog or with **Copy Review as Markdown**. The Markdown has the walkthrough, with the changes no step covers for the open review, and lists the checks as the Checks card shows them, those not run here and those to try by hand included, ready for the pull request's description. The agent's text in steps and checks is quoted as code, so it can't mention people, link issues or add links. The dialog and the status bar say when a check fails on the current code (for a review that isn't open, only with git 2.41 or later, which Prereview needs to work out its code version safely).
-
 ## Review agent
 
 To have an agent review the changes before you do, click **Copy prompt for review agent** in the overview and paste it into that agent, or use **Send to Review Agent Terminal**. Both are also in the **⋯** menu of **Changed Files**. The review agent's comments show up as threads waiting on you. Reply to the ones you want addressed and resolve the rest; the agent that made the change only takes up the ones you replied to. Change the prompt with the `prereview.reviewAgentPrompt` setting.
@@ -84,6 +80,10 @@ A rename inside a string disproves the claim in JavaScript, TypeScript, C, C++, 
 Prereview also hints where a step's changes make the same edit, apart from indentation, once three or more do and they outnumber the rest: the step's card says, for example, **15 changes are the same edit; 3 differ** and shows the edit once and the others as diffs, and the tour's notes say which is which. Where three or more lines in a row that one change adds, apart from indentation, are lines another change removes, both **look moved**, with where from or to, and a change with more than that is **not only moved**, in the step's card, the tour's notes and **Changed Files**. These are hints too: each change is still a stop and read like any other.
 
 A note takes over the **+** on its line: a **+** there, or **Add File Comment** in a file whose note sits above line 1, shows or hides the note instead of starting a comment. **Hide Walkthrough Notes** on a note frees them, and **Show Walkthrough Notes** in the command palette brings them back.
+
+## Finish a review
+
+**Finish review** deletes the review and its comments. To keep them, copy the review as Markdown first, from the same dialog or with **Copy Review as Markdown**. The Markdown has the walkthrough, with the changes no step covers for the open review, and lists the checks as the Checks card shows them, those not run here and those to try by hand included, ready for the pull request's description. The agent's text in steps and checks is quoted as code, so it can't mention people, link issues or add links. The dialog and the status bar say when a check fails on the current code (for a review that isn't open, only with git 2.41 or later, which Prereview needs to work out its code version safely).
 
 ## The review file
 
