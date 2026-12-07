@@ -49,7 +49,7 @@ The unit tests use `node:test`. They cover git commands and their parsing, the r
 - Match the style of the surrounding code.
 - Add or update tests for behaviour you change, where it can be tested without VS Code.
 - The overview follows the color theme: take every color from a `--vscode-*` variable, and check a light, a dark and a high contrast theme.
-- If you change the review file format, update the agent instructions in `src/model.ts` and the README.
+- If you change the review file format, update the agent instructions in `src/model.ts` and [the review file](docs/guide.md#the-review-file) in the guide.
 
 ## Releasing
 
