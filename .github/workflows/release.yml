@@ -38,6 +38,9 @@ jobs:
       - name: Publish to the Marketplace
         run: npx vsce publish --oidc --packagePath "prereview-${{ steps.version.outputs.version }}.vsix"
 
+      - name: Publish to Open VSX
+        run: npx ovsx publish --packagePath "prereview-${{ steps.version.outputs.version }}.vsix" --trusted-publishing
+
       - name: Draft the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
