@@ -16,8 +16,8 @@ Open the folder in VS Code and press <kbd>F5</kbd>. That starts an Extension Dev
 To install your build in your normal editor:
 
 ```sh
-npm run package
-code --install-extension prereview-0.1.0.vsix
+npm run package -- -o prereview.vsix
+code --install-extension prereview.vsix
 ```
 
 ## Testing
@@ -26,7 +26,7 @@ code --install-extension prereview-0.1.0.vsix
 npm test
 ```
 
-The unit tests use `node:test`. They cover git commands and their parsing, the review file format, the file tree, and `Review`, which runs against a small stand-in for the `vscode` module (`src/test/fakeVscode.ts`; import `./stubVscode` first in a test that needs it). Tests that need git create a throwaway repository in the temp folder. Make and remove temp folders with `tempDir` and `removeDir` from `src/test/temp.ts`, which handle Windows' short temp paths and folders git still holds.
+The unit tests use `node:test`. They cover git commands and their parsing, the review file format, the file tree, walkthroughs, plans and the manifest, and `Review`, the comment threads and checks, which run against a small stand-in for the `vscode` module (`src/test/fakeVscode.ts`; import `./stubVscode` first in a test that needs it). Tests that need git create a throwaway repository in the temp folder. Make and remove temp folders with `tempDir` and `removeDir` from `src/test/temp.ts`, which handle Windows' short temp paths and folders git still holds.
 
 `npm run test:integration` runs a few smoke tests inside a real VS Code, which it downloads into `.vscode-test/` the first time. On Linux without a display, run it under `xvfb-run -a`. CI runs it on Ubuntu, macOS and Windows.
 
@@ -38,6 +38,7 @@ The unit tests use `node:test`. They cover git commands and their parsing, the r
 - `src/model.ts`: the review file format and the instructions for agents that are written into every review file.
 - `src/git.ts`: git commands and the parsing of their output.
 - `src/walkthrough.ts`: the walkthrough's reading order and what Prereview works out about its steps.
+- `src/plan.ts`: what Prereview keeps of the plan you approved, and how the steps compare with it.
 - `src/checks.ts`: the checks agents report, the version of the code each one is about, the Checks card's rows, running checks as VS Code tasks with their approvals, and the commands pinned per repository.
 - `src/comments.ts`: the comment threads in diff editors, built on the VS Code Comments API.
 - `src/overview.ts`, `media/overview.js`, `media/overview.css`: the overview webview. The extension posts a state object and the webview renders it.
@@ -53,13 +54,13 @@ The unit tests use `node:test`. They cover git commands and their parsing, the r
 
 ## Releasing
 
-1. Set the new `version` in `package.json`, add a section to `CHANGELOG.md`, and merge that into `main`.
-2. Tag the merge commit and push the tag:
+1. Add a section for the new version to `CHANGELOG.md`, and merge it into `main`.
+2. On `main`, set the version, which commits it and tags the commit, and push both:
 
    ```sh
-   git tag v0.2.0
-   git push origin v0.2.0
+   npm version patch   # or minor
+   git push --follow-tags
    ```
 
-   The [Release workflow](.github/workflows/release.yml) runs the tests, packages the extension and drafts a GitHub release with the `.vsix`. It refuses to run when the tag doesn't match the version.
-3. Open the drafted release on GitHub, edit the notes and publish it.
+   The tag starts the [Release workflow](.github/workflows/release.yml). It runs the tests, packages the extension, publishes it to the Visual Studio Marketplace and Open VSX, and drafts a GitHub release with the `.vsix`. It refuses to run when the tag doesn't match the version.
+3. Open the drafted release on GitHub, put the version's section of `CHANGELOG.md` at the top of its notes, and publish it.
