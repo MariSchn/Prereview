@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.3
+
+- A rewritten README, and a changelog that covers every release. The extension is the same as in 0.1.2.
+
 ## 0.1.2
 
 - Prereview is now also on Open VSX, for Cursor, VSCodium and other editors that install extensions from there. The extension is the same as in 0.1.1.
