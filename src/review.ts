@@ -580,12 +580,15 @@ export class Review implements vscode.Disposable {
     this.changed.fire({ external });
   }
 
-  async addThread(location: { file?: string; side?: 'base'; startLine?: number; endLine?: number; step?: string; explain?: boolean }, body: string): Promise<void> {
-    const { file, side, startLine, endLine, step, explain } = location;
+  async addThread(
+    location: { file?: string; side?: 'base'; startLine?: number; endLine?: number; step?: string; explain?: boolean; decision?: string },
+    body: string,
+  ): Promise<void> {
+    const { file, side, startLine, endLine, step, explain, decision } = location;
     const text = file && startLine !== undefined ? await this.text(file, side) : undefined;
     const snippet = text?.split(/\r?\n/).slice(startLine! - 1, endLine).join('\n');
     let id = '';
-    await this.update((doc) => (id = doc.addThread({ file, side, startLine, endLine, snippet, step, explain }, newComment(body))));
+    await this.update((doc) => (id = doc.addThread({ file, side, startLine, endLine, snippet, step, explain, decision }, newComment(body))));
     await this.noteCommented(id, file, side);
   }
 

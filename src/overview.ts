@@ -248,6 +248,17 @@ export class Overview implements vscode.Disposable {
         await review.addThread({ ...(step ? { step: step.id } : {}), ...(message.explain === true ? { explain: true } : {}) }, body);
         return;
       }
+      case 'decide': {
+        const walkthrough = review.data.walkthrough;
+        const decision = typeof walkthrough === 'object' ? walkthrough.decisions?.find((d) => d.id === message.id) : undefined;
+        const option = decision?.options[message.option];
+        if (!decision || option === undefined) throw new Error('This decision is no longer in the walkthrough.');
+        const thread = review.data.threads.find((t) => t.decision === decision.id);
+        if (thread) return review.reply(thread.id, option);
+        const { code } = decision;
+        await review.addThread({ ...(code ? { file: code.file, startLine: code.startLine, endLine: code.endLine } : {}), decision: decision.id }, option);
+        return;
+      }
       case 'openStep': {
         const list = steps(review.data);
         const i = list.findIndex((s) => s.id === message.id);
@@ -475,9 +486,43 @@ export class Overview implements vscode.Disposable {
     // In a draft plan, entries point at code as it is before the change, and at files it will add
     const draft = review.planPhase === 'draft';
     const map = review.hunks && !draft ? changeMap(list, files, review.hunks) : undefined;
+    // Code a picture or a decision points at, with what the change does to it, opening as the step's entry on it if it
+    // has one
+    const codeAt = (ref: CodeRef, step?: Step, keys: string[] = []) => {
+      const state = codeState(ref, files, review.hunks, present);
+      const entry = step ? step.code.findIndex((c) => fileOf(c.file) === fileOf(ref.file) && overlaps(c, ref)) : -1;
+      return {
+        key: keys[entry] ?? '',
+        file: shownFile(ref.file),
+        line: ref.startLine,
+        lines: ref.startLine === undefined ? undefined : span({ start: ref.startLine, end: ref.endLine ?? ref.startLine }, '–'),
+        state: draft ? (state === 'not found' ? 'new file' : undefined) : state,
+        current: !!current && fileOf(current.file) === fileOf(ref.file) && overlaps(current.lines ? { startLine: current.lines.start, endLine: current.lines.end } : {}, ref),
+      };
+    };
+    const w = review.data.walkthrough as Walkthrough;
     return {
       state,
-      unreadable: (review.data.walkthrough as Walkthrough).unreadable,
+      unreadable: w.unreadable,
+      // The choices the agent leaves to you, with the option last chosen in a thread about each
+      decisions: w.decisions
+        ? await Promise.all(
+            w.decisions.map(async (d) => {
+              const thread = review.data.threads.find((t) => t.decision === d.id);
+              const chosen = [...(thread?.comments ?? [])].reverse().map((c) => d.options.indexOf(c.body.trim())).find((k) => k >= 0);
+              return {
+                id: d.id,
+                title: d.title,
+                body: d.body ? await this.markdown(d.body) : undefined,
+                code: d.code && codeAt(d.code),
+                options: d.options,
+                chosen,
+                thread: thread?.id,
+              };
+            }),
+          )
+        : undefined,
+      unreadableDecisions: w.unreadableDecisions,
       budget: !files.length
         ? undefined
         : covered
@@ -528,19 +573,7 @@ export class Overview implements vscode.Disposable {
           const threads = review.data.threads.filter((t) => threadInStep(s, t, review.position(t), files));
           const flags = s.code.map((c) => entryFlag(c, files, present));
           const keys = stopKeys(s);
-          // Code a picture points at, with what the change does to it, opening as the step's entry on it if it has one
-          const codeView = (ref: CodeRef) => {
-            const state = codeState(ref, files, review.hunks, present);
-            const entry = s.code.findIndex((c) => fileOf(c.file) === fileOf(ref.file) && overlaps(c, ref));
-            return {
-              key: keys[entry] ?? '',
-              file: shownFile(ref.file),
-              line: ref.startLine,
-              lines: ref.startLine === undefined ? undefined : span({ start: ref.startLine, end: ref.endLine ?? ref.startLine }, '–'),
-              state: draft ? (state === 'not found' ? 'new file' : undefined) : state,
-              current: !!current && fileOf(current.file) === fileOf(ref.file) && overlaps(current.lines ? { startLine: current.lines.start, endLine: current.lines.end } : {}, ref),
-            };
-          };
+          const codeView = (ref: CodeRef) => codeAt(ref, s, keys);
           const flowView = (flow: Flow) => {
             const nodes = new Map(flow.nodes.map((n) => [n.id, n]));
             return {

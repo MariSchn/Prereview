@@ -726,6 +726,33 @@ test('a question for the agent to answer in the walkthrough is a thread with exp
   );
 });
 
+test('the walkthrough can leave decisions to the reviewer, and a thread with decision holds the option chosen', () => {
+  const decisions = [
+    { id: 'git-off', title: 'Show nothing with Git off?', body: 'It used to work.', code: 'src/controller.ts:213', options: ['Keep', 'Fall back'] },
+    { title: 'Wait for Source Control', options: ['Keep waiting', ' ', 3], code: 'src/controller.ts:L714' },
+    { id: 'git-off', title: 'Again', options: ['Keep'] },
+    { id: 'none', title: 'No options', options: [] },
+    'decide',
+  ];
+  const withDecisions = (list: unknown) => parseReview(JSON.stringify({ base: 'main', threads: [], walkthrough: { steps: [], decisions: list } }), { roots: ['/repo'] }).walkthrough as Walkthrough;
+  const w = withDecisions(decisions);
+  assert.deepStrictEqual(
+    w.decisions?.map((d) => [d.id, d.title, d.body, d.code && [d.code.file, d.code.startLine], d.options]),
+    [
+      ['git-off', 'Show nothing with Git off?', 'It used to work.', ['src/controller.ts', 213], ['Keep', 'Fall back']],
+      ['Wait for Source Control', 'Wait for Source Control', undefined, undefined, ['Keep waiting']],
+    ],
+  );
+  assert.strictEqual(w.unreadableDecisions, 3);
+  assert.deepStrictEqual([withDecisions('decide').unreadableDecisions, 'decisions' in walkthroughOf([])], [1, false]);
+  const doc = new ReviewDocument(JSON.stringify({ base: 'main', threads: [], walkthrough: { steps: [], decisions } }));
+  doc.addThread({ file: 'src/controller.ts', startLine: 213, endLine: 213, decision: 'git-off' }, { id: 'c', author: REVIEWER, body: 'Fall back' });
+  assert.deepStrictEqual(
+    parseReview(doc.toString()).threads.map((t) => [t.file, t.decision]),
+    [['src/controller.ts', 'git-off']],
+  );
+});
+
 test('parseReview reads the sequence a step draws, and the cases that go through a flow or sequence', () => {
   const sequence = {
     participants: [{ id: 'vscode', label: 'VS Code' }, { id: 'ext', label: 'activate()', code: 'src/extension.ts:3-9' }, { label: 'Source Control' }],

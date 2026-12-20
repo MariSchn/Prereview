@@ -1266,6 +1266,7 @@
           )
         : null,
       list,
+      w.decisions || w.unreadableDecisions ? part('decisions', [w.decisions, w.unreadableDecisions], () => decisionsView(w)) : null,
       w.uncovered.length || w.fix
         ? part('uncovered', [w.uncovered, w.fix, state.files.length], () =>
             h(
@@ -1944,6 +1945,53 @@
 
   function toggleReviewed(s) {
     post({ type: 'stepReviewed', id: s.id, reviewed: s.state !== 'reviewed' });
+  }
+
+  // The choices the agent leaves to you: an option you choose goes to the agent as a comment on the decision's code
+  function decisionsView(w) {
+    const decisions = w.decisions ?? [];
+    const decided = decisions.filter((d) => d.chosen !== undefined).length;
+    return h(
+      'div',
+      { class: 'walkthrough-section decisions' },
+      h('div', { class: 'section-label' }, 'Decide', decisions.length ? h('span', { class: 'muted' }, `${decided} of ${decisions.length} decided`) : null),
+      decisions.map((d) =>
+        h(
+          'div',
+          { class: 'decision' },
+          h('div', { class: 'decision-head' }, h('span', { class: 'decision-title' }, d.title), d.code ? codeLink(d.code, `decision:${d.id}`) : null),
+          d.body ? linkify(h('div', { class: 'markdown', html: d.body })) : null,
+          h(
+            'div',
+            { class: 'decision-options', role: 'group', 'aria-label': `Your decision: ${d.title}` },
+            d.options.map((o, k) =>
+              h(
+                'button',
+                {
+                  class: 'case-button',
+                  type: 'button',
+                  'aria-pressed': d.chosen === k ? 'true' : 'false',
+                  'data-key': `decide:${d.id}:${k}`,
+                  onclick: () => {
+                    if (d.chosen !== k) post({ type: 'decide', id: d.id, option: k });
+                  },
+                },
+                o,
+              ),
+            ),
+          ),
+          d.chosen !== undefined
+            ? h(
+                'div',
+                { class: 'decision-sent muted' },
+                h('span', {}, `Added as a comment for the agent${d.code ? ` on ${d.code.file}${d.code.lines ? `:${d.code.lines}` : ''}` : ''}.`),
+                d.thread ? button('Go to thread', 'ghost', () => jumpTo(d.thread)) : null,
+              )
+            : null,
+        ),
+      ),
+      w.unreadableDecisions ? unreadableRow(`${plural(w.unreadableDecisions, 'decision')} in the walkthrough can't be read.`) : null,
+    );
   }
 
   // A comment on a step, or a question the agent answers in the walkthrough

@@ -33,6 +33,8 @@ export interface Thread {
   step?: string;
   // Whether it asks the agent to answer in the walkthrough, with a step
   explain?: boolean;
+  // The decision of the walkthrough whose option the reviewer chose in it
+  decision?: string;
 }
 
 // Code a walkthrough step explains: a whole file's changes, or lines of the file as it is now
@@ -145,6 +147,18 @@ export interface Walkthrough {
   steps: Step[];
   // Steps that could not be read
   unreadable?: number;
+  // Choices the agent leaves to the reviewer, and how many could not be read
+  decisions?: Decision[];
+  unreadableDecisions?: number;
+}
+
+// A choice the agent leaves to the reviewer: a question about code, and the options to answer it with
+export interface Decision {
+  id: string;
+  title: string;
+  body?: string;
+  code?: CodeRef;
+  options: string[];
 }
 
 export type CheckResult = 'passed' | 'failed' | 'not run';
@@ -259,6 +273,8 @@ export const WALKTHROUGH_INSTRUCTIONS =
   'Where real data makes a step easier to follow, run a test that goes through its code, give its entries "values": {"<name>": "<value>"} with what that run held there, such as arguments and results, and give the step "recorded": "<test path>:<line>"; write only values you saw in the run, never ones you worked out, and remove any logging you added to see them. ' +
   'Give a flow "cases": [{"label", "nodes": ["<node id>", ...]}], or a sequence "cases": [{"label", "messages": [<message number from 1>, ...]}], for the path each case takes through it. Prereview lays the pictures out and marks which code changed. ' +
   'A thread with `step` is about that step. ' +
+  'Put choices you leave to the reviewer, such as a trade-off you could not settle, in "decisions" next to "steps": [{"id", "title": "<the question>", "body": "<markdown on what each option means>", "code": "<path>:<start>-<end>", "options": ["<what you built>", "<the alternative>"]}]. ' +
+  'A thread with "decision": "<id>" holds the option the reviewer chose: carry it out, or say why not, and reply. ' +
   'A thread with "explain": true asks you to explain something in the walkthrough: answer it with a new step where it fits in the reading order, or by extending a step, give that step "answers": "<thread id>" and a picture where one helps, and reply in the thread saying which step answers it.';
 
 // The instructions of a file with a walkthrough after ABOUT, which those of a file with a plan share
@@ -670,6 +686,7 @@ export class ReviewDocument {
         ...(comments.length < entries.length ? { unreadable: entries.length - comments.length } : {}),
         ...(step !== undefined ? { step } : {}),
         ...(t.explain === true ? { explain: true } : {}),
+        ...(typeof t.decision === 'string' && t.decision ? { decision: t.decision } : {}),
       });
     }
     const walkthrough = 'walkthrough' in raw ? this.readWalkthrough(raw.walkthrough, options.roots) : undefined;
@@ -736,7 +753,13 @@ export class ReviewDocument {
         ...(s.sequence !== undefined && s.sequence !== null ? { sequence: readSequence(s.sequence, roots) } : {}),
       });
     }
-    return { steps, ...(unreadable ? { unreadable } : {}) };
+    const decisions = readDecisions(w.decisions, roots);
+    return {
+      steps,
+      ...(unreadable ? { unreadable } : {}),
+      ...(decisions.list.length ? { decisions: decisions.list } : {}),
+      ...(decisions.unreadable ? { unreadableDecisions: decisions.unreadable } : {}),
+    };
   }
 
   // Adds the empty walkthrough the walkthrough prompt asks the agent to fill in, unless the file has one
@@ -755,11 +778,11 @@ export class ReviewDocument {
     this.raw.plan = phase;
   }
 
-  addThread(location: Pick<Thread, 'file' | 'side' | 'startLine' | 'endLine' | 'snippet' | 'step' | 'explain'>, comment: Comment): string {
-    const { file, side, startLine, endLine, snippet, step, explain } = location;
+  addThread(location: Pick<Thread, 'file' | 'side' | 'startLine' | 'endLine' | 'snippet' | 'step' | 'explain' | 'decision'>, comment: Comment): string {
+    const { file, side, startLine, endLine, snippet, step, explain, decision } = location;
     const id = newId();
     if (!Array.isArray(this.raw.threads)) this.raw.threads = [];
-    this.raw.threads.push({ id, file, side, startLine, endLine, snippet, step, explain, resolved: false, comments: [comment] });
+    this.raw.threads.push({ id, file, side, startLine, endLine, snippet, step, explain, decision, resolved: false, comments: [comment] });
     return id;
   }
 
@@ -1050,6 +1073,30 @@ function readCases<T>(raw: unknown, key: string, item: (value: unknown) => T | u
 
 function objectOf(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+// The walkthrough's decisions: each with an `id` or a `title`, at least one option, and optional `body` and `code` in an
+// entry's form. One in another form or with an id another one has is skipped and counted, and so is a whole list in
+// another form; one whose code can't be read is kept without it.
+function readDecisions(raw: unknown, roots?: string[]): { list: Decision[]; unreadable: number } {
+  if (raw === undefined || raw === null) return { list: [], unreadable: 0 };
+  if (!Array.isArray(raw)) return { list: [], unreadable: 1 };
+  const list: Decision[] = [];
+  for (const d of raw) {
+    const { id, title, body, code, options } = objectOf(d) ?? {};
+    const name = nameOf(id) ?? nameOf(title);
+    const chosen = Array.isArray(options) ? options.filter((o): o is string => typeof o === 'string' && !!o.trim()) : [];
+    if (name === undefined || !chosen.length || list.some((other) => other.id === name)) continue;
+    const ref = code === undefined || code === null ? undefined : codeRef(code, roots);
+    list.push({
+      id: name,
+      title: nameOf(title) ?? name,
+      options: chosen,
+      ...(typeof body === 'string' && body.trim() ? { body } : {}),
+      ...(ref ? { code: ref } : {}),
+    });
+  }
+  return { list, unreadable: raw.length - list.length };
 }
 
 const VERDICTS: Verdict[] = ['better', 'same', 'worse'];
