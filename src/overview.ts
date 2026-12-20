@@ -3,9 +3,12 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { Checks } from './checks';
 import {
+  CodeRef,
   CommentKind,
+  Flow,
   REVIEWER,
   Step,
+  Table,
   Thread,
   ThreadStatus,
   Walkthrough,
@@ -21,7 +24,8 @@ import {
 } from './model';
 import { approvedStep, notBuiltRequest, planHash, stepText, textDiff } from './plan';
 import { Position, Review } from './review';
-import { Claim, checkLabel, currentStop, entryFlag, filesInSteps, fixRequest, hunkSpan, moveLabel, notInWalkthrough, stepFiles, stopKeys, steps, threadInStep, walkthroughState } from './walkthrough';
+import { changeMap, codeState, flowLayers } from './visual';
+import { Claim, changedFileOf, checkLabel, currentStop, entryFlag, filesInSteps, fixRequest, hunkSpan, moveLabel, notInWalkthrough, stepFiles, stopKeys, steps, threadInStep, walkthroughState } from './walkthrough';
 
 // How many of a step's changes that aren't its common edit the card shows
 const SHOWN_DIFFERENT = 10;
@@ -431,10 +435,13 @@ export class Overview implements vscode.Disposable {
     const list = review.placedSteps();
     if (state !== 'steps') return { state, asked: !!review.data.walkthrough };
     const { files } = review;
-    const present = await review.filesAt(list.flatMap((s) => s.code.map((c) => c.file)).filter((file) => !files.some((f) => f.path === file)));
+    const present = await review.filesAt(list.flatMap((s) => [...s.code, ...pictureCode(s)].map((c) => c.file)).filter((file) => !files.some((f) => f.path === file)));
     const covered = review.coverage();
     const unnamed = new Set(notInWalkthrough(list, files).map((f) => f.path));
     const span = (s: { start: number; end: number }, dash: string) => (s.start === s.end ? `${s.start}` : `${s.start}${dash}${s.end}`);
+    // A renamed file named by its old path shows and opens at its new one
+    const shownFile = (file: string) => files.find((f) => f.oldPath === file && f.path !== file && !files.some((g) => g.path === file))?.path ?? file;
+    const fileOf = (file: string) => changedFileOf(file, files)?.path ?? file;
     // Without hunks, the changed files no step names
     const uncovered = (covered?.uncovered ?? review.ordered([...files].filter((f) => unnamed.has(f.path))).map((file) => ({ file, hunks: [] }))).map(({ file, hunks }) => {
       const spans = hunks.flatMap((h) => hunkSpan(h) ?? []);
@@ -466,6 +473,7 @@ export class Overview implements vscode.Disposable {
     const rest = tour.find((t) => !t.step);
     // In a draft plan, entries point at code as it is before the change, and at files it will add
     const draft = review.planPhase === 'draft';
+    const map = review.hunks && !draft ? changeMap(list, files, review.hunks) : undefined;
     return {
       state,
       unreadable: (review.data.walkthrough as Walkthrough).unreadable,
@@ -475,6 +483,19 @@ export class Overview implements vscode.Disposable {
           ? `Read ${covered.read} line${covered.read === 1 ? '' : 's'}${covered.generated ? ` · ${covered.generated} generated` : ''}`
           : review.coverageError && `Prereview can't work out which changes the steps cover: ${review.coverageError}`,
       progress: review.progress(),
+      // Every change, with the steps that claim it and the stop it opens at
+      map: map?.map((f) => ({
+        path: f.path,
+        changes: f.changes.map((c) => ({
+          steps: c.steps,
+          key: c.keys[0],
+          line: c.lines?.start,
+          lines: c.lines && span(c.lines, '–'),
+          added: c.added,
+          deleted: c.deleted,
+          current: !!current && c.keys.includes(current.key),
+        })),
+      })),
       tour: {
         // The step the tour is on, null for the changes no step claims
         step: at ? (at.step?.id ?? null) : undefined,
@@ -505,6 +526,39 @@ export class Overview implements vscode.Disposable {
           const threads = review.data.threads.filter((t) => threadInStep(s, t, review.position(t), files));
           const flags = s.code.map((c) => entryFlag(c, files, present));
           const keys = stopKeys(s);
+          // Code a picture points at, with what the change does to it, opening as the step's entry on it if it has one
+          const codeView = (ref: CodeRef) => {
+            const state = codeState(ref, files, review.hunks, present);
+            const entry = s.code.findIndex((c) => fileOf(c.file) === fileOf(ref.file) && overlaps(c, ref));
+            return {
+              key: keys[entry] ?? '',
+              file: shownFile(ref.file),
+              line: ref.startLine,
+              lines: ref.startLine === undefined ? undefined : span({ start: ref.startLine, end: ref.endLine ?? ref.startLine }, '–'),
+              state: draft ? (state === 'not found' ? 'new file' : undefined) : state,
+              current: !!current && fileOf(current.file) === fileOf(ref.file) && overlaps(current.lines ? { startLine: current.lines.start, endLine: current.lines.end } : {}, ref),
+            };
+          };
+          const flowView = (flow: Flow) => {
+            const nodes = new Map(flow.nodes.map((n) => [n.id, n]));
+            return {
+              layers: flowLayers(flow).map((layer) =>
+                layer.map((id) => {
+                  const n = nodes.get(id)!;
+                  return { id, label: n.label, code: n.code && codeView(n.code) };
+                }),
+              ),
+              edges: flow.edges,
+              unreadable: flow.unreadable,
+            };
+          };
+          const tableView = async (table: Table) => ({
+            columns: table.columns,
+            rows: await Promise.all(
+              table.rows.map((row) => Promise.all(row.map(async (c) => (c.code ? { code: codeView(c.code) } : { html: c.text.trim() ? await this.markdown(c.text) : '' })))),
+            ),
+            unreadable: table.unreadable,
+          });
           const checked = sizes?.checks ?? [];
           const shown = checked.filter((c) => c.check.diff);
           // A change as a link to its stop, the first of an entry claiming it, with its label, and also as a mini-diff
@@ -527,6 +581,8 @@ export class Overview implements vscode.Disposable {
             title: s.title,
             body: s.body ? await this.markdown(s.body) : undefined,
             attention: s.attention ? await this.markdown(s.attention) : undefined,
+            flow: s.flow === 'unreadable' ? s.flow : s.flow?.nodes.length || s.flow?.unreadable ? flowView(s.flow) : undefined,
+            table: s.table === 'unreadable' ? s.table : s.table?.rows.length || s.table?.unreadable ? await tableView(s.table) : undefined,
             mechanical: !!s.mechanical,
             // What Prereview made of the changes only mechanical steps claim, as hints: how many look mechanical, the ones it
             // lists as diffs, and how many others it can't tell about
@@ -579,8 +635,7 @@ export class Overview implements vscode.Disposable {
               return {
                 key: keys[k],
                 current: current?.key === keys[k],
-                // A renamed file named by its old path shows and opens at its new one
-                file: files.find((f) => f.oldPath === c.file && f.path !== c.file && !files.some((g) => g.path === c.file))?.path ?? c.file,
+                file: shownFile(c.file),
                 line: c.startLine,
                 lines: c.startLine === undefined ? undefined : c.startLine === c.endLine ? `${c.startLine}` : `${c.startLine}–${c.endLine}`,
                 note: c.note,
@@ -666,6 +721,21 @@ function plan(review: Review) {
   const phase = review.planPhase;
   if (!phase) return undefined;
   return { phase, approvedAt: review.approval?.at, hash: planHash(steps(review.data)) };
+}
+
+// The code a step's pictures point at
+function pictureCode(step: Step): CodeRef[] {
+  const { flow, table } = step;
+  return [
+    ...(typeof flow === 'object' ? flow.nodes.flatMap((n) => n.code ?? []) : []),
+    ...(typeof table === 'object' ? table.rows.flatMap((r) => r.flatMap((c) => c.code ?? [])) : []),
+  ];
+}
+
+// Whether two pieces of code in one file share a line, a whole file sharing all of them
+function overlaps(a: Pick<CodeRef, 'startLine' | 'endLine'>, b: Pick<CodeRef, 'startLine' | 'endLine'>): boolean {
+  if (a.startLine === undefined || b.startLine === undefined) return true;
+  return a.startLine <= (b.endLine ?? b.startLine) && b.startLine <= (a.endLine ?? a.startLine);
 }
 
 // The start of a comment, on one line

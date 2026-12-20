@@ -31,7 +31,7 @@ Prereview is the review step without the pull request. The comments live on the 
 - **Any agent.** Hand the review to Claude Code, Codex, Cursor or any other agent that can edit a file, by pasting a one-line prompt or sending it to the agent's terminal. Replies show up in the threads as the agent writes them.
 - **Agent worktrees.** Review your working tree, or a branch an agent works on in its own worktree, with its uncommitted changes. Keep one review per agent and see whose turn each one is.
 - **Viewed files.** Tick files as you review them. If the agent changes one, it is unticked, and you see only what changed since you looked.
-- **Walkthroughs.** Ask the agent to explain a large change in steps, then tour it stop by stop with the agent's notes next to the code. Prereview lists the changes no step covers, and hints which changes look like only renames, whitespace or moved code.
+- **Walkthroughs.** Ask the agent to explain a large change in steps, with a flow diagram or a table of cases where a picture helps, then tour it stop by stop with the agent's notes next to the code. Prereview marks what the change does to the code each box points at, maps every change to its step, lists the changes no step covers, and hints which changes look like only renames, whitespace or moved code.
 - **Checks.** See how the agent says it verified the change: what it ran, what it couldn't run and why, and which results are out of date. Run the commands yourself from the overview.
 - **Plans.** Review the agent's plan before it writes code, approve it, and see where the code departs from it.
 - **Review agents.** Let another agent review the change first. Its comments come in as threads, and you choose which ones the agent that made the change takes up.

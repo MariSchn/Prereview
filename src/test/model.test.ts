@@ -8,8 +8,10 @@ import {
   CHECKS_INSTRUCTIONS,
   PLAN_AGENT_INSTRUCTIONS,
   PLAN_INSTRUCTIONS,
+  Flow,
   REVIEWER,
   ReviewDocument,
+  Table,
   WALKTHROUGH_AGENT_INSTRUCTIONS,
   Walkthrough,
   agentPrompt,
@@ -555,6 +557,93 @@ test('walkthrough entries in another form are counted and never read as the whol
   assert.deepStrictEqual([walkthrough.unreadable, a.unreadable, a.code.map((c) => c.file)], [1, 11, ['src/ok.ts']]);
   // A malformed field drops only that field
   assert.deepStrictEqual([b.id, b.title, b.body, b.mechanical, b.code], ['b', 'Step 2', undefined, undefined, []]);
+});
+
+test('parseReview reads the flow and table a step draws, with the code of boxes and of cells that are only a reference', () => {
+  const flow = {
+    nodes: [
+      { id: 'you', label: 'You' },
+      { id: 'start', label: 'Start Review', code: 'src/controller.ts:713-720' },
+      { id: 2, label: 'pickRepository()', code: { file: '/repo/src/controller.ts', startLine: 1063, endLine: '1076' } },
+      { label: 'Reviews list', code: 'src/reviewsView.ts' },
+    ],
+    edges: [
+      { from: 'you', to: 'start', label: 'clicks' },
+      { from: 'start', to: 2 },
+      { from: '2', to: 'Reviews list', label: '' },
+    ],
+  };
+  const table = {
+    columns: ['Setup', 'Before', 'After', 'Test'],
+    rows: [
+      ['Two folders', 'Only the first', 'Both', 'src/test/review.test.ts:668-700'],
+      ['Git off', 1, true, null],
+      ['Not only a reference', 'src/a.ts', 'src/a.ts:12 and more', ' src/b.ts:4 '],
+    ],
+  };
+  const [step] = walkthroughOf([{ id: 'open', title: 'Opening a review', flow, table }]).steps;
+  const ref = (file: string, startLine?: number, endLine?: number) => ({ file, startLine, endLine, note: undefined });
+  assert.deepStrictEqual(step.flow, {
+    nodes: [
+      { id: 'you', label: 'You' },
+      { id: 'start', label: 'Start Review', code: ref('src/controller.ts', 713, 720) },
+      { id: '2', label: 'pickRepository()', code: ref('src/controller.ts', 1063, 1076) },
+      { id: 'Reviews list', label: 'Reviews list', code: ref('src/reviewsView.ts') },
+    ],
+    edges: [
+      { from: 'you', to: 'start', label: 'clicks' },
+      { from: 'start', to: '2' },
+      { from: '2', to: 'Reviews list' },
+    ],
+  });
+  const read = step.table as Table;
+  assert.deepStrictEqual(read.columns, table.columns);
+  assert.deepStrictEqual(
+    read.rows.map((r) => r.map((c) => (c.code ? [c.text, c.code.file, c.code.startLine, c.code.endLine] : c.text))),
+    [
+      ['Two folders', 'Only the first', 'Both', ['src/test/review.test.ts:668-700', 'src/test/review.test.ts', 668, 700]],
+      ['Git off', '1', 'true', ''],
+      ['Not only a reference', 'src/a.ts', 'src/a.ts:12 and more', [' src/b.ts:4 ', 'src/b.ts', 4, 4]],
+    ],
+  );
+  assert.strictEqual(read.unreadable, undefined);
+  // Prereview never writes them
+  const doc = new ReviewDocument(JSON.stringify({ base: 'main', threads: [], walkthrough: { steps: [{ id: 'open', title: 'T', flow, table }] } }));
+  assert.deepStrictEqual(JSON.parse(doc.toString()).walkthrough.steps[0], { id: 'open', title: 'T', flow, table });
+});
+
+test('a flow or table in another form is unreadable, and the parts of one that cannot be read are counted', () => {
+  const [a, b, c, d] = walkthroughOf([
+    {
+      id: 'a',
+      flow: {
+        nodes: [{ id: 'a' }, { id: 'a', label: 'Again' }, { label: '  ' }, 'box', { id: 'b', code: 'src/x.ts:L12' }, { id: 'c', code: { file: 'src/x.ts', lines: '1-2' } }],
+        edges: [{ from: 'a', to: 'b' }, { from: 'a', to: 'gone' }, ['a', 'b'], { from: 'b' }],
+      },
+      table: { rows: [['x', { text: 'y' }, ['z']], 'row', []] },
+    },
+    { id: 'b', flow: { edges: [] }, table: [['x']] },
+    { id: 'c', flow: ['a'], table: { columns: 'Setup', rows: [] } },
+    { id: 'd', flow: null, table: null },
+  ]).steps;
+  const flow = a.flow as Flow;
+  // A box with the id of another, two without a name, the code of two boxes, which stay, and three arrows
+  assert.deepStrictEqual(
+    [flow.nodes.map((n) => [n.id, n.label, n.code]), flow.edges, flow.unreadable],
+    [
+      [
+        ['a', 'a', undefined],
+        ['b', 'b', undefined],
+        ['c', 'c', undefined],
+      ],
+      [{ from: 'a', to: 'b' }],
+      8,
+    ],
+  );
+  const table = a.table as Table;
+  assert.deepStrictEqual([table.columns, table.rows.map((r) => r.map((cell) => cell.text)), table.unreadable], [[], [['x', '', ''], []], 3]);
+  assert.deepStrictEqual([b.flow, b.table, c.flow, c.table], ['unreadable', 'unreadable', 'unreadable', 'unreadable']);
+  assert.deepStrictEqual(['flow' in d, 'table' in d], [false, false]);
 });
 
 test('parseReview reads numeric and duplicate step ids, fills in missing ones, and reads `step` on threads', () => {

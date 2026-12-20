@@ -38,6 +38,7 @@ The unit tests use `node:test`. They cover git commands and their parsing, the r
 - `src/model.ts`: the review file format and the instructions for agents that are written into every review file.
 - `src/git.ts`: git commands and the parsing of their output.
 - `src/walkthrough.ts`: the walkthrough's reading order and what Prereview works out about its steps.
+- `src/visual.ts`: the pictures in a walkthrough: what the change does to the code a flow box or table cell points at, the rows of a flow, and the map of every change.
 - `src/plan.ts`: what Prereview keeps of the plan you approved, and how the steps compare with it.
 - `src/checks.ts`: the checks agents report, the version of the code each one is about, the Checks card's rows, running checks as VS Code tasks with their approvals, and the commands pinned per repository.
 - `src/comments.ts`: the comment threads in diff editors, built on the VS Code Comments API.

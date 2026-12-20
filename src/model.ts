@@ -58,6 +58,45 @@ export interface Step {
   code: CodeRef[];
   // Entries in `code` that could not be read
   unreadable?: number;
+  // Pictures of the step the agent drew, or 'unreadable' for one that can't be read
+  flow?: Flow | 'unreadable';
+  table?: Table | 'unreadable';
+}
+
+// Boxes and arrows that show how calls, data or events move through the code
+export interface Flow {
+  nodes: FlowNode[];
+  edges: FlowEdge[];
+  // Boxes and arrows that could not be read, and boxes whose code could not be read
+  unreadable?: number;
+}
+
+// A box of a flow, with the code it stands for unless it is something else, such as the user
+export interface FlowNode {
+  id: string;
+  label: string;
+  code?: CodeRef;
+}
+
+// An arrow from one box of a flow to another, by their ids
+export interface FlowEdge {
+  from: string;
+  to: string;
+  label?: string;
+}
+
+// Cases side by side
+export interface Table {
+  columns: string[];
+  rows: TableCell[][];
+  // Rows and cells that could not be read
+  unreadable?: number;
+}
+
+// A cell of a table, with the code it links to when it is only a reference to lines
+export interface TableCell {
+  text: string;
+  code?: CodeRef;
 }
 
 export interface Walkthrough {
@@ -170,7 +209,10 @@ export const WALKTHROUGH_INSTRUCTIONS =
   'For lines you only removed, give the line above or below them; name deleted, binary, empty, untracked, mode-only and only renamed files by path. ' +
   'Every changed line belongs in a step, except in lock files and files .gitattributes marks linguist-generated; put other regenerated files in a mechanical step. ' +
   'Give a step that only renames, moves, reformats or regenerates code "mechanical": true, and "renames": {"<old name>": "<new name>"} for the identifiers it renames. ' +
-  'Add "attention" only for what needs a careful look or what you are unsure of. A thread with `step` is about that step.';
+  'Add "attention" only for what needs a careful look or what you are unsure of. ' +
+  'Where a picture explains a step better than words, add "flow": {"nodes": [{"id", "label", "code": "<path>:<start>-<end>"}], "edges": [{"from": "<node id>", "to": "<node id>", "label"}]} to show how calls, data or events move through the code, in about 3 to 12 boxes, leaving out "code" for a box that is not code, such as the user, ' +
+  'or "table": {"columns": [...], "rows": [[...]]} to compare cases side by side, such as what each did before and does after the change, where a cell that is only "<path>:<start>-<end>" links to that code; Prereview lays them out and marks which code changed. ' +
+  'A thread with `step` is about that step.';
 
 // The instructions of a file with a walkthrough after ABOUT, which those of a file with a plan share
 const WALKTHROUGH_REST =
@@ -638,6 +680,8 @@ export class ReviewDocument {
         renames: s.renames && typeof s.renames === 'object' && !Array.isArray(s.renames) && Object.values(s.renames).every((v) => typeof v === 'string') ? s.renames : undefined,
         code,
         ...(code.length < entries.length ? { unreadable: entries.length - code.length } : {}),
+        ...(s.flow !== undefined && s.flow !== null ? { flow: readFlow(s.flow, roots) } : {}),
+        ...(s.table !== undefined && s.table !== null ? { table: readTable(s.table, roots) } : {}),
       });
     }
     return { steps, ...(unreadable ? { unreadable } : {}) };
@@ -848,6 +892,80 @@ function codeRef(entry: unknown, roots?: string[]): CodeRef | undefined {
   const repoFile = repoPath(file, roots);
   if (!repoFile) return undefined;
   return { file: repoFile, startLine, endLine, note: typeof note === 'string' && note ? note : undefined };
+}
+
+// A step's flow: boxes with an `id` or a `label` and, unless they aren't code, `code` in an entry's form, and arrows
+// `from` one box `to` another. A box or arrow in another form, a box with an id another one has, and an arrow to a box
+// that isn't there are skipped and counted; a box whose code can't be read is counted and kept without it.
+function readFlow(raw: unknown, roots?: string[]): Flow | 'unreadable' {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return 'unreadable';
+  const { nodes, edges } = raw as Record<string, unknown>;
+  if (!Array.isArray(nodes) || (edges !== undefined && !Array.isArray(edges))) return 'unreadable';
+  const flow: Flow = { nodes: [], edges: [] };
+  let unreadable = 0;
+  for (const n of nodes) {
+    const node = n && typeof n === 'object' && !Array.isArray(n) ? (n as Record<string, unknown>) : {};
+    const id = nameOf(node.id) ?? nameOf(node.label);
+    if (id === undefined || flow.nodes.some((other) => other.id === id)) {
+      unreadable++;
+      continue;
+    }
+    const code = node.code === undefined ? undefined : codeRef(node.code, roots);
+    if (node.code !== undefined && !code) unreadable++;
+    flow.nodes.push({ id, label: nameOf(node.label) ?? id, ...(code ? { code } : {}) });
+  }
+  for (const e of edges ?? []) {
+    const edge = e && typeof e === 'object' && !Array.isArray(e) ? (e as Record<string, unknown>) : {};
+    const [from, to] = [nameOf(edge.from), nameOf(edge.to)];
+    if (![from, to].every((id) => flow.nodes.some((n) => n.id === id))) {
+      unreadable++;
+      continue;
+    }
+    const label = nameOf(edge.label);
+    flow.edges.push({ from: from!, to: to!, ...(label !== undefined ? { label } : {}) });
+  }
+  return unreadable ? { ...flow, unreadable } : flow;
+}
+
+// A step's table: `rows` of cells, under optional `columns`. A row that isn't a list is skipped and counted, and so is a
+// cell that isn't text or a number, which shows empty. A cell that is only "path:n" or "path:start-end" links to it.
+function readTable(raw: unknown, roots?: string[]): Table | 'unreadable' {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return 'unreadable';
+  const { columns, rows } = raw as Record<string, unknown>;
+  if (!Array.isArray(rows) || (columns !== undefined && !Array.isArray(columns))) return 'unreadable';
+  let unreadable = 0;
+  const textOf = (value: unknown) => {
+    const text = cellText(value);
+    if (text === undefined) unreadable++;
+    return text ?? '';
+  };
+  const table: Table = { columns: (columns ?? []).map(textOf), rows: [] };
+  for (const row of rows) {
+    if (!Array.isArray(row)) {
+      unreadable++;
+      continue;
+    }
+    table.rows.push(
+      row.map((value) => {
+        const text = textOf(value);
+        const code = /^\S+:\d+(-\d+)?$/.test(text.trim()) ? codeRef(text.trim(), roots) : undefined;
+        return code ? { text, code } : { text };
+      }),
+    );
+  }
+  return unreadable ? { ...table, unreadable } : table;
+}
+
+// An id, label or name an agent wrote as text or a number
+function nameOf(value: unknown): string | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+// A table cell's text: any text, a number or true or false, and nothing for null
+function cellText(value: unknown): string | undefined {
+  if (value === null) return '';
+  return typeof value === 'string' ? value : typeof value === 'number' || typeof value === 'boolean' ? String(value) : undefined;
 }
 
 // A line number as an agent writes it

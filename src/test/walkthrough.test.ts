@@ -1,11 +1,12 @@
 import { removeDir, tempDir } from './temp';
 import * as assert from 'assert';
+import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { test } from 'node:test';
 import { orderFiles } from '../fileTree';
 import { ChangedFile, Hunk, changedFiles, changedHunks, git } from '../git';
-import { CodeRef, ReviewData, Step } from '../model';
+import { CodeRef, Flow, ReviewData, Step, Table } from '../model';
 import {
   TourContext,
   Checking,
@@ -163,6 +164,23 @@ test('a step is stale when code under its entries changed since its record and t
   // A title Prereview filled in moves with the step's place without making it rewritten
   const untitled = { ...step, title: 'Step 2', untitled: true };
   assert.strictEqual(stepHash({ ...untitled, title: 'Step 3' }), stepHash(untitled));
+});
+
+test("a step's pictures count toward what it says, without their line numbers, and a step without them means what it did", () => {
+  const step = entries('cart', [{ file: 'src/cart.ts', startLine: 4, endLine: 9 }]);
+  // What a step hashed to before steps could have pictures, so marks and records taken then still match
+  const before = createHash('sha1').update(JSON.stringify(['cart', undefined, undefined, undefined, undefined, [['src/cart.ts', undefined]]])).digest('hex');
+  assert.strictEqual(stepHash(step), before);
+  const flow: Flow = { nodes: [{ id: 'a', label: 'A', code: { file: 'src/cart.ts', startLine: 4, endLine: 9 } }], edges: [] };
+  const drawn = { ...step, flow };
+  assert.notStrictEqual(stepHash(drawn), before);
+  const moved = { ...step, flow: { ...flow, nodes: [{ ...flow.nodes[0], code: { file: 'src/cart.ts', startLine: 6, endLine: 11 } }] } };
+  assert.strictEqual(stepHash(moved), stepHash(drawn));
+  assert.notStrictEqual(stepHash({ ...step, flow: { ...flow, nodes: [{ ...flow.nodes[0], label: 'B' }] } }), stepHash(drawn));
+  const cell = (line: number) => ({ text: `src/cart.ts:${line}`, code: { file: 'src/cart.ts', startLine: line, endLine: line } });
+  const table: Table = { columns: ['Case'], rows: [[cell(4)]] };
+  assert.strictEqual(stepHash({ ...step, table: { ...table, rows: [[cell(8)]] } }), stepHash({ ...step, table }));
+  assert.notStrictEqual(stepHash({ ...step, table: 'unreadable' }), stepHash({ ...step, table }));
 });
 
 test('the request to fix the walkthrough names the stale steps and the changes no step explains', () => {

@@ -99,7 +99,7 @@ export function stepFiles<T extends { path: string; oldPath?: string }>(step: St
 
 // Whether an entry claims a hunk of its file: a bare path all of them, lines the hunks they overlap on the new side
 // and a deletion right above or below them, and any entry a hunk without lines
-function claims(ref: CodeRef, hunk: Hunk): boolean {
+export function claims(ref: CodeRef, hunk: Hunk): boolean {
   if (ref.startLine === undefined || hunk.added + hunk.deleted === 0) return true;
   const end = ref.endLine ?? ref.startLine;
   return hunk.added ? ref.startLine < hunk.start + hunk.added && end >= hunk.start : ref.startLine <= hunk.start + 1 && end >= hunk.start;
@@ -1274,12 +1274,20 @@ export function followedRecord(record: SavedRecord | undefined): StepRecord | un
   return record && 'stale' in record ? record : undefined;
 }
 
-// A step's meaning: what it says and which files, without its id or the line numbers, which only place it
+// A step's meaning: what it says and which files, without its id or the line numbers, which only place it. Its
+// pictures count only when it has one, so the steps of a walkthrough without them mean what they meant before.
 export function stepHash(step: Step): string {
-  const { title, untitled, body, attention, mechanical, renames, code } = step;
+  const { title, untitled, body, attention, mechanical, renames, code, flow, table } = step;
+  const pictures =
+    flow || table
+      ? [
+          typeof flow === 'object' ? [flow.nodes.map((n) => [n.id, n.label, n.code?.file]), flow.edges.map((e) => [e.from, e.to, e.label])] : flow,
+          typeof table === 'object' ? [table.columns, table.rows.map((r) => r.map((c) => c.code?.file ?? c.text))] : table,
+        ]
+      : [];
   // A title Prereview filled in changes with the step's place, so it doesn't count
   return createHash('sha1')
-    .update(JSON.stringify([untitled ? '' : title, body, attention, mechanical, renames, code.map((c) => [c.file, c.note])]))
+    .update(JSON.stringify([untitled ? '' : title, body, attention, mechanical, renames, code.map((c) => [c.file, c.note]), ...pictures]))
     .digest('hex');
 }
 
