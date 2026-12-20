@@ -178,8 +178,13 @@ test("a step's pictures count toward what it says, without their line numbers, a
   assert.strictEqual(stepHash(moved), stepHash(drawn));
   assert.notStrictEqual(stepHash({ ...step, flow: { ...flow, nodes: [{ ...flow.nodes[0], label: 'B' }] } }), stepHash(drawn));
   const cell = (line: number) => ({ text: `src/cart.ts:${line}`, code: { file: 'src/cart.ts', startLine: line, endLine: line } });
-  const table: Table = { columns: ['Case'], rows: [[cell(4)]] };
-  assert.strictEqual(stepHash({ ...step, table: { ...table, rows: [[cell(8)]] } }), stepHash({ ...step, table }));
+  const table: Table = { columns: ['Case'], rows: [{ cells: [cell(4)] }] };
+  assert.strictEqual(stepHash({ ...step, table: { ...table, rows: [{ cells: [cell(8)] }] } }), stepHash({ ...step, table }));
+  const pin = (line: number) => ({ file: 'test/cart.test.ts', startLine: line, endLine: line + 2 });
+  const judged: Table = { ...table, rows: [{ cells: [cell(4)], verdict: 'better', test: pin(3) }] };
+  assert.notStrictEqual(stepHash({ ...step, table: judged }), stepHash({ ...step, table }));
+  assert.strictEqual(stepHash({ ...step, table: { ...judged, rows: [{ ...judged.rows[0], test: pin(7) }] } }), stepHash({ ...step, table: judged }));
+  assert.notStrictEqual(stepHash({ ...step, table: { ...judged, rows: [{ ...judged.rows[0], note: 'Why' }] } }), stepHash({ ...step, table: judged }));
   assert.notStrictEqual(stepHash({ ...step, table: 'unreadable' }), stepHash({ ...step, table }));
   assert.notStrictEqual(stepHash({ ...drawn, flow: { ...flow, cases: [{ label: 'First', nodes: ['a'] }] } }), stepHash(drawn));
   const sequence: Sequence = {

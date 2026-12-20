@@ -1281,7 +1281,9 @@ export function stepHash(step: Step): string {
   const boxes = (list: FlowNode[]) => list.map((n) => [n.id, n.label, n.code?.file]);
   const pictures = {
     ...(flow ? { flow: typeof flow === 'object' ? [boxes(flow.nodes), flow.edges.map((e) => [e.from, e.to, e.label]), flow.cases] : flow } : {}),
-    ...(table ? { table: typeof table === 'object' ? [table.columns, table.rows.map((r) => r.map((c) => c.code?.file ?? c.text))] : table } : {}),
+    ...(table
+      ? { table: typeof table === 'object' ? [table.columns, table.rows.map((r) => [r.cells.map((c) => c.code?.file ?? c.text), r.verdict, r.test?.file, r.note])] : table }
+      : {}),
     ...(sequence
       ? { sequence: typeof sequence === 'object' ? [boxes(sequence.participants), sequence.messages.map((m) => [m.from, m.to, m.label, m.code?.file, m.event]), sequence.cases] : sequence }
       : {}),

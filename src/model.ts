@@ -111,10 +111,21 @@ export interface FlowEdge {
 // Cases side by side
 export interface Table {
   columns: string[];
-  rows: TableCell[][];
-  // Rows and cells that could not be read
+  rows: TableRow[];
+  // Rows, cells, verdicts and tests that could not be read
   unreadable?: number;
 }
+
+// A row of a table and, for a case whose behavior the agent judged, what the change does to it, the test that pins it
+// and a note on it
+export interface TableRow {
+  cells: TableCell[];
+  verdict?: Verdict;
+  test?: CodeRef;
+  note?: string;
+}
+
+export type Verdict = 'better' | 'same' | 'worse';
 
 // A cell of a table, with the code it links to when it is only a reference to lines
 export interface TableCell {
@@ -236,6 +247,7 @@ export const WALKTHROUGH_INSTRUCTIONS =
   'Where a picture explains a step better than words, add one: "flow": {"nodes": [{"id", "label", "code": "<path>:<start>-<end>"}], "edges": [{"from": "<node id>", "to": "<node id>", "label"}]} to show how calls, data or events move through the code, in about 3 to 12 boxes, leaving out "code" for a box that is not code, such as the user; ' +
   '"sequence": {"participants": [{"id", "label", "code"}], "messages": [{"from": "<participant id>", "to": "<participant id>", "label", "code": "<path>:<line>"}]} to show what happens in which order between a few parts, such as at startup, with "event": true on a message the receiver listens for rather than is called with; ' +
   'or "table": {"columns": [...], "rows": [[...]]} to compare cases side by side, such as what each did before and does after the change, where a cell that is only "<path>:<start>-<end>" links to that code. ' +
+  'Where the change makes a case work better, the same or worse, write its row as {"cells": [...], "verdict": "better", "same" or "worse", "test": "<path>:<start>-<end>", "note"}, with the test that pins the case if one does, and a note on why. ' +
   'Give a flow "cases": [{"label", "nodes": ["<node id>", ...]}], or a sequence "cases": [{"label", "messages": [<message number from 1>, ...]}], for the path each case takes through it. Prereview lays the pictures out and marks which code changed. ' +
   'A thread with `step` is about that step.';
 
@@ -1023,8 +1035,12 @@ function objectOf(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
 
-// A step's table: `rows` of cells, under optional `columns`. A row that isn't a list is skipped and counted, and so is a
-// cell that isn't text or a number, which shows empty. A cell that is only "path:n" or "path:start-end" links to it.
+const VERDICTS: Verdict[] = ['better', 'same', 'worse'];
+
+// A step's table: `rows` under optional `columns`, each a list of cells or `cells` with a `verdict`, the `test` that
+// pins the case and a `note`. A row in another form is skipped and counted, and so is a cell that isn't text or a
+// number, which shows empty, and a verdict or test that can't be read. A cell that is only "path:n" or
+// "path:start-end" links to it.
 function readTable(raw: unknown, roots?: string[]): Table | 'unreadable' {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return 'unreadable';
   const { columns, rows } = raw as Record<string, unknown>;
@@ -1037,17 +1053,25 @@ function readTable(raw: unknown, roots?: string[]): Table | 'unreadable' {
   };
   const table: Table = { columns: (columns ?? []).map(textOf), rows: [] };
   for (const row of rows) {
-    if (!Array.isArray(row)) {
+    const { cells, verdict, test, note } = Array.isArray(row) ? { cells: row } : (objectOf(row) ?? {});
+    if (!Array.isArray(cells)) {
       unreadable++;
       continue;
     }
-    table.rows.push(
-      row.map((value) => {
+    const judged = VERDICTS.find((v) => v === verdict);
+    const pinned = test === undefined || test === null ? undefined : codeRef(test, roots);
+    if (verdict !== undefined && verdict !== null && !judged) unreadable++;
+    if (test !== undefined && test !== null && !pinned) unreadable++;
+    table.rows.push({
+      cells: cells.map((value) => {
         const text = textOf(value);
         const code = /^\S+:\d+(-\d+)?$/.test(text.trim()) ? codeRef(text.trim(), roots) : undefined;
         return code ? { text, code } : { text };
       }),
-    );
+      ...(judged ? { verdict: judged } : {}),
+      ...(pinned ? { test: pinned } : {}),
+      ...(typeof note === 'string' && note.trim() ? { note } : {}),
+    });
   }
   return unreadable ? { ...table, unreadable } : table;
 }

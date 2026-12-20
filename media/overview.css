@@ -1885,6 +1885,58 @@ body.vscode-high-contrast .sequence-message.current .sequence-label {
   margin: 0;
 }
 
+/* What the agent judges the change does to the case of a row, and how many rows it judged each way */
+.verdict {
+  display: block;
+  font-size: 0.75em;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.verdict.same {
+  color: var(--muted);
+}
+
+.verdict.better,
+.verdict-count.better {
+  color: var(--added);
+}
+
+.verdict.worse,
+.verdict-count.worse {
+  color: var(--deleted);
+}
+
+.table-tally {
+  margin-bottom: 6px;
+  color: var(--muted);
+  font-size: 0.9em;
+}
+
+.step-table td.row-toggle {
+  width: 24px;
+  padding: 2px 4px 0 0;
+}
+
+.row-toggle button[aria-expanded='true'] .toggle {
+  transform: rotate(90deg);
+}
+
+.step-table tr.open td {
+  border-bottom: none;
+}
+
+.step-table tr.row-note td {
+  padding-top: 0;
+}
+
+.row-note .markdown {
+  padding: 6px 10px;
+  border-left: 2px solid var(--border);
+  background: var(--surface);
+}
+
 .code-link {
   display: inline-flex;
   flex-wrap: wrap;

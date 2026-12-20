@@ -599,7 +599,7 @@ test('parseReview reads the flow and table a step draws, with the code of boxes 
   const read = step.table as Table;
   assert.deepStrictEqual(read.columns, table.columns);
   assert.deepStrictEqual(
-    read.rows.map((r) => r.map((c) => (c.code ? [c.text, c.code.file, c.code.startLine, c.code.endLine] : c.text))),
+    read.rows.map((r) => r.cells.map((c) => (c.code ? [c.text, c.code.file, c.code.startLine, c.code.endLine] : c.text))),
     [
       ['Two folders', 'Only the first', 'Both', ['src/test/review.test.ts:668-700', 'src/test/review.test.ts', 668, 700]],
       ['Git off', '1', 'true', ''],
@@ -641,9 +641,37 @@ test('a flow or table in another form is unreadable, and the parts of one that c
     ],
   );
   const table = a.table as Table;
-  assert.deepStrictEqual([table.columns, table.rows.map((r) => r.map((cell) => cell.text)), table.unreadable], [[], [['x', '', ''], []], 3]);
+  assert.deepStrictEqual([table.columns, table.rows.map((r) => r.cells.map((cell) => cell.text)), table.unreadable], [[], [['x', '', ''], []], 3]);
   assert.deepStrictEqual([b.flow, b.table, c.flow, c.table], ['unreadable', 'unreadable', 'unreadable', 'unreadable']);
   assert.deepStrictEqual(['flow' in d, 'table' in d], [false, false]);
+});
+
+test('a table row can judge its case, name the test that pins it and explain it', () => {
+  const table = {
+    columns: ['Setup', 'After'],
+    rows: [
+      { cells: ['Two folders', 'Both'], verdict: 'better', test: 'src/test/smoke.ts:97-136', note: 'A new smoke test opens **two**.' },
+      { cells: ['Git off', 'Nothing'], verdict: 'worse', test: null },
+      ['A list', 'is a row'],
+      { cells: ['Not judged'], note: ' ' },
+      { cells: ['Judged in another form'], verdict: 'fine', test: 'src/x.ts:L1' },
+      { cells: 'x' },
+      { verdict: 'same' },
+    ],
+  };
+  const read = walkthroughOf([{ id: 't', title: 'T', table }]).steps[0].table as Table;
+  assert.deepStrictEqual(
+    read.rows.map((r) => [r.cells.map((c) => c.text), r.verdict, r.test && [r.test.file, r.test.startLine, r.test.endLine], r.note]),
+    [
+      [['Two folders', 'Both'], 'better', ['src/test/smoke.ts', 97, 136], 'A new smoke test opens **two**.'],
+      [['Git off', 'Nothing'], 'worse', undefined, undefined],
+      [['A list', 'is a row'], undefined, undefined, undefined],
+      [['Not judged'], undefined, undefined, undefined],
+      [['Judged in another form'], undefined, undefined, undefined],
+    ],
+  );
+  // A verdict and a test in another form, and two rows without cells
+  assert.strictEqual(read.unreadable, 4);
 });
 
 test('parseReview reads the sequence a step draws, and the cases that go through a flow or sequence', () => {

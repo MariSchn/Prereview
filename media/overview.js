@@ -31,6 +31,7 @@
     'not found': 'There is no such file in the version under review',
     'new file': 'A file the plan adds',
   };
+  const VERDICTS = { better: 'Better', same: 'Same', worse: 'Worse' };
   // The controls the step list moves the focus between with the arrow keys
   const STEP_STOPS = 'button.step-head, button.entry-link:not(:disabled), button.flow-box:not(:disabled), button.sequence-message:not(:disabled)';
   const CHECK_ICONS = { failing: 'x', passed: 'resolved', reported: 'circle', notRun: 'dash', outdated: 'circle', pending: 'outdated', running: 'refresh', neutral: 'dash' };
@@ -66,6 +67,8 @@
   let autoToggle = false;
   // The case followed through a step's picture, by `<step id>:flow` or `<step id>:sequence`
   const followed = new Map();
+  // The rows of a step's table whose notes are open, by step id
+  const notesOpen = new Map();
   // A thread with new replies counts as read once most of it, or most of the panel for a long one, has been on screen
   // for a moment
   const looking = new Map();
@@ -140,6 +143,7 @@
     autoToggle = false;
     drafts.clear();
     followed.clear();
+    notesOpen.clear();
     app.replaceChildren();
     window.scrollTo(0, 0);
   }
@@ -1201,7 +1205,11 @@
         return ol;
       }),
       w.steps.map((s) =>
-        part(`step:${s.id}`, [s, s.id === open, state.files.length, state.plan?.phase, followed.get(`${s.id}:flow`), followed.get(`${s.id}:sequence`)], () => stepRow(s, s.id === open)),
+        part(
+          `step:${s.id}`,
+          [s, s.id === open, state.files.length, state.plan?.phase, followed.get(`${s.id}:flow`), followed.get(`${s.id}:sequence`), [...(notesOpen.get(s.id) ?? [])]],
+          () => stepRow(s, s.id === open),
+        ),
       ),
     );
     // How the code holds to the plan approved in this window
@@ -1756,30 +1764,77 @@
     return h('div', { class: 'picture-cases', role: 'group', 'aria-label': 'Follow a case' }, h('span', { class: 'muted' }, 'Follow'), choice(undefined, 'All'), cases.map((c, i) => choice(i, c.label)));
   }
 
-  // A step's table, its cells that are only a reference to code opening it beside
+  // A step's table, its cells that are only a reference to code opening it beside. A row the agent judged shows its
+  // verdict, and the test that pins it or that none does, and a row with a note opens to show it under the row.
   function tableView(s) {
     const t = s.table;
     if (t === 'unreadable') return unreadableRow("This step's table can't be read.");
-    const width = Math.max(t.columns.length, ...t.rows.map((r) => r.length));
+    const width = Math.max(t.columns.length, ...t.rows.map((r) => r.cells.length));
     const full = (cells) => [...cells, ...Array(width - cells.length).fill(null)];
+    const judged = t.rows.filter((r) => r.verdict);
+    const tests = judged.length > 0 || t.rows.some((r) => r.test);
+    const notes = t.rows.some((r) => r.note);
+    const open = notesOpen.get(s.id) ?? new Set();
+    const untested = judged.filter((r) => !r.test).length;
+    const tally = [
+      ...Object.keys(VERDICTS).flatMap((v) => {
+        const n = judged.filter((r) => r.verdict === v).length;
+        return n ? [h('span', { class: `verdict-count ${v}` }, `${n} ${v}`)] : [];
+      }),
+      untested ? h('span', {}, `${untested} without a test`) : null,
+    ].filter(Boolean);
+    const content = (c, key) => (!c ? null : c.code ? codeLink(c.code, key) : linkify(h('div', { class: 'markdown', html: c.html })));
+    const rows = t.rows.flatMap((r, i) => {
+      const cells = full(r.cells).map((c, k) => content(c, `cell:${s.id}:${i}:${k}`));
+      const shown = open.has(i);
+      const toggle = () => {
+        const next = new Set(open);
+        if (shown) next.delete(i);
+        else next.add(i);
+        notesOpen.set(s.id, next);
+        render();
+      };
+      const row = h(
+        'tr',
+        { class: shown ? 'open' : '' },
+        notes
+          ? h(
+              'td',
+              { class: 'row-toggle' },
+              r.note
+                ? h(
+                    'button',
+                    {
+                      class: 'icon-button',
+                      type: 'button',
+                      'aria-expanded': shown ? 'true' : 'false',
+                      'aria-label': `Note on ${cells[0]?.textContent.trim() || `row ${i + 1}`}`,
+                      title: shown ? 'Hide the note' : 'Show the note',
+                      'data-key': `note:${s.id}:${i}`,
+                      onclick: toggle,
+                    },
+                    icon('chevron', 'toggle'),
+                  )
+                : null,
+            )
+          : null,
+        cells.map((c, k) => h('td', {}, k === 0 && r.verdict ? h('span', { class: `verdict ${r.verdict}` }, VERDICTS[r.verdict]) : null, c)),
+        tests ? h('td', {}, r.test ? codeLink(r.test, `test:${s.id}:${i}`) : r.verdict ? h('span', { class: 'muted' }, 'No test') : null) : null,
+      );
+      if (!shown) return [row];
+      return [row, h('tr', { class: 'row-note' }, h('td', {}), h('td', { colspan: width + (tests ? 1 : 0) }, linkify(h('div', { class: 'markdown', html: r.note }))))];
+    });
     return h(
       'div',
       { class: 'step-table' },
+      tally.length ? h('div', { class: 'table-tally' }, tally.flatMap((fact, i) => (i ? [' · ', fact] : [fact]))) : null,
       h(
         'table',
         {},
-        t.columns.length ? h('thead', {}, h('tr', {}, full(t.columns).map((c) => h('th', { scope: 'col' }, c ?? '')))) : null,
-        h(
-          'tbody',
-          {},
-          t.rows.map((r, i) =>
-            h(
-              'tr',
-              {},
-              full(r).map((c, k) => h('td', {}, !c ? null : c.code ? codeLink(c.code, `cell:${s.id}:${i}:${k}`) : linkify(h('div', { class: 'markdown', html: c.html })))),
-            ),
-          ),
-        ),
+        t.columns.length
+          ? h('thead', {}, h('tr', {}, notes ? h('td', {}) : null, full(t.columns).map((c) => h('th', { scope: 'col' }, c ?? '')), tests ? h('th', { scope: 'col' }, 'Test') : null))
+          : null,
+        h('tbody', {}, rows),
       ),
       t.unreadable ? unreadableRow(`${plural(t.unreadable, 'part')} of this table can't be read.`) : null,
     );

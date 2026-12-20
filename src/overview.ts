@@ -563,7 +563,12 @@ export class Overview implements vscode.Disposable {
           const tableView = async (table: Table) => ({
             columns: table.columns,
             rows: await Promise.all(
-              table.rows.map((row) => Promise.all(row.map(async (c) => (c.code ? { code: codeView(c.code) } : { html: c.text.trim() ? await this.markdown(c.text) : '' })))),
+              table.rows.map(async (row) => ({
+                cells: await Promise.all(row.cells.map(async (c) => (c.code ? { code: codeView(c.code) } : { html: c.text.trim() ? await this.markdown(c.text) : '' }))),
+                verdict: row.verdict,
+                test: row.test && codeView(row.test),
+                note: row.note ? await this.markdown(row.note) : undefined,
+              })),
             ),
             unreadable: table.unreadable,
           });
@@ -737,7 +742,7 @@ function pictureCode(step: Step): CodeRef[] {
   const { flow, table, sequence } = step;
   return [
     ...(typeof flow === 'object' ? flow.nodes.flatMap((n) => n.code ?? []) : []),
-    ...(typeof table === 'object' ? table.rows.flatMap((r) => r.flatMap((c) => c.code ?? [])) : []),
+    ...(typeof table === 'object' ? table.rows.flatMap((r) => [...r.cells.flatMap((c) => c.code ?? []), ...(r.test ? [r.test] : [])]) : []),
     ...(typeof sequence === 'object' ? [...sequence.participants, ...sequence.messages].flatMap((p) => p.code ?? []) : []),
   ];
 }
