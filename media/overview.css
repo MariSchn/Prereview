@@ -2049,6 +2049,45 @@ body.vscode-high-contrast .sequence-message.current .sequence-label {
   list-style: none;
 }
 
+.step-threads li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+button.step-answered {
+  flex: none;
+  color: var(--vscode-textLink-foreground);
+}
+
+button.step-answered:hover {
+  text-decoration: underline;
+}
+
+/* The question a step was added to answer */
+.step-answers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 6px 10px;
+  border-left: 2px solid var(--agent);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: var(--surface);
+}
+
+.step-answers > .icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--agent);
+}
+
+.step-answers > span {
+  flex: 1 1 24ch;
+  min-width: 0;
+}
+
 button.step-thread {
   display: flex;
   align-items: center;

@@ -701,6 +701,31 @@ test('an entry can have the values a test run held at its code, and its step the
   assert.strictEqual('recorded' in other, false);
 });
 
+test('a question for the agent to answer in the walkthrough is a thread with explain, and its answer a step that answers it', () => {
+  const doc = new ReviewDocument(JSON.stringify({ base: 'main', threads: [], walkthrough: { steps: [{ id: 'cart', title: 'Cart', code: [] }] } }));
+  const id = doc.addThread({ step: 'cart', explain: true }, { id: 'c', author: REVIEWER, body: 'What if the code expired?' });
+  doc.addThread({ step: 'cart' }, { id: 'd', author: REVIEWER, body: 'Nit' });
+  const raw = JSON.parse(doc.toString());
+  assert.deepStrictEqual(
+    raw.threads.map((t: any) => [t.step, t.explain]),
+    [
+      ['cart', true],
+      ['cart', undefined],
+    ],
+  );
+  raw.threads.push({ id: 'odd', explain: 'yes', comments: [{ body: 'Hm' }] });
+  raw.walkthrough.steps.push({ id: 'expired', title: 'An expired code', answers: id, code: [] }, { id: 'other', title: 'Other', answers: 3, code: [] });
+  const data = parseReview(JSON.stringify(raw));
+  assert.deepStrictEqual(
+    data.threads.map((t) => t.explain),
+    [true, undefined, undefined],
+  );
+  assert.deepStrictEqual(
+    (data.walkthrough as Walkthrough).steps.map((s) => s.answers),
+    [undefined, id, undefined],
+  );
+});
+
 test('parseReview reads the sequence a step draws, and the cases that go through a flow or sequence', () => {
   const sequence = {
     participants: [{ id: 'vscode', label: 'VS Code' }, { id: 'ext', label: 'activate()', code: 'src/extension.ts:3-9' }, { label: 'Source Control' }],

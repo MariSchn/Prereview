@@ -31,6 +31,8 @@ export interface Thread {
   unreadable?: number;
   // The walkthrough step the thread is about
   step?: string;
+  // Whether it asks the agent to answer in the walkthrough, with a step
+  explain?: boolean;
 }
 
 // Code a walkthrough step explains: a whole file's changes, or lines of the file as it is now
@@ -62,6 +64,8 @@ export interface Step {
   unreadable?: number;
   // The test whose run recorded the values of its entries
   recorded?: CodeRef;
+  // The thread whose question the agent added or extended the step to answer
+  answers?: string;
   // Pictures of the step the agent drew, or 'unreadable' for one that can't be read
   flow?: Flow | 'unreadable';
   table?: Table | 'unreadable';
@@ -254,7 +258,8 @@ export const WALKTHROUGH_INSTRUCTIONS =
   'Where the change makes a case work better, the same or worse, write its row as {"cells": [...], "verdict": "better", "same" or "worse", "test": "<path>:<start>-<end>", "note"}, with the test that pins the case if one does, and a note on why. ' +
   'Where real data makes a step easier to follow, run a test that goes through its code, give its entries "values": {"<name>": "<value>"} with what that run held there, such as arguments and results, and give the step "recorded": "<test path>:<line>"; write only values you saw in the run, never ones you worked out, and remove any logging you added to see them. ' +
   'Give a flow "cases": [{"label", "nodes": ["<node id>", ...]}], or a sequence "cases": [{"label", "messages": [<message number from 1>, ...]}], for the path each case takes through it. Prereview lays the pictures out and marks which code changed. ' +
-  'A thread with `step` is about that step.';
+  'A thread with `step` is about that step. ' +
+  'A thread with "explain": true asks you to explain something in the walkthrough: answer it with a new step where it fits in the reading order, or by extending a step, give that step "answers": "<thread id>" and a picture where one helps, and reply in the thread saying which step answers it.';
 
 // The instructions of a file with a walkthrough after ABOUT, which those of a file with a plan share
 const WALKTHROUGH_REST =
@@ -664,6 +669,7 @@ export class ReviewDocument {
         comments,
         ...(comments.length < entries.length ? { unreadable: entries.length - comments.length } : {}),
         ...(step !== undefined ? { step } : {}),
+        ...(t.explain === true ? { explain: true } : {}),
       });
     }
     const walkthrough = 'walkthrough' in raw ? this.readWalkthrough(raw.walkthrough, options.roots) : undefined;
@@ -724,6 +730,7 @@ export class ReviewDocument {
         code,
         ...(code.length < entries.length ? { unreadable: entries.length - code.length } : {}),
         ...(recorded ? { recorded } : {}),
+        ...(typeof s.answers === 'string' && s.answers ? { answers: s.answers } : {}),
         ...(s.flow !== undefined && s.flow !== null ? { flow: readFlow(s.flow, roots) } : {}),
         ...(s.table !== undefined && s.table !== null ? { table: readTable(s.table, roots) } : {}),
         ...(s.sequence !== undefined && s.sequence !== null ? { sequence: readSequence(s.sequence, roots) } : {}),
@@ -748,11 +755,11 @@ export class ReviewDocument {
     this.raw.plan = phase;
   }
 
-  addThread(location: Pick<Thread, 'file' | 'side' | 'startLine' | 'endLine' | 'snippet' | 'step'>, comment: Comment): string {
-    const { file, side, startLine, endLine, snippet, step } = location;
+  addThread(location: Pick<Thread, 'file' | 'side' | 'startLine' | 'endLine' | 'snippet' | 'step' | 'explain'>, comment: Comment): string {
+    const { file, side, startLine, endLine, snippet, step, explain } = location;
     const id = newId();
     if (!Array.isArray(this.raw.threads)) this.raw.threads = [];
-    this.raw.threads.push({ id, file, side, startLine, endLine, snippet, step, resolved: false, comments: [comment] });
+    this.raw.threads.push({ id, file, side, startLine, endLine, snippet, step, explain, resolved: false, comments: [comment] });
     return id;
   }
 

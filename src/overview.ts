@@ -245,7 +245,7 @@ export class Overview implements vscode.Disposable {
         if (!body) return;
         const step = message.step === undefined ? undefined : steps(review.data).find((s) => s.id === message.step);
         if (message.step !== undefined && !step) throw new Error('This step is no longer in the walkthrough.');
-        await review.addThread(step ? { step: step.id } : {}, body);
+        await review.addThread({ ...(step ? { step: step.id } : {}), ...(message.explain === true ? { explain: true } : {}) }, body);
         return;
       }
       case 'openStep': {
@@ -522,6 +522,7 @@ export class Overview implements vscode.Disposable {
       },
       steps: await Promise.all(
         list.map(async (s, i) => {
+          const asked = review.data.threads.find((t) => t.id === s.answers);
           const sizes = covered?.steps[i];
           const change = changes[i];
           const threads = review.data.threads.filter((t) => threadInStep(s, t, review.position(t), files));
@@ -644,7 +645,18 @@ export class Overview implements vscode.Disposable {
             },
             canOpen: stepFiles(s, files).length > 0,
             open: threads.filter((t) => !t.resolved).length,
-            threads: threads.map((t) => ({ id: t.id, status: threadStatus(t), author: authorName(t.comments[0]?.author ?? ''), text: excerpt(t.comments[0]?.body ?? '') })),
+            threads: threads.map((t) => {
+              const k = list.findIndex((other) => other.answers === t.id);
+              return {
+                id: t.id,
+                status: threadStatus(t),
+                author: authorName(t.comments[0]?.author ?? ''),
+                text: excerpt(t.comments[0]?.body ?? ''),
+                answeredIn: k < 0 ? undefined : { id: list[k].id, number: k + 1 },
+              };
+            }),
+            // The question the agent added or extended the step to answer
+            answers: asked && { id: asked.id, text: excerpt(asked.comments[0]?.body ?? '') },
             code: s.code.map((c, k) => {
               const claims = sizes?.claims[k] ?? 0;
               return {

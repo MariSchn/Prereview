@@ -1372,6 +1372,7 @@
         h('span', { class: 'step-number' }, s.number),
         h('span', { class: 'step-title' }, s.title),
         s.attention ? h('span', { class: 'pill attention' }, 'Look closely') : null,
+        s.answers ? h('span', { class: 'pill', title: 'Added to answer a question' }, 'Answer') : null,
         s.mechanical ? h('span', { class: 'pill', title: 'The agent says this step only renames, moves, reformats or regenerates code' }, 'Mechanical') : null,
         s.checked && s.checked.looks === s.checked.total
           ? h('span', { class: 'pill fact', title: "Each change looks like only the declared renames or whitespace to Prereview, a hint that doesn't replace reading it" }, icon('prereview', 'mark'), 'Looks mechanical')
@@ -1400,6 +1401,15 @@
         ? h(
             'div',
             { class: 'step-body' },
+            s.answers
+              ? h(
+                  'div',
+                  { class: 'step-answers' },
+                  icon('comment'),
+                  h('span', {}, h('strong', {}, 'Added to answer a question'), ` · ${s.answers.text}`),
+                  button('Go to thread', 'ghost', () => jumpTo(s.answers.id)),
+                )
+              : null,
             s.body ? linkify(h('div', { class: 'markdown', html: s.body })) : null,
             s.flow ? flowView(s) : null,
             s.sequence ? sequenceView(s) : null,
@@ -1465,6 +1475,9 @@
                         h('span', { class: 'author' }, `${t.author}:`),
                         h('span', { class: 'step-thread-text' }, t.text),
                       ),
+                      t.answeredIn && t.answeredIn.id !== s.id
+                        ? h('button', { class: 'plain step-answered', type: 'button', onclick: () => showStep(t.answeredIn.id) }, `Answered in step ${t.answeredIn.number}`)
+                        : null,
                     ),
                   ),
                 )
@@ -1933,17 +1946,20 @@
     post({ type: 'stepReviewed', id: s.id, reviewed: s.state !== 'reviewed' });
   }
 
+  // A comment on a step, or a question the agent answers in the walkthrough
   function stepComment(s) {
-    const area = textarea(`step-comment:${s.id}`, { class: 'reply', rows: 1, placeholder: 'Comment on this step…', 'aria-label': `Comment on step ${s.number}` });
-    const send = () => {
+    const area = textarea(`step-comment:${s.id}`, { class: 'reply', rows: 1, placeholder: 'Comment on this step, or ask about it…', 'aria-label': `Comment on step ${s.number}` });
+    const send = (explain) => {
       const body = area.value.trim();
       if (!body) return;
-      post({ type: 'comment', body, step: s.id });
+      post({ type: 'comment', body, step: s.id, explain });
       area.value = '';
       area.dispatchEvent(new Event('input'));
     };
-    onSubmit(area, send);
-    return h('div', { class: 'step-comment' }, area, button('Comment', 'secondary', send));
+    onSubmit(area, () => send(false));
+    const ask = button('Ask', 'secondary', () => send(true));
+    ask.title = 'Ask the agent to answer with a step of the walkthrough';
+    return h('div', { class: 'step-comment' }, area, button('Comment', 'secondary', () => send(false)), ask);
   }
 
   function unreadableRow(text) {
