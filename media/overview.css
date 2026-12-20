@@ -1339,6 +1339,42 @@ button.entry-link:disabled {
   color: var(--muted);
 }
 
+/* What a test run held at an entry's code, and which test it was */
+.entry-values {
+  display: grid;
+  flex-basis: 100%;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 2px 14px;
+  margin: 2px 0 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-size: 0.9em;
+}
+
+body.vscode-high-contrast .entry-values {
+  border: 1px solid var(--border);
+}
+
+.entry-values dt {
+  color: var(--muted);
+}
+
+.entry-values dd {
+  margin: 0;
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.entry-recorded {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  margin-top: 4px;
+  font-size: 0.9em;
+}
+
 button.verification {
   display: flex;
   flex-wrap: wrap;

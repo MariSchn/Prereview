@@ -196,6 +196,13 @@ test("a step's pictures count toward what it says, without their line numbers, a
   assert.strictEqual(stepHash({ ...step, sequence: { ...sequence, messages: [{ ...message, code: { file: 'src/cart.ts', startLine: 9, endLine: 9 } }] } }), told);
   assert.notStrictEqual(stepHash({ ...step, sequence: { ...sequence, messages: [{ ...message, event: true }] } }), told);
   assert.notStrictEqual(stepHash({ ...step, sequence: { ...sequence, cases: [{ label: 'First', messages: [1] }] } }), told);
+  // Recorded values count too, and the test that recorded them, but not its line
+  const valued = { ...step, code: [{ ...step.code[0], values: { total: '9' } }] };
+  assert.notStrictEqual(stepHash(valued), before);
+  assert.notStrictEqual(stepHash({ ...valued, code: [{ ...step.code[0], values: { total: '10' } }] }), stepHash(valued));
+  const recorded = { ...valued, recorded: { file: 'test/cart.test.ts', startLine: 11 } };
+  assert.notStrictEqual(stepHash(recorded), stepHash(valued));
+  assert.strictEqual(stepHash({ ...recorded, recorded: { file: 'test/cart.test.ts', startLine: 14 } }), stepHash(recorded));
 });
 
 test('the request to fix the walkthrough names the stale steps and the changes no step explains', () => {

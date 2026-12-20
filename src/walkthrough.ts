@@ -1275,11 +1275,13 @@ export function followedRecord(record: SavedRecord | undefined): StepRecord | un
 }
 
 // A step's meaning: what it says and which files, without its id or the line numbers, which only place it. Its
-// pictures count only when it has one, so the steps of a walkthrough without them mean what they meant before.
+// pictures and recorded values count only when it has them, so the steps of a walkthrough without them mean what they
+// meant before.
 export function stepHash(step: Step): string {
-  const { title, untitled, body, attention, mechanical, renames, code, flow, table, sequence } = step;
+  const { title, untitled, body, attention, mechanical, renames, code, recorded, flow, table, sequence } = step;
   const boxes = (list: FlowNode[]) => list.map((n) => [n.id, n.label, n.code?.file]);
-  const pictures = {
+  const extras = {
+    ...(recorded ? { recorded: recorded.file } : {}),
     ...(flow ? { flow: typeof flow === 'object' ? [boxes(flow.nodes), flow.edges.map((e) => [e.from, e.to, e.label]), flow.cases] : flow } : {}),
     ...(table
       ? { table: typeof table === 'object' ? [table.columns, table.rows.map((r) => [r.cells.map((c) => c.code?.file ?? c.text), r.verdict, r.test?.file, r.note])] : table }
@@ -1290,7 +1292,17 @@ export function stepHash(step: Step): string {
   };
   // A title Prereview filled in changes with the step's place, so it doesn't count
   return createHash('sha1')
-    .update(JSON.stringify([untitled ? '' : title, body, attention, mechanical, renames, code.map((c) => [c.file, c.note]), ...(Object.keys(pictures).length ? [pictures] : [])]))
+    .update(
+      JSON.stringify([
+        untitled ? '' : title,
+        body,
+        attention,
+        mechanical,
+        renames,
+        code.map((c) => (c.values ? [c.file, c.note, c.values] : [c.file, c.note])),
+        ...(Object.keys(extras).length ? [extras] : []),
+      ]),
+    )
     .digest('hex');
 }
 

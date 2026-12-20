@@ -674,6 +674,33 @@ test('a table row can judge its case, name the test that pins it and explain it'
   assert.strictEqual(read.unreadable, 4);
 });
 
+test('an entry can have the values a test run held at its code, and its step the test that recorded them', () => {
+  const [step] = walkthroughOf([
+    {
+      id: 'cart',
+      title: 'T',
+      recorded: 'test/cart.test.ts:11',
+      code: [
+        { file: 'src/cart.ts', startLine: 4, endLine: 9, values: { subtotal: '10.005', discount: { percent: 10 }, total: 9, code: null } },
+        { file: 'src/cart.ts', values: { total: '9' } },
+        { file: 'src/pricing.ts', startLine: 7, values: 'total: 9' },
+        { file: 'src/pricing.ts', lines: '7-8', values: {} },
+      ],
+    },
+  ]).steps;
+  assert.deepStrictEqual(
+    step.code.map((c) => [c.file, c.startLine, c.values]),
+    [
+      ['src/cart.ts', 4, { subtotal: '10.005', discount: '{"percent":10}', total: '9', code: 'null' }],
+      ['src/cart.ts', undefined, { total: '9' }],
+      ['src/pricing.ts', 7, undefined],
+    ],
+  );
+  assert.deepStrictEqual([step.recorded?.file, step.recorded?.startLine, step.unreadable], ['test/cart.test.ts', 11, 1]);
+  const [other] = walkthroughOf([{ id: 'a', title: 'A', recorded: 'test/cart.test.ts:L11', code: [] }]).steps;
+  assert.strictEqual('recorded' in other, false);
+});
+
 test('parseReview reads the sequence a step draws, and the cases that go through a flow or sequence', () => {
   const sequence = {
     participants: [{ id: 'vscode', label: 'VS Code' }, { id: 'ext', label: 'activate()', code: 'src/extension.ts:3-9' }, { label: 'Source Control' }],

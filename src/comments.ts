@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { Comment, KIND_LABELS, REVIEWER, STATUS_LABELS, Thread, authorName, commentKind, suggestions, threadStatus } from './model';
+import { CodeRef, Comment, KIND_LABELS, REVIEWER, STATUS_LABELS, Thread, authorName, codeSpan, commentKind, suggestions, threadStatus } from './model';
 
 // A fenced code block, left alone, or a file mention in inline code such as `src/a.ts:12`
 const MENTION = /(^(`{3,})[^\n]*\n[\s\S]*?^\2[^\S\n]*$)|`([^`\s:]+)(?::(\d+)(?:-\d+)?)?`/gm;
@@ -455,10 +455,16 @@ export class WalkthroughNotes implements vscode.Disposable {
   }
 }
 
-// The agent's words at a stop: the entry's note, after the step's explanation at its first stop, and what to look at closely
+// The agent's words at a stop: the entry's note and the values a test run held there, after the step's explanation at
+// its first stop, and what to look at closely
 function agentNote(step: TourStep, stop: Stop, i: number): string {
-  const { body, attention, code } = step.step!;
+  const { body, attention, code, recorded } = step.step!;
   const ref = code[stop.entry!];
-  const where = ref.startLine === undefined ? `\`${ref.file}\`` : `\`${ref.file}:${ref.startLine}${ref.endLine !== ref.startLine ? `-${ref.endLine}` : ''}\``;
-  return [i === 0 ? body : '', `Here: ${ref.note ?? where}`, i === 0 && attention ? `Look closely: ${attention}` : ''].filter(Boolean).join('\n\n');
+  const at = (c: CodeRef) => (c.startLine === undefined ? `\`${c.file}\`` : `\`${c.file}:${c.startLine}${c.endLine !== c.startLine ? `-${c.endLine}` : ''}\``);
+  const values = ref.values
+    ? `${recorded ? `Recorded in a run of ${at(recorded)}` : 'Recorded in a test run'}:\n\n${Object.entries(ref.values)
+        .map(([name, value]) => `- ${codeSpan(name)}: ${codeSpan(value)}`)
+        .join('\n')}`
+    : '';
+  return [i === 0 ? body : '', `Here: ${ref.note ?? at(ref)}`, values, i === 0 && attention ? `Look closely: ${attention}` : ''].filter(Boolean).join('\n\n');
 }

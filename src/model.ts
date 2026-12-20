@@ -39,6 +39,8 @@ export interface CodeRef {
   startLine?: number;
   endLine?: number;
   note?: string;
+  // What a test run held at an entry's code, by name
+  values?: Record<string, string>;
   // Set where Prereview followed the entry's code to the lines it is on now: the lines the agent wrote, and whether
   // all of them changed since
   written?: Span;
@@ -58,6 +60,8 @@ export interface Step {
   code: CodeRef[];
   // Entries in `code` that could not be read
   unreadable?: number;
+  // The test whose run recorded the values of its entries
+  recorded?: CodeRef;
   // Pictures of the step the agent drew, or 'unreadable' for one that can't be read
   flow?: Flow | 'unreadable';
   table?: Table | 'unreadable';
@@ -248,6 +252,7 @@ export const WALKTHROUGH_INSTRUCTIONS =
   '"sequence": {"participants": [{"id", "label", "code"}], "messages": [{"from": "<participant id>", "to": "<participant id>", "label", "code": "<path>:<line>"}]} to show what happens in which order between a few parts, such as at startup, with "event": true on a message the receiver listens for rather than is called with; ' +
   'or "table": {"columns": [...], "rows": [[...]]} to compare cases side by side, such as what each did before and does after the change, where a cell that is only "<path>:<start>-<end>" links to that code. ' +
   'Where the change makes a case work better, the same or worse, write its row as {"cells": [...], "verdict": "better", "same" or "worse", "test": "<path>:<start>-<end>", "note"}, with the test that pins the case if one does, and a note on why. ' +
+  'Where real data makes a step easier to follow, run a test that goes through its code, give its entries "values": {"<name>": "<value>"} with what that run held there, such as arguments and results, and give the step "recorded": "<test path>:<line>"; write only values you saw in the run, never ones you worked out, and remove any logging you added to see them. ' +
   'Give a flow "cases": [{"label", "nodes": ["<node id>", ...]}], or a sequence "cases": [{"label", "messages": [<message number from 1>, ...]}], for the path each case takes through it. Prereview lays the pictures out and marks which code changed. ' +
   'A thread with `step` is about that step.';
 
@@ -707,6 +712,7 @@ export class ReviewDocument {
       const refs = entries.map((e) => codeRef(e, roots));
       const code = refs.filter((c): c is CodeRef => !!c);
       this.entries.set(id, { code: entries, at: refs.flatMap((c, i) => (c ? [i] : [])) });
+      const recorded = s.recorded === undefined ? undefined : codeRef(s.recorded, roots);
       steps.push({
         id,
         title,
@@ -717,6 +723,7 @@ export class ReviewDocument {
         renames: s.renames && typeof s.renames === 'object' && !Array.isArray(s.renames) && Object.values(s.renames).every((v) => typeof v === 'string') ? s.renames : undefined,
         code,
         ...(code.length < entries.length ? { unreadable: entries.length - code.length } : {}),
+        ...(recorded ? { recorded } : {}),
         ...(s.flow !== undefined && s.flow !== null ? { flow: readFlow(s.flow, roots) } : {}),
         ...(s.table !== undefined && s.table !== null ? { table: readTable(s.table, roots) } : {}),
         ...(s.sequence !== undefined && s.sequence !== null ? { sequence: readSequence(s.sequence, roots) } : {}),
@@ -900,21 +907,23 @@ export function checkKey(check: Check): string {
   return check.command !== undefined ? `command:${check.command}` : `name:${check.name}`;
 }
 
-// An entry of a step's `code`: "path", "path:n", "path:start-end" or {file, startLine?, endLine?, note?}. Anything else
-// can't be read, also an entry that would otherwise claim the whole file by accident, such as one with `lines`.
+// An entry of a step's `code`: "path", "path:n", "path:start-end" or {file, startLine?, endLine?, note?, values?}.
+// Anything else can't be read, also an entry that would otherwise claim the whole file by accident, such as one with
+// `lines`. A value that isn't text is kept as its JSON.
 function codeRef(entry: unknown, roots?: string[]): CodeRef | undefined {
   let file: unknown;
   let start: unknown;
   let end: unknown;
   let note: unknown;
+  let values: unknown;
   if (typeof entry === 'string') {
     const m = /^(.+?)(?::(\d+)(?:-(\d+))?)?$/.exec(entry);
     if (!m) return undefined;
     [file, start, end] = [m[1], m[2], m[3]];
   } else if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
     const e = entry as Record<string, unknown>;
-    [file, start, end, note] = [e.file, e.startLine, e.endLine, e.note];
-    if (start === undefined && Object.keys(e).some((k) => !['file', 'startLine', 'endLine', 'note'].includes(k))) return undefined;
+    [file, start, end, note, values] = [e.file, e.startLine, e.endLine, e.note, e.values];
+    if (start === undefined && Object.keys(e).some((k) => !['file', 'startLine', 'endLine', 'note', 'values'].includes(k))) return undefined;
   } else {
     return undefined;
   }
@@ -929,7 +938,8 @@ function codeRef(entry: unknown, roots?: string[]): CodeRef | undefined {
   const endLine = rawEnd === undefined ? undefined : Math.max(rawEnd, 1);
   const repoFile = repoPath(file, roots);
   if (!repoFile) return undefined;
-  return { file: repoFile, startLine, endLine, note: typeof note === 'string' && note ? note : undefined };
+  const held = Object.entries(objectOf(values) ?? {}).map(([name, value]) => [name, typeof value === 'string' ? value : JSON.stringify(value)]);
+  return { file: repoFile, startLine, endLine, note: typeof note === 'string' && note ? note : undefined, ...(held.length ? { values: Object.fromEntries(held) } : {}) };
 }
 
 // A step's flow: boxes and arrows `from` one box `to` another, and the cases that go through it. An arrow in another

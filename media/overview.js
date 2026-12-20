@@ -1443,10 +1443,12 @@
                       c.claims ? h('span', { class: 'entry-claims', title: 'How many of the changes in this file the entry covers' }, c.claims) : null,
                       c.note ? h('span', { class: 'entry-note' }, c.note) : null,
                       c.flag ? h('span', { class: 'pill fact', title: FLAGS[c.flag] }, icon('prereview', 'mark'), c.flag) : null,
+                      c.values ? h('dl', { class: 'entry-values' }, Object.entries(c.values).flatMap(([name, value]) => [h('dt', {}, name), h('dd', {}, value)])) : null,
                     ),
                   ),
                 )
               : null,
+            s.recorded && s.code.some((c) => c.values) ? h('div', { class: 'entry-recorded muted' }, 'Values recorded in a run of', codeLink(s.recorded, `recorded:${s.id}`)) : null,
             s.unreadable ? unreadableRow(`${s.unreadable} ${s.unreadable === 1 ? 'entry' : 'entries'} of this step can't be read.`) : null,
             s.threads.length
               ? h(

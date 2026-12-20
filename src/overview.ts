@@ -620,6 +620,7 @@ export class Overview implements vscode.Disposable {
             moved: sizes?.moved.length ? sizes.moved.map((c) => hunkLink(c, moveLabel(c.move).replace(/`/g, ''))) : undefined,
             files: new Set(s.code.map((c) => c.file)).size,
             unreadable: s.unreadable,
+            recorded: s.recorded && codeView(s.recorded),
             state: states[i],
             // Whether files changed since the step was reviewed, not only its text
             since: review.sinceReviewed(s).length > 0,
@@ -653,6 +654,7 @@ export class Overview implements vscode.Disposable {
                 line: c.startLine,
                 lines: c.startLine === undefined ? undefined : c.startLine === c.endLine ? `${c.startLine}` : `${c.startLine}–${c.endLine}`,
                 note: c.note,
+                values: c.values,
                 flag: draft
                   ? flags[k] === 'not found'
                     ? 'new file'
