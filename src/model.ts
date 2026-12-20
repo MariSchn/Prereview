@@ -61,14 +61,37 @@ export interface Step {
   // Pictures of the step the agent drew, or 'unreadable' for one that can't be read
   flow?: Flow | 'unreadable';
   table?: Table | 'unreadable';
+  sequence?: Sequence | 'unreadable';
 }
 
 // Boxes and arrows that show how calls, data or events move through the code
 export interface Flow {
   nodes: FlowNode[];
   edges: FlowEdge[];
-  // Boxes and arrows that could not be read, and boxes whose code could not be read
+  // The boxes each case goes through, in order
+  cases?: { label: string; nodes: string[] }[];
+  // Boxes, arrows and cases that could not be read, and boxes whose code could not be read
   unreadable?: number;
+}
+
+// What happens in which order between parts of the code, such as at startup
+export interface Sequence {
+  participants: FlowNode[];
+  messages: SequenceMessage[];
+  // The messages each case goes through, by their number from 1
+  cases?: { label: string; messages: number[] }[];
+  // Participants, messages and cases that could not be read, and those whose code could not be read
+  unreadable?: number;
+}
+
+// A message from one participant of a sequence to another, by their ids, with the code that sends it. An event is one
+// the receiver listens for, rather than a call.
+export interface SequenceMessage {
+  from: string;
+  to: string;
+  label?: string;
+  code?: CodeRef;
+  event?: boolean;
 }
 
 // A box of a flow, with the code it stands for unless it is something else, such as the user
@@ -210,8 +233,10 @@ export const WALKTHROUGH_INSTRUCTIONS =
   'Every changed line belongs in a step, except in lock files and files .gitattributes marks linguist-generated; put other regenerated files in a mechanical step. ' +
   'Give a step that only renames, moves, reformats or regenerates code "mechanical": true, and "renames": {"<old name>": "<new name>"} for the identifiers it renames. ' +
   'Add "attention" only for what needs a careful look or what you are unsure of. ' +
-  'Where a picture explains a step better than words, add "flow": {"nodes": [{"id", "label", "code": "<path>:<start>-<end>"}], "edges": [{"from": "<node id>", "to": "<node id>", "label"}]} to show how calls, data or events move through the code, in about 3 to 12 boxes, leaving out "code" for a box that is not code, such as the user, ' +
-  'or "table": {"columns": [...], "rows": [[...]]} to compare cases side by side, such as what each did before and does after the change, where a cell that is only "<path>:<start>-<end>" links to that code; Prereview lays them out and marks which code changed. ' +
+  'Where a picture explains a step better than words, add one: "flow": {"nodes": [{"id", "label", "code": "<path>:<start>-<end>"}], "edges": [{"from": "<node id>", "to": "<node id>", "label"}]} to show how calls, data or events move through the code, in about 3 to 12 boxes, leaving out "code" for a box that is not code, such as the user; ' +
+  '"sequence": {"participants": [{"id", "label", "code"}], "messages": [{"from": "<participant id>", "to": "<participant id>", "label", "code": "<path>:<line>"}]} to show what happens in which order between a few parts, such as at startup, with "event": true on a message the receiver listens for rather than is called with; ' +
+  'or "table": {"columns": [...], "rows": [[...]]} to compare cases side by side, such as what each did before and does after the change, where a cell that is only "<path>:<start>-<end>" links to that code. ' +
+  'Give a flow "cases": [{"label", "nodes": ["<node id>", ...]}], or a sequence "cases": [{"label", "messages": [<message number from 1>, ...]}], for the path each case takes through it. Prereview lays the pictures out and marks which code changed. ' +
   'A thread with `step` is about that step.';
 
 // The instructions of a file with a walkthrough after ABOUT, which those of a file with a plan share
@@ -682,6 +707,7 @@ export class ReviewDocument {
         ...(code.length < entries.length ? { unreadable: entries.length - code.length } : {}),
         ...(s.flow !== undefined && s.flow !== null ? { flow: readFlow(s.flow, roots) } : {}),
         ...(s.table !== undefined && s.table !== null ? { table: readTable(s.table, roots) } : {}),
+        ...(s.sequence !== undefined && s.sequence !== null ? { sequence: readSequence(s.sequence, roots) } : {}),
       });
     }
     return { steps, ...(unreadable ? { unreadable } : {}) };
@@ -894,28 +920,16 @@ function codeRef(entry: unknown, roots?: string[]): CodeRef | undefined {
   return { file: repoFile, startLine, endLine, note: typeof note === 'string' && note ? note : undefined };
 }
 
-// A step's flow: boxes with an `id` or a `label` and, unless they aren't code, `code` in an entry's form, and arrows
-// `from` one box `to` another. A box or arrow in another form, a box with an id another one has, and an arrow to a box
-// that isn't there are skipped and counted; a box whose code can't be read is counted and kept without it.
+// A step's flow: boxes and arrows `from` one box `to` another, and the cases that go through it. An arrow in another
+// form or to a box that isn't there is skipped and counted.
 function readFlow(raw: unknown, roots?: string[]): Flow | 'unreadable' {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return 'unreadable';
-  const { nodes, edges } = raw as Record<string, unknown>;
+  const { nodes, edges, cases } = objectOf(raw) ?? {};
   if (!Array.isArray(nodes) || (edges !== undefined && !Array.isArray(edges))) return 'unreadable';
-  const flow: Flow = { nodes: [], edges: [] };
-  let unreadable = 0;
-  for (const n of nodes) {
-    const node = n && typeof n === 'object' && !Array.isArray(n) ? (n as Record<string, unknown>) : {};
-    const id = nameOf(node.id) ?? nameOf(node.label);
-    if (id === undefined || flow.nodes.some((other) => other.id === id)) {
-      unreadable++;
-      continue;
-    }
-    const code = node.code === undefined ? undefined : codeRef(node.code, roots);
-    if (node.code !== undefined && !code) unreadable++;
-    flow.nodes.push({ id, label: nameOf(node.label) ?? id, ...(code ? { code } : {}) });
-  }
+  const read = readBoxes(nodes, roots);
+  const flow: Flow = { nodes: read.boxes, edges: [] };
+  let unreadable = read.unreadable;
   for (const e of edges ?? []) {
-    const edge = e && typeof e === 'object' && !Array.isArray(e) ? (e as Record<string, unknown>) : {};
+    const edge = objectOf(e) ?? {};
     const [from, to] = [nameOf(edge.from), nameOf(edge.to)];
     if (![from, to].every((id) => flow.nodes.some((n) => n.id === id))) {
       unreadable++;
@@ -924,7 +938,89 @@ function readFlow(raw: unknown, roots?: string[]): Flow | 'unreadable' {
     const label = nameOf(edge.label);
     flow.edges.push({ from: from!, to: to!, ...(label !== undefined ? { label } : {}) });
   }
+  const followed = readCases(cases, 'nodes', (value) => flow.nodes.find((n) => n.id === nameOf(value))?.id);
+  unreadable += followed.unreadable;
+  if (followed.cases.length) flow.cases = followed.cases.map(({ label, items }) => ({ label, nodes: items }));
   return unreadable ? { ...flow, unreadable } : flow;
+}
+
+// A step's sequence: participants in the form of a flow's boxes, and the messages between them in order, each `from`
+// one participant `to` another with an optional `label`, `code` and `"event": true`, and the cases that go through
+// it. A message in another form or with a participant that isn't there is skipped and counted, and one whose code
+// can't be read is counted and kept without it.
+function readSequence(raw: unknown, roots?: string[]): Sequence | 'unreadable' {
+  const { participants, messages, cases } = objectOf(raw) ?? {};
+  if (!Array.isArray(participants) || (messages !== undefined && !Array.isArray(messages))) return 'unreadable';
+  const read = readBoxes(participants, roots);
+  const sequence: Sequence = { participants: read.boxes, messages: [] };
+  let unreadable = read.unreadable;
+  for (const m of messages ?? []) {
+    const message = objectOf(m) ?? {};
+    const [from, to] = [nameOf(message.from), nameOf(message.to)];
+    if (![from, to].every((id) => sequence.participants.some((p) => p.id === id))) {
+      unreadable++;
+      continue;
+    }
+    const label = nameOf(message.label);
+    const code = message.code === undefined ? undefined : codeRef(message.code, roots);
+    if (message.code !== undefined && !code) unreadable++;
+    sequence.messages.push({ from: from!, to: to!, ...(label !== undefined ? { label } : {}), ...(code ? { code } : {}), ...(message.event === true ? { event: true } : {}) });
+  }
+  const count = sequence.messages.length;
+  const followed = readCases(cases, 'messages', (value) => {
+    const n = entryLine(value);
+    return n !== undefined && n >= 1 && n <= count ? n : undefined;
+  });
+  unreadable += followed.unreadable;
+  if (followed.cases.length) sequence.cases = followed.cases.map(({ label, items }) => ({ label, messages: items }));
+  return unreadable ? { ...sequence, unreadable } : sequence;
+}
+
+// The boxes of a flow or the participants of a sequence: each with an `id` or a `label` and, unless it isn't code,
+// `code` in an entry's form. One in another form or with an id another one has is skipped and counted, and one whose
+// code can't be read is counted and kept without it.
+function readBoxes(list: unknown[], roots?: string[]): { boxes: FlowNode[]; unreadable: number } {
+  const boxes: FlowNode[] = [];
+  let unreadable = 0;
+  for (const b of list) {
+    const box = objectOf(b) ?? {};
+    const id = nameOf(box.id) ?? nameOf(box.label);
+    if (id === undefined || boxes.some((other) => other.id === id)) {
+      unreadable++;
+      continue;
+    }
+    const code = box.code === undefined ? undefined : codeRef(box.code, roots);
+    if (box.code !== undefined && !code) unreadable++;
+    boxes.push({ id, label: nameOf(box.label) ?? id, ...(code ? { code } : {}) });
+  }
+  return { boxes, unreadable };
+}
+
+// The cases that go through a flow or sequence: each a `label` and, under `key`, the boxes or messages it goes through
+// in order, which `item` finds. A case in another form is skipped and counted, and so is each box or message of a case
+// that isn't there.
+function readCases<T>(raw: unknown, key: string, item: (value: unknown) => T | undefined): { cases: { label: string; items: T[] }[]; unreadable: number } {
+  if (raw === undefined || raw === null) return { cases: [], unreadable: 0 };
+  if (!Array.isArray(raw)) return { cases: [], unreadable: 1 };
+  const cases: { label: string; items: T[] }[] = [];
+  let unreadable = 0;
+  for (const c of raw) {
+    const label = nameOf(objectOf(c)?.label);
+    const list = objectOf(c)?.[key];
+    if (label === undefined || !Array.isArray(list)) {
+      unreadable++;
+      continue;
+    }
+    const items = list.map(item);
+    const found = items.filter((i): i is T => i !== undefined);
+    unreadable += items.length - found.length;
+    if (found.length) cases.push({ label, items: found });
+  }
+  return { cases, unreadable };
+}
+
+function objectOf(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
 
 // A step's table: `rows` of cells, under optional `columns`. A row that isn't a list is skipped and counted, and so is a

@@ -646,6 +646,51 @@ test('a flow or table in another form is unreadable, and the parts of one that c
   assert.deepStrictEqual(['flow' in d, 'table' in d], [false, false]);
 });
 
+test('parseReview reads the sequence a step draws, and the cases that go through a flow or sequence', () => {
+  const sequence = {
+    participants: [{ id: 'vscode', label: 'VS Code' }, { id: 'ext', label: 'activate()', code: 'src/extension.ts:3-9' }, { label: 'Source Control' }],
+    messages: [
+      { from: 'vscode', to: 'ext', label: 'activates', code: 'src/extension.ts:3' },
+      { from: 'Source Control', to: 'ext', label: 'first scan done', event: true },
+      { from: 'ext', to: 'ext', event: 'yes' },
+    ],
+    cases: [{ label: 'Started during the scan', messages: [1, '2', 3] }],
+  };
+  const flow = { nodes: [{ id: 'a' }, { id: 'b' }], edges: [{ from: 'a', to: 'b' }], cases: [{ label: 'Only a', nodes: ['a'] }] };
+  const [step] = walkthroughOf([{ id: 'start', sequence, flow }]).steps;
+  const ref = (file: string, startLine?: number, endLine?: number) => ({ file, startLine, endLine, note: undefined });
+  assert.deepStrictEqual(step.sequence, {
+    participants: [
+      { id: 'vscode', label: 'VS Code' },
+      { id: 'ext', label: 'activate()', code: ref('src/extension.ts', 3, 9) },
+      { id: 'Source Control', label: 'Source Control' },
+    ],
+    messages: [
+      { from: 'vscode', to: 'ext', label: 'activates', code: ref('src/extension.ts', 3, 3) },
+      { from: 'Source Control', to: 'ext', label: 'first scan done', event: true },
+      { from: 'ext', to: 'ext' },
+    ],
+    cases: [{ label: 'Started during the scan', messages: [1, 2, 3] }],
+  });
+  assert.deepStrictEqual((step.flow as Flow).cases, [{ label: 'Only a', nodes: ['a'] }]);
+  // A message to a participant that isn't there and the code of one, which stays; a case without a label, one that
+  // isn't an object, and the messages of a case that aren't there, which drops the case once it has none
+  const [bad] = walkthroughOf([
+    {
+      id: 'x',
+      sequence: { participants: [{ id: 'a' }], messages: [{ from: 'a', to: 'b' }, { from: 'a', to: 'a', code: 'x.ts:L1' }], cases: [{ label: 'Gone', messages: [2, 5, 0] }, { messages: [1] }, 'case'] },
+      flow: { nodes: [{ id: 'a' }], cases: { label: 'x' } },
+    },
+  ]).steps;
+  assert.deepStrictEqual(bad.sequence, { participants: [{ id: 'a', label: 'a' }], messages: [{ from: 'a', to: 'a' }], unreadable: 7 });
+  assert.deepStrictEqual(bad.flow, { nodes: [{ id: 'a', label: 'a' }], edges: [], unreadable: 1 });
+  const [none, wrong] = walkthroughOf([
+    { id: 'n', sequence: null },
+    { id: 'w', sequence: { messages: [] } },
+  ]).steps;
+  assert.deepStrictEqual(['sequence' in none, wrong.sequence], [false, 'unreadable']);
+});
+
 test('parseReview reads numeric and duplicate step ids, fills in missing ones, and reads `step` on threads', () => {
   const data = parseReview(
     JSON.stringify({

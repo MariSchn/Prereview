@@ -3,7 +3,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { orderFiles } from './fileTree';
 import { ChangedFile, Hunk, git, grepLines, hasWord, mapLimit } from './git';
-import { CodeRef, ReviewData, Span, Step, Thread, hasControlCharacter } from './model';
+import { CodeRef, FlowNode, ReviewData, Span, Step, Thread, hasControlCharacter } from './model';
 
 // Lines to read in a step beyond which it is a large one
 const LARGE = 400;
@@ -1277,17 +1277,18 @@ export function followedRecord(record: SavedRecord | undefined): StepRecord | un
 // A step's meaning: what it says and which files, without its id or the line numbers, which only place it. Its
 // pictures count only when it has one, so the steps of a walkthrough without them mean what they meant before.
 export function stepHash(step: Step): string {
-  const { title, untitled, body, attention, mechanical, renames, code, flow, table } = step;
-  const pictures =
-    flow || table
-      ? [
-          typeof flow === 'object' ? [flow.nodes.map((n) => [n.id, n.label, n.code?.file]), flow.edges.map((e) => [e.from, e.to, e.label])] : flow,
-          typeof table === 'object' ? [table.columns, table.rows.map((r) => r.map((c) => c.code?.file ?? c.text))] : table,
-        ]
-      : [];
+  const { title, untitled, body, attention, mechanical, renames, code, flow, table, sequence } = step;
+  const boxes = (list: FlowNode[]) => list.map((n) => [n.id, n.label, n.code?.file]);
+  const pictures = {
+    ...(flow ? { flow: typeof flow === 'object' ? [boxes(flow.nodes), flow.edges.map((e) => [e.from, e.to, e.label]), flow.cases] : flow } : {}),
+    ...(table ? { table: typeof table === 'object' ? [table.columns, table.rows.map((r) => r.map((c) => c.code?.file ?? c.text))] : table } : {}),
+    ...(sequence
+      ? { sequence: typeof sequence === 'object' ? [boxes(sequence.participants), sequence.messages.map((m) => [m.from, m.to, m.label, m.code?.file, m.event]), sequence.cases] : sequence }
+      : {}),
+  };
   // A title Prereview filled in changes with the step's place, so it doesn't count
   return createHash('sha1')
-    .update(JSON.stringify([untitled ? '' : title, body, attention, mechanical, renames, code.map((c) => [c.file, c.note]), ...pictures]))
+    .update(JSON.stringify([untitled ? '' : title, body, attention, mechanical, renames, code.map((c) => [c.file, c.note]), ...(Object.keys(pictures).length ? [pictures] : [])]))
     .digest('hex');
 }
 

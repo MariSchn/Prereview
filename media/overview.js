@@ -32,7 +32,7 @@
     'new file': 'A file the plan adds',
   };
   // The controls the step list moves the focus between with the arrow keys
-  const STEP_STOPS = 'button.step-head, button.entry-link:not(:disabled), button.flow-box:not(:disabled)';
+  const STEP_STOPS = 'button.step-head, button.entry-link:not(:disabled), button.flow-box:not(:disabled), button.sequence-message:not(:disabled)';
   const CHECK_ICONS = { failing: 'x', passed: 'resolved', reported: 'circle', notRun: 'dash', outdated: 'circle', pending: 'outdated', running: 'refresh', neutral: 'dash' };
   const VIEWED = {
     unviewed: ['circle', 'Mark as viewed'],
@@ -64,6 +64,8 @@
   let stepsDone = false;
   // Whether the next toggle of the walkthrough card is the panel's own, not the reviewer's
   let autoToggle = false;
+  // The case followed through a step's picture, by `<step id>:flow` or `<step id>:sequence`
+  const followed = new Map();
   // A thread with new replies counts as read once most of it, or most of the panel for a long one, has been on screen
   // for a moment
   const looking = new Map();
@@ -137,6 +139,7 @@
     stepsDone = false;
     autoToggle = false;
     drafts.clear();
+    followed.clear();
     app.replaceChildren();
     window.scrollTo(0, 0);
   }
@@ -1197,7 +1200,9 @@
         });
         return ol;
       }),
-      w.steps.map((s) => part(`step:${s.id}`, [s, s.id === open, state.files.length, state.plan?.phase], () => stepRow(s, s.id === open))),
+      w.steps.map((s) =>
+        part(`step:${s.id}`, [s, s.id === open, state.files.length, state.plan?.phase, followed.get(`${s.id}:flow`), followed.get(`${s.id}:sequence`)], () => stepRow(s, s.id === open)),
+      ),
     );
     // How the code holds to the plan approved in this window
     const facts = w.plan;
@@ -1333,7 +1338,7 @@
   }
 
   function updateStepStops() {
-    const buttons = [...app.querySelectorAll('.steps button.step-head, .steps button.entry-link, .steps button.flow-box')];
+    const buttons = [...app.querySelectorAll('.steps button.step-head, .steps button.entry-link, .steps button.flow-box, .steps button.sequence-message')];
     const current = buttons.find((b) => b.dataset.key === stepsFocus && !b.disabled) ?? buttons[0];
     for (const b of buttons) b.tabIndex = b === current ? 0 : -1;
   }
@@ -1389,6 +1394,7 @@
             { class: 'step-body' },
             s.body ? linkify(h('div', { class: 'markdown', html: s.body })) : null,
             s.flow ? flowView(s) : null,
+            s.sequence ? sequenceView(s) : null,
             s.table ? tableView(s) : null,
             s.plan?.changed
               ? h(
@@ -1538,42 +1544,60 @@
   }
 
   // A step's flow: its boxes in the rows Prereview laid them out in, each with code opening it beside, and arrows drawn
-  // between them once they are on screen, which a list spells out for screen readers
+  // between them once they are on screen, which a list spells out for screen readers. The case followed lights the
+  // boxes it goes through, numbered in its order, and the arrows between them.
   function flowView(s) {
     const f = s.flow;
     if (f === 'unreadable') return unreadableRow("This step's flow can't be read.");
     const nodes = f.layers.flat();
+    const labels = new Map(nodes.map((n) => [n.id, n.label]));
+    const path = f.cases?.[followed.get(`${s.id}:flow`)];
+    const order = new Map();
+    path?.nodes.forEach((id, i) => order.set(id, [...(order.get(id) ?? []), i + 1]));
+    const lit = new Set(path?.nodes.slice(1).flatMap((id, i) => [`${path.nodes[i]}\n${id}`, `${id}\n${path.nodes[i]}`]));
     const boxes = new Map();
     const rows = f.layers.map((layer) =>
       h(
         'div',
         { class: 'flow-row' },
         layer.map((n) => {
-          const box = n.code ? codeBox(s, n) : h('div', { class: 'flow-box outside' }, h('span', { class: 'flow-label' }, n.label));
+          const box = n.code ? codeBox(n, `flow:${s.id}:${n.id}`) : h('div', { class: 'flow-box outside' }, h('span', { class: 'flow-label' }, n.label));
+          if (order.has(n.id)) {
+            box.classList.add('on');
+            box.prepend(h('span', { class: 'case-order', 'aria-hidden': 'true' }, order.get(n.id).join(', ')));
+          }
           boxes.set(n.id, box);
           return box;
         }),
       ),
     );
     const arrows = svg('svg', { class: 'flow-arrows', 'aria-hidden': 'true' });
-    const canvas = h('div', { class: 'flow-canvas' }, rows, arrows);
+    const canvas = h('div', { class: `flow-canvas${path ? ' following' : ''}` }, rows, arrows);
     const observer = new ResizeObserver(() => {
       if (!canvas.isConnected) return observer.disconnect();
-      drawArrows(canvas, arrows, boxes, f.edges);
+      drawArrows(canvas, arrows, boxes, f.edges, lit);
     });
     observer.observe(canvas);
-    const labels = new Map(nodes.map((n) => [n.id, n.label]));
     return h(
       'figure',
       { class: 'flow', 'aria-label': `Flow of step ${s.number}` },
+      f.cases ? caseButtons(s, 'flow', f.cases) : null,
       canvas,
-      f.edges.length ? h('ul', { class: 'visually-hidden' }, f.edges.map((e) => h('li', {}, `${labels.get(e.from)} to ${labels.get(e.to)}${e.label ? `: ${e.label}` : ''}`))) : null,
+      f.edges.length || path
+        ? h(
+            'ul',
+            { class: 'visually-hidden' },
+            f.edges.map((e) => h('li', {}, `${labels.get(e.from)} to ${labels.get(e.to)}${e.label ? `: ${e.label}` : ''}`)),
+            path ? h('li', {}, `${path.label}: ${path.nodes.map((id) => labels.get(id)).join(', then ')}`) : null,
+          )
+        : null,
       nodes.some((n) => n.code?.state) ? h('figcaption', { class: 'entry fact' }, icon('prereview', 'mark'), h('span', {}, 'Prereview marks each box with what the change does to its code.')) : null,
       f.unreadable ? unreadableRow(`${plural(f.unreadable, 'part')} of this flow can't be read.`) : null,
     );
   }
 
-  function codeBox(s, n) {
+  // A box of a flow or a participant of a sequence that stands for code, opening it beside
+  function codeBox(n, key) {
     const c = n.code;
     return h(
       'button',
@@ -1582,7 +1606,7 @@
         type: 'button',
         title: codeTitle(c),
         disabled: c.state === 'not found' || c.state === 'new file',
-        'data-key': `flow:${s.id}:${n.id}`,
+        'data-key': key,
         onclick: () => post({ type: 'openStop', key: c.key, path: c.file, line: c.line, at: c.line }),
       },
       h('span', { class: 'flow-label' }, n.label),
@@ -1594,8 +1618,8 @@
   let flowArrows = 0;
 
   // Draws a flow's arrows where its boxes are: down to a box in a lower row, sideways to one in the same row, and around
-  // the right side to one it goes back up to or to the box itself
-  function drawArrows(canvas, arrows, boxes, edges) {
+  // the right side to one it goes back up to or to the box itself. Those the case followed goes along are lit.
+  function drawArrows(canvas, arrows, boxes, edges, lit) {
     const origin = canvas.getBoundingClientRect();
     const rect = (el) => {
       const r = el.getBoundingClientRect();
@@ -1604,13 +1628,17 @@
     };
     arrows.setAttribute('viewBox', `0 0 ${origin.width} ${origin.height}`);
     arrows.dataset.marker ??= `flow-arrow-${++flowArrows}`;
-    const marker = svg('marker', { id: arrows.dataset.marker, viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto-start-reverse' });
-    marker.append(svg('path', { class: 'flow-head', d: 'M0 1 10 5 0 9z' }));
+    const marker = (id, head) => {
+      const m = svg('marker', { id, viewBox: '0 0 10 10', refX: 9, refY: 5, markerUnits: 'userSpaceOnUse', markerWidth: 9, markerHeight: 9, orient: 'auto-start-reverse' });
+      m.append(svg('path', { class: head, d: 'M0 1 10 5 0 9z' }));
+      return m;
+    };
     const defs = svg('defs', {});
-    defs.append(marker);
+    defs.append(marker(arrows.dataset.marker, 'flow-head'), marker(`${arrows.dataset.marker}-on`, 'flow-head on'));
     const drawn = [defs];
     for (const e of edges) {
       const [a, b] = [rect(boxes.get(e.from)), rect(boxes.get(e.to))];
+      const on = lit.has(`${e.from}\n${e.to}`);
       let p;
       if (e.from === e.to) p = [[a.right, a.y - 6], [a.right + 28, a.y - 20], [a.right + 28, a.y + 20], [a.right, a.y + 6]];
       else if (b.top >= a.bottom - 1) {
@@ -1621,16 +1649,111 @@
         p = [[a.right, a.y], [side, a.y], [side, b.y], [b.right, b.y]];
       } else if (b.left >= a.right) p = [[a.right, a.y], [(a.right + b.left) / 2, a.y], [(a.right + b.left) / 2, b.y], [b.left, b.y]];
       else p = [[a.left, a.y], [(a.left + b.right) / 2, a.y], [(a.left + b.right) / 2, b.y], [b.right, b.y]];
-      drawn.push(svg('path', { class: 'flow-edge', d: `M${p[0]} C${p[1]} ${p[2]} ${p[3]}`, 'marker-end': `url(#${arrows.dataset.marker})` }));
+      drawn.push(svg('path', { class: `flow-edge${on ? ' on' : ''}`, d: `M${p[0]} C${p[1]} ${p[2]} ${p[3]}`, 'marker-end': `url(#${arrows.dataset.marker}${on ? '-on' : ''})` }));
       if (!e.label) continue;
       // The middle of the curve
       const at = (i) => (p[0][i] + 3 * p[1][i] + 3 * p[2][i] + p[3][i]) / 8;
-      const text = svg('text', { class: 'flow-edge-label', x: at(0), y: at(1) });
+      const text = svg('text', { class: `flow-edge-label${on ? ' on' : ''}`, x: at(0), y: at(1) });
       // In full in the list for screen readers
       text.textContent = e.label.length > 48 ? `${e.label.slice(0, 47)}…` : e.label;
       drawn.push(text);
     }
     arrows.replaceChildren(...drawn);
+  }
+
+  // A step's sequence: its participants as columns over their lifelines, and its messages in order as arrows from one
+  // lifeline to another, each with code opening it beside, which a list spells out for screen readers. The case followed
+  // lights the messages it goes through.
+  function sequenceView(s) {
+    const q = s.sequence;
+    if (q === 'unreadable') return unreadableRow("This step's sequence can't be read.");
+    const column = new Map(q.participants.map((p, i) => [p.id, i + 1]));
+    const names = new Map(q.participants.map((p) => [p.id, p.label]));
+    const path = q.cases?.[followed.get(`${s.id}:sequence`)];
+    const grid = h('div', { class: `sequence-grid${path ? ' following' : ''}` });
+    grid.style.setProperty('--participants', String(q.participants.length));
+    q.participants.forEach((p, i) => {
+      const head = p.code ? codeBox(p, `sequence:${s.id}:${p.id}`) : h('div', { class: 'flow-box outside' }, h('span', { class: 'flow-label' }, p.label));
+      head.classList.add('sequence-head');
+      head.style.gridColumn = String(i + 1);
+      const line = h('div', { class: 'sequence-lifeline', 'aria-hidden': 'true' });
+      line.style.gridColumn = String(i + 1);
+      line.style.gridRow = `2 / span ${Math.max(q.messages.length, 1)}`;
+      grid.append(head, line);
+    });
+    q.messages.forEach((m, i) => {
+      const [a, b] = [column.get(m.from), column.get(m.to)];
+      const c = m.code;
+      const el = h(
+        c ? 'button' : 'div',
+        {
+          class: `sequence-message${c ? ' plain' : ''}${b < a ? ' leftward' : ''}${a === b ? ' self' : ''}${m.event ? ' event' : ''}${c?.state ? ` ${stateClass(c.state)}` : ''}${c?.current ? ' current' : ''}${path?.messages.includes(i + 1) ? ' on' : ''}`,
+          ...(c
+            ? {
+                type: 'button',
+                title: codeTitle(c),
+                disabled: c.state === 'not found' || c.state === 'new file',
+                'data-key': `message:${s.id}:${i}`,
+                onclick: () => post({ type: 'openStop', key: c.key, path: c.file, line: c.line, at: c.line }),
+              }
+            : {}),
+        },
+        h('span', { class: 'sequence-label' }, h('span', { class: 'sequence-number' }, `${i + 1}.`), m.label ?? '', c?.state ? h('span', { class: `code-state ${stateClass(c.state)}` }, c.state) : null),
+        h('span', { class: 'sequence-arrow', 'aria-hidden': 'true' }),
+      );
+      // A message to itself also has the next column for its label
+      const [left, right] = a === b ? [a, Math.min(a + 1, q.participants.length)] : [Math.min(a, b), Math.max(a, b)];
+      el.style.gridColumn = `${left} / ${right + 1}`;
+      el.style.gridRow = String(i + 2);
+      el.style.setProperty('--span', String(right - left + 1));
+      grid.append(el);
+    });
+    const coded = [...q.participants, ...q.messages].some((p) => p.code?.state);
+    return h(
+      'figure',
+      { class: 'sequence', 'aria-label': `Sequence of step ${s.number}` },
+      q.cases ? caseButtons(s, 'sequence', q.cases) : null,
+      h('div', { class: 'sequence-scroll' }, grid),
+      q.messages.length
+        ? h(
+            'ol',
+            { class: 'visually-hidden' },
+            q.messages.map((m, i) => h('li', {}, `${names.get(m.from)} to ${names.get(m.to)}${m.label ? `: ${m.label}` : ''}${m.event ? ', an event' : ''}${path?.messages.includes(i + 1) ? `, in ${path.label}` : ''}`)),
+          )
+        : null,
+      coded || q.messages.some((m) => m.event)
+        ? h(
+            'figcaption',
+            { class: 'entry fact' },
+            icon('prereview', 'mark'),
+            h('span', {}, [coded ? 'Prereview marks each part with what the change does to its code.' : '', q.messages.some((m) => m.event) ? 'Dashed arrows are events the receiver listens for.' : ''].filter(Boolean).join(' ')),
+          )
+        : null,
+      q.unreadable ? unreadableRow(`${plural(q.unreadable, 'part')} of this sequence can't be read.`) : null,
+    );
+  }
+
+  // The cases that go through a step's flow or sequence, to follow one
+  function caseButtons(s, picture, cases) {
+    const key = `${s.id}:${picture}`;
+    const at = followed.get(key);
+    const choice = (i, text) =>
+      h(
+        'button',
+        {
+          class: 'case-button',
+          type: 'button',
+          'aria-pressed': at === i ? 'true' : 'false',
+          'data-key': `case:${key}:${i ?? 'all'}`,
+          onclick: () => {
+            if (i === undefined) followed.delete(key);
+            else followed.set(key, i);
+            render();
+          },
+        },
+        text,
+      );
+    return h('div', { class: 'picture-cases', role: 'group', 'aria-label': 'Follow a case' }, h('span', { class: 'muted' }, 'Follow'), choice(undefined, 'All'), cases.map((c, i) => choice(i, c.label)));
   }
 
   // A step's table, its cells that are only a reference to code opening it beside

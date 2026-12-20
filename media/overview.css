@@ -1624,6 +1624,209 @@ body.vscode-high-contrast .flow-box.current {
   stroke-linejoin: round;
 }
 
+/* The cases that go through a flow or sequence, and the one followed: what it goes through is lit, the rest dimmed */
+.picture-cases {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+  font-size: 0.9em;
+}
+
+button.case-button {
+  padding: 1px 9px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: none;
+  color: var(--fg);
+}
+
+button.case-button:hover {
+  background: var(--hover);
+}
+
+button.case-button[aria-pressed='true'] {
+  border-color: var(--vscode-focusBorder);
+  background: var(--vscode-list-inactiveSelectionBackground);
+}
+
+.flow-canvas.following .flow-box:not(.on),
+.following .flow-edge:not(.on),
+.following .flow-edge-label:not(.on),
+.following .sequence-message:not(.on) {
+  opacity: 0.35;
+}
+
+.flow-edge.on {
+  stroke: var(--vscode-focusBorder);
+  stroke-width: 2;
+}
+
+.flow-head.on {
+  fill: var(--vscode-focusBorder);
+}
+
+.case-order {
+  position: absolute;
+  top: -8px;
+  left: -8px;
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--vscode-badge-background);
+  color: var(--vscode-badge-foreground);
+  font-size: 0.75em;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: center;
+}
+
+body.vscode-high-contrast .case-order {
+  outline: 1px solid var(--vscode-contrastBorder);
+}
+
+/* A step's sequence: its participants as columns over their lifelines, and a row for each message, an arrow from one
+   lifeline to another that starts and ends in the middle of their columns */
+.sequence {
+  margin: 4px 0;
+}
+
+.sequence-scroll {
+  overflow-x: auto;
+  padding: 8px 0 4px;
+}
+
+.sequence-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--participants), minmax(120px, 1fr));
+  row-gap: 6px;
+  min-width: min-content;
+}
+
+.sequence-head {
+  justify-self: center;
+  min-width: 0;
+  max-width: calc(100% - 8px);
+  margin-bottom: 4px;
+}
+
+.sequence-lifeline {
+  justify-self: center;
+  width: 0;
+  border-left: 1px dashed var(--border);
+}
+
+.sequence-message {
+  --arrow: var(--muted);
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  margin: 0 calc(100% / var(--span) / 2);
+  padding: 2px 0 0;
+  color: var(--fg);
+  font-size: 0.85em;
+  text-align: center;
+}
+
+.sequence-message.new {
+  --arrow: var(--added);
+}
+
+.sequence-message.changed {
+  --arrow: var(--modified);
+}
+
+.sequence-message.removed {
+  --arrow: var(--deleted);
+}
+
+.sequence-label {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: baseline;
+  gap: 2px 5px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--bg);
+  overflow-wrap: anywhere;
+}
+
+.sequence-number {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+button.sequence-message:hover .sequence-label {
+  text-decoration: underline;
+}
+
+.sequence-message.current .sequence-label {
+  background: var(--vscode-list-inactiveSelectionBackground);
+}
+
+body.vscode-high-contrast .sequence-message.current .sequence-label {
+  outline: 1px solid var(--vscode-contrastActiveBorder);
+}
+
+.sequence-arrow {
+  position: relative;
+  align-self: stretch;
+  height: 0;
+  border: 0 solid var(--arrow);
+  border-top-width: 1.5px;
+}
+
+.sequence-arrow::after {
+  position: absolute;
+  top: -4.75px;
+  right: -1px;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  border-left: 7px solid var(--arrow);
+  content: '';
+}
+
+.sequence-message.leftward .sequence-arrow::after {
+  right: auto;
+  left: -1px;
+  border-right: 7px solid var(--arrow);
+  border-left: none;
+}
+
+.sequence-message.event .sequence-arrow {
+  border-style: dashed;
+}
+
+/* A message to itself: a loop out of its lifeline and back, under its label, which has the next column too */
+.sequence-message.self {
+  margin: 0;
+  align-items: flex-start;
+  padding-left: calc(100% / var(--span) / 2 + 6px);
+  text-align: left;
+}
+
+.sequence-message.self .sequence-arrow {
+  align-self: auto;
+  width: 22px;
+  height: 12px;
+  margin-left: -6px;
+  border-width: 1.5px 1.5px 1.5px 0;
+}
+
+.sequence-message.self .sequence-arrow::after {
+  top: auto;
+  right: auto;
+  bottom: -4.75px;
+  left: -1px;
+  border-right: 7px solid var(--arrow);
+  border-left: none;
+}
+
 /* What the change does to the code a box or a cell points at */
 .code-state {
   color: var(--muted);

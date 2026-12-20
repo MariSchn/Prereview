@@ -7,6 +7,7 @@ import {
   CommentKind,
   Flow,
   REVIEWER,
+  Sequence,
   Step,
   Table,
   Thread,
@@ -549,9 +550,16 @@ export class Overview implements vscode.Disposable {
                 }),
               ),
               edges: flow.edges,
+              cases: flow.cases,
               unreadable: flow.unreadable,
             };
           };
+          const sequenceView = (sequence: Sequence) => ({
+            participants: sequence.participants.map((p) => ({ id: p.id, label: p.label, code: p.code && codeView(p.code) })),
+            messages: sequence.messages.map((m) => ({ from: m.from, to: m.to, label: m.label, event: m.event, code: m.code && codeView(m.code) })),
+            cases: sequence.cases,
+            unreadable: sequence.unreadable,
+          });
           const tableView = async (table: Table) => ({
             columns: table.columns,
             rows: await Promise.all(
@@ -583,6 +591,7 @@ export class Overview implements vscode.Disposable {
             attention: s.attention ? await this.markdown(s.attention) : undefined,
             flow: s.flow === 'unreadable' ? s.flow : s.flow?.nodes.length || s.flow?.unreadable ? flowView(s.flow) : undefined,
             table: s.table === 'unreadable' ? s.table : s.table?.rows.length || s.table?.unreadable ? await tableView(s.table) : undefined,
+            sequence: s.sequence === 'unreadable' ? s.sequence : s.sequence?.participants.length || s.sequence?.unreadable ? sequenceView(s.sequence) : undefined,
             mechanical: !!s.mechanical,
             // What Prereview made of the changes only mechanical steps claim, as hints: how many look mechanical, the ones it
             // lists as diffs, and how many others it can't tell about
@@ -725,10 +734,11 @@ function plan(review: Review) {
 
 // The code a step's pictures point at
 function pictureCode(step: Step): CodeRef[] {
-  const { flow, table } = step;
+  const { flow, table, sequence } = step;
   return [
     ...(typeof flow === 'object' ? flow.nodes.flatMap((n) => n.code ?? []) : []),
     ...(typeof table === 'object' ? table.rows.flatMap((r) => r.flatMap((c) => c.code ?? [])) : []),
+    ...(typeof sequence === 'object' ? [...sequence.participants, ...sequence.messages].flatMap((p) => p.code ?? []) : []),
   ];
 }
 

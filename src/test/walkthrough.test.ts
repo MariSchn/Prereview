@@ -6,7 +6,7 @@ import * as path from 'path';
 import { test } from 'node:test';
 import { orderFiles } from '../fileTree';
 import { ChangedFile, Hunk, changedFiles, changedHunks, git } from '../git';
-import { CodeRef, Flow, ReviewData, Step, Table } from '../model';
+import { CodeRef, Flow, ReviewData, Sequence, Step, Table } from '../model';
 import {
   TourContext,
   Checking,
@@ -181,6 +181,16 @@ test("a step's pictures count toward what it says, without their line numbers, a
   const table: Table = { columns: ['Case'], rows: [[cell(4)]] };
   assert.strictEqual(stepHash({ ...step, table: { ...table, rows: [[cell(8)]] } }), stepHash({ ...step, table }));
   assert.notStrictEqual(stepHash({ ...step, table: 'unreadable' }), stepHash({ ...step, table }));
+  assert.notStrictEqual(stepHash({ ...drawn, flow: { ...flow, cases: [{ label: 'First', nodes: ['a'] }] } }), stepHash(drawn));
+  const sequence: Sequence = {
+    participants: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B', code: { file: 'src/cart.ts', startLine: 4 } }],
+    messages: [{ from: 'a', to: 'b', label: 'calls', code: { file: 'src/cart.ts', startLine: 5, endLine: 5 } }],
+  };
+  const told = stepHash({ ...step, sequence });
+  const message = sequence.messages[0];
+  assert.strictEqual(stepHash({ ...step, sequence: { ...sequence, messages: [{ ...message, code: { file: 'src/cart.ts', startLine: 9, endLine: 9 } }] } }), told);
+  assert.notStrictEqual(stepHash({ ...step, sequence: { ...sequence, messages: [{ ...message, event: true }] } }), told);
+  assert.notStrictEqual(stepHash({ ...step, sequence: { ...sequence, cases: [{ label: 'First', messages: [1] }] } }), told);
 });
 
 test('the request to fix the walkthrough names the stale steps and the changes no step explains', () => {
