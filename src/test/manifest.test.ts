@@ -13,7 +13,7 @@ const source = fs
   .join('\n');
 const declared = new Set<string>(pkg.contributes.commands.map((c: { command: string }) => c.command));
 const menuItems: { command: string; when?: string }[] = Object.values(pkg.contributes.menus).flat() as any;
-const builtIn = new Set(['editor.action.insertSnippet', 'vscode.openFolder', 'git.init']);
+const builtIn = new Set(['editor.action.insertSnippet', 'vscode.openFolder', 'workbench.view.scm']);
 
 test('every command the manifest uses is declared, and every declared command is registered', () => {
   const registered = new Set([...source.matchAll(/command\('(prereview\.\w+)'/g)].map((m) => m[1]));

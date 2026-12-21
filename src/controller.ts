@@ -5,11 +5,11 @@ import { CheckRow, Checks, failingLabel } from './checks';
 import { CommentsController, ReviewComment, WalkthroughNotes } from './comments';
 import { TreeNode, flatten } from './fileTree';
 import { FileItem, FilesView, Grouping } from './filesView';
-import { ChangedFile, branches, commitOf, defaultBase, git, gitVersion, repoRoot, submodules, worktrees } from './git';
+import { ChangedFile, branches, commitOf, commonDir, defaultBase, git, gitVersion, repoRoot, submodules, worktrees } from './git';
 import { FileError, Placed, Thread, ThreadStatus, checkPastable, countStatuses, describeFileError, hasControlCharacter, reviewMarkdown, tildify, unlinked } from './model';
 import { Overview, VIEW_TYPE, confirmDelete } from './overview';
 import { Review, ReviewChange, SCHEME, contentProvider, createReview, deleteReview } from './review';
-import { ReviewEntry, ReviewsView, Suggestion, allReviews, countsLabel, entryLabel, reviewRoot } from './reviewsView';
+import { ReviewEntry, ReviewsView, Suggestion, countsLabel, entryLabel, reviewRoot } from './reviewsView';
 import { Stop, TourStep, currentStop, hintPlace, steps, uncoveredChanges, walkthroughState } from './walkthrough';
 
 const ACTIVE_KEY = 'prereview.activeReview';
@@ -22,6 +22,25 @@ const NOTES_HIDDEN_KEY = 'prereview.notesHidden';
 // Which prompt to give an agent: the agent's, the review agent's, or the one asking the agent for a walkthrough or a plan
 type Prompt = 'agent' | 'reviewAgent' | 'walkthrough' | 'plan';
 
+type ReviewLocation = Pick<ReviewEntry, 'filePath' | 'root'>;
+
+interface GitRepository {
+  readonly rootUri: vscode.Uri;
+}
+
+interface GitApi {
+  readonly state: 'uninitialized' | 'initialized';
+  readonly repositories: readonly GitRepository[];
+  readonly onDidChangeState: vscode.Event<GitApi['state']>;
+  readonly onDidOpenRepository: vscode.Event<GitRepository>;
+  readonly onDidCloseRepository: vscode.Event<GitRepository>;
+}
+
+interface GitExtension {
+  readonly enabled: boolean;
+  readonly onDidChangeEnablement: vscode.Event<boolean>;
+  getAPI(version: 1): GitApi;
+}
 
 // The active review and everything that shows it: the trees, comment threads, overview and status bar
 export class Controller implements vscode.Disposable {
@@ -37,7 +56,8 @@ export class Controller implements vscode.Disposable {
   private readonly statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
   private readonly disposables: vscode.Disposable[];
   private listener?: vscode.Disposable;
-  private repositoryWatcher?: vscode.FileSystemWatcher;
+  private repositoryListeners: vscode.Disposable[] = [];
+  private disposed = false;
   private counts = countStatuses([]);
   // Counts the reviews asked to open, so a slow one that finishes late doesn't replace a later choice
   private opening = 0;
@@ -79,7 +99,7 @@ export class Controller implements vscode.Disposable {
       this.reviews.onDidChangeTreeData(() => this.updateBadge()),
       this.reviews.onDidRead(() => {
         if (this.review && !fs.existsSync(this.review.filePath)) this.setReview(undefined);
-        void this.checks.read(this.reviews.root, this.reviews.entries, this.review);
+        void this.checks.read(this.reviews.entries, this.review);
       }),
       this.checks,
       this.checks.onDidChange(() => {
@@ -109,7 +129,6 @@ export class Controller implements vscode.Disposable {
         const files = new Set(editors.map((e) => this.review?.fileOf(e.document.uri)?.path));
         this.review?.markRead(this.review.data.threads.filter((t) => t.file && files.has(t.file)).map((t) => t.id));
       }),
-      vscode.workspace.onDidChangeWorkspaceFolders(() => this.repository()),
       vscode.workspace.onDidChangeConfiguration((e) => e.affectsConfiguration('comments.visible') && void this.overview.update()),
       this.tree.onDidChangeCheckboxState(async (event) => {
         try {
@@ -135,9 +154,10 @@ export class Controller implements vscode.Disposable {
   }
 
   dispose(): void {
+    this.disposed = true;
     clearTimeout(this.arrival);
+    for (const listener of this.repositoryListeners) listener.dispose();
     for (const disposable of this.disposables) disposable.dispose();
-    this.repositoryWatcher?.dispose();
   }
 
   // Stops a review's checks, before it goes to the agent that made the change, which may change the code or run the
@@ -147,26 +167,34 @@ export class Controller implements vscode.Disposable {
   }
 
   // Opens a review file, unless another review was asked for while it loaded
-  async open(filePath: string): Promise<Review | undefined> {
+  async open(filePath: string, root = this.reviews.entries.find((entry) => entry.filePath === filePath)?.root): Promise<Review | undefined> {
     const ticket = ++this.opening;
     if (filePath === this.review?.filePath) return this.review;
-    const repository = await this.repository();
-    const next = await Review.load(filePath, this.context.workspaceState, repository && (await reviewRoot(repository, filePath)));
-    if (ticket !== this.opening) {
+    const next = await Review.load(filePath, this.context.workspaceState, root);
+    if (this.disposed || ticket !== this.opening) {
       next.dispose();
       return undefined;
     }
-    if (!repository) this.reviews.setRoot(next.root);
     this.setReview(next);
     return next;
   }
 
   private async restore(): Promise<void> {
-    await this.repository();
-    const saved = this.context.workspaceState.get<string>(ACTIVE_KEY);
-    if (!saved) return;
+    await this.watchRepositories();
+    const saved = this.context.workspaceState.get<ReviewLocation | string>(ACTIVE_KEY);
+    if (!saved || this.disposed) return;
     try {
-      await this.open(saved);
+      if (typeof saved === 'string') {
+        // Older versions saved only the file path and used the first workspace folder's checkout.
+        const folder = vscode.workspace.workspaceFolders?.[0];
+        const previous = folder && (await repoRoot(folder.uri.fsPath).catch(() => undefined));
+        const root = previous && (await reviewRoot(previous, saved));
+        const checkout = path.dirname(path.dirname(saved));
+        const own = await commonDir(checkout).catch(() => undefined);
+        await this.open(saved, own && root && own === (await commonDir(root).catch(() => undefined)) ? root : undefined);
+      } else {
+        await this.open(saved.filePath, saved.root);
+      }
     } catch (e) {
       // A file that can't be read is still listed under Reviews, to fix or finish it there
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') this.context.workspaceState.update(ACTIVE_KEY, undefined);
@@ -174,21 +202,33 @@ export class Controller implements vscode.Disposable {
     }
   }
 
-  // The repository the first workspace folder is in, looked up each time since one can be opened or created
-  // later; its reviews are listed under Reviews
-  private async repository(): Promise<string | undefined> {
-    const folder = vscode.workspace.workspaceFolders?.[0];
-    const root = folder && (await repoRoot(folder.uri.fsPath).catch(() => undefined));
-    void this.setContext('prereview.noRepository', !!folder && !root);
-    if (root) this.reviews.setRoot(root);
-    this.repositoryWatcher?.dispose();
-    this.repositoryWatcher = undefined;
-    // A repository created in the folder, such as with Initialize Repository, shows up as a .git folder
-    if (folder && !root) {
-      this.repositoryWatcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, '.git'));
-      this.repositoryWatcher.onDidCreate(() => void this.repository());
-    }
-    return root;
+  private async watchRepositories(): Promise<void> {
+    const extension = vscode.extensions.getExtension<GitExtension>('vscode.git');
+    const git = await extension?.activate().then(undefined, () => undefined);
+    if (this.disposed) return;
+    const update = (roots: string[]) => {
+      void this.setContext('prereview.noRepository', !roots.length);
+      return this.reviews.setRoots(roots);
+    };
+    if (!git) return update([]);
+    await new Promise<void>((ready) => {
+      const connect = () => {
+        for (const listener of this.repositoryListeners) listener.dispose();
+        this.repositoryListeners = [];
+        if (!git.enabled) {
+          void update([]).then(ready);
+          return;
+        }
+        const api = git.getAPI(1);
+        const sync = () => {
+          if (api.state === 'initialized') void update(api.repositories.map((repo) => repo.rootUri.fsPath)).then(ready);
+        };
+        this.repositoryListeners.push(api.onDidChangeState(sync), api.onDidOpenRepository(sync), api.onDidCloseRepository(sync));
+        sync();
+      };
+      this.disposables.push(git.onDidChangeEnablement(connect), { dispose: () => ready() });
+      connect();
+    });
   }
 
   private setReview(next: Review | undefined): void {
@@ -212,7 +252,7 @@ export class Controller implements vscode.Disposable {
     void Promise.resolve(this.setContext('prereview.active', !!next)).then(() => {
       if (this.review === next) this.updateUi({ external: false });
     });
-    this.context.workspaceState.update(ACTIVE_KEY, next?.filePath);
+    this.context.workspaceState.update(ACTIVE_KEY, next && { filePath: next.filePath, root: next.root });
   }
 
   private updateUi(change: ReviewChange): void {
@@ -631,7 +671,7 @@ export class Controller implements vscode.Disposable {
     // A file that can't be read has no comments to copy, unless it is the active review, which keeps the last ones read
     const data = review?.data ?? (current?.error ? undefined : current?.data);
     if (!data) return undefined;
-    const root = review?.root ?? (this.reviews.root && entry?.submodule ? path.join(this.reviews.root, entry.submodule) : this.reviews.root);
+    const root = review?.root ?? current?.root;
     const checks = await this.checks.report(root, review?.filePath ?? entry!.filePath, data);
     const text = reviewMarkdown(
       data,
@@ -671,20 +711,20 @@ export class Controller implements vscode.Disposable {
     const { comments, overview } = this;
     return [
       command('prereview.startReview', async () => {
-        const root = await this.repository();
-        if (!root) throw new Error(vscode.workspace.workspaceFolders ? "This folder isn't in a git repository." : 'Open a folder inside a git repository first.');
-        const filePath = await pickReview(root, this.reviews.suggestions, this.context.workspaceState);
-        // The list doesn't watch folders a new review may go in, such as a submodule's other worktrees
-        if (filePath) void this.reviews.refresh();
-        if (filePath && (await this.open(filePath))) overview.show();
+        await this.restored;
+        if (!this.reviews.roots.length) throw new Error('Open a Git repository in Source Control first.');
+        await this.reviews.refresh();
+        const picked = await pickReview(this.reviews, this.context.workspaceState);
+        if (!picked) return;
+        void this.reviews.refresh();
+        if (await this.open(picked.filePath, picked.root)) overview.show();
       }),
       command('prereview.reviewWorktree', async (suggestion: Suggestion) => {
-        const root = await this.repository();
-        const filePath = root && (await reviewWorktree(root, suggestion.branch, this.context.workspaceState));
-        if (filePath && (await this.open(filePath))) overview.show();
+        const picked = await reviewWorktree(suggestion, this.context.workspaceState);
+        if (picked && (await this.open(picked.filePath, picked.root))) overview.show();
       }),
       command('prereview.switchReview', async (entry: ReviewEntry) => {
-        if (await this.open(entry.filePath)) overview.show();
+        if (await this.open(entry.filePath, entry.root)) overview.show();
       }),
       command('prereview.openOverview', () => overview.show()),
       command('prereview.openDiff', (arg: FileItem | ChangedFile, options?: { beside?: boolean }) => {
@@ -974,14 +1014,15 @@ async function openThread(review: Review, thread: Thread, beside = true): Promis
 }
 
 // Asks for a review to open, or what to compare in a new one, and returns the path of its file
-async function pickReview(root: string, suggestions: Suggestion[], state: vscode.Memento): Promise<string | undefined> {
-  const existing = (await allReviews(root)).entries.map((e) => ({
+async function pickReview(reviews: ReviewsView, state: vscode.Memento): Promise<ReviewLocation | undefined> {
+  const existing = reviews.entries.map((e) => ({
     label: e.error ? `$(warning) ${entryLabel(e)}` : e.data.title || entryLabel(e),
-    description: e.data.title ? entryLabel(e) : undefined,
+    description: [reviews.roots.length > 1 && vscode.workspace.asRelativePath(e.root, true), e.data.title && entryLabel(e)].filter(Boolean).join(' · '),
     detail: e.error ? `${path.basename(e.filePath)} ${describeFileError(e.error)}` : countsLabel(e.counts),
     filePath: e.filePath,
+    root: e.root,
   }));
-  const worktreeItems = suggestions.map((s) => ({ label: `$(add) Review ${s.branch}`, description: `worktree at ${tildify(s.dir)}`, branch: s.branch }));
+  const worktreeItems = reviews.suggestions.map((s) => ({ ...s, label: `$(add) Review ${s.branch}`, description: `worktree at ${tildify(s.dir)}` }));
   if (existing.length || worktreeItems.length) {
     const separator = (label: string) => ({ label, kind: vscode.QuickPickItemKind.Separator });
     const picked = await vscode.window.showQuickPick(
@@ -993,10 +1034,10 @@ async function pickReview(root: string, suggestions: Suggestion[], state: vscode
       { placeHolder: 'Open a review or start a new one' },
     );
     if (!picked) return undefined;
-    if ('filePath' in picked) return picked.filePath;
-    if ('branch' in picked) return reviewWorktree(root, picked.branch, state);
+    if ('filePath' in picked) return picked;
+    if ('branch' in picked) return reviewWorktree(picked, state);
   }
-  const repo = await pickRepository(root);
+  const repo = await pickRepository(reviews.roots);
   if (!repo) return undefined;
   const refs = await branches(repo);
   const base = await pickBase(repo, refs);
@@ -1015,26 +1056,29 @@ async function pickReview(root: string, suggestions: Suggestion[], state: vscode
   ];
   const picked = await vscode.window.showQuickPick(targets, { placeHolder: `Compare ${base} with` });
   if (!picked) return undefined;
-  return createReview(repo, base, picked.target, state);
+  return { filePath: await createReview(repo, base, picked.target, state), root: repo };
 }
 
-// The repository or one of its checked-out submodules, asked only when it has any
-async function pickRepository(root: string): Promise<string | undefined> {
-  const subs = await submodules(root).catch(() => []);
-  if (!subs.length) return root;
-  const items = [
-    { label: `$(repo) ${path.basename(root)}`, description: 'this repository', dir: root },
-    ...subs.map((sub) => ({ label: `$(file-submodule) ${sub}`, description: 'submodule', dir: path.join(root, sub) })),
-  ];
-  const picked = await vscode.window.showQuickPick(items, { placeHolder: 'Repository to review' });
+// The registered repositories and their checked-out submodules
+async function pickRepository(roots: readonly string[]): Promise<string | undefined> {
+  const items = new Map(roots.map((root) => [root, { label: `$(repo) ${path.basename(root)}`, description: tildify(root), dir: root }]));
+  const subs = await Promise.all(roots.map((root) => submodules(root).catch(() => [])));
+  for (const [i, root] of roots.entries()) {
+    for (const sub of subs[i]) {
+      const dir = path.join(root, sub);
+      if (!items.has(dir)) items.set(dir, { label: `$(file-submodule) ${sub}`, description: tildify(dir), dir });
+    }
+  }
+  if (items.size <= 1) return roots[0];
+  const picked = await vscode.window.showQuickPick([...items.values()], { placeHolder: 'Repository to review' });
   return picked?.dir;
 }
 
 // Starts a review of a worktree's branch against the default branch, and asks for a base only without one
-async function reviewWorktree(root: string, branch: string, state: vscode.Memento): Promise<string | undefined> {
+async function reviewWorktree({ root, branch }: Suggestion, state: vscode.Memento): Promise<ReviewLocation | undefined> {
   const refs = await branches(root);
   const base = defaultBase(refs) ?? (await pickBase(root, refs));
-  return base && createReview(root, base, branch, state);
+  return base ? { filePath: await createReview(root, base, branch, state), root } : undefined;
 }
 
 // A branch, most recently committed first, or any commit, tag or revision such as HEAD~3 typed in. A typed one

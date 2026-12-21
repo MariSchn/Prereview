@@ -85,7 +85,7 @@ Any agent that can edit a file. The review file explains the format, so you only
 `.prereview/` is gitignored. Leave it that way if the review is only for you. Force-add a file if you want to share one.
 
 **What about a multi-root workspace?**
-Prereview uses the first folder, and that folder has to be inside the repository.
+Prereview uses the Git repositories registered in Source Control, including repositories discovered inside a folder you opened. If several are available, **New Review** asks which repository to review.
 
 **What about WSL or a remote SSH window?**
 It runs in the workspace, so it uses the git on that machine.

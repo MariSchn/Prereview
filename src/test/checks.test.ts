@@ -90,7 +90,7 @@ test('reports are stamped with the code on disk when first read, in every review
     const checks = new Checks(state, Promise.resolve(GIT));
     const read = async (c = checks) => {
       await open.refresh();
-      await c.read(r.root, (await allReviews(r.root)).entries, open);
+      await c.read((await allReviews(r.root)).entries, open);
     };
     const rows = async (review: Review) => (await checks.view(review)).rows.map((row) => [row.name, row.tone, row.status]);
     const old = { name: 'Old', command: 'npm test', result: 'passed' };
@@ -149,7 +149,7 @@ test("the open review's reports are stamped from the file just read, and its row
     const state = new fake.Memento();
     const open = await Review.open(r.root, 'main', null, state);
     const checks = new Checks(state, Promise.resolve(GIT));
-    const read = async () => checks.read(r.root, (await allReviews(r.root)).entries, open);
+    const read = async () => checks.read((await allReviews(r.root)).entries, open);
     const report = (check: object) => fs.writeFileSync(open.filePath, JSON.stringify({ ...JSON.parse(fs.readFileSync(open.filePath, 'utf8')), checks: [check] }));
     const tones = async () => (await checks.view(open)).rows.map((row) => row.tone);
     await read();
@@ -349,7 +349,7 @@ async function running(checks: object[], base: Record<string, string> = { 'a.ts'
   fake.workspace.workspaceFolders = [{ uri: fake.Uri.file(r.root) }];
   let review = await Review.open(r.root, 'main', null, state);
   const checker = new Checks(state, Promise.resolve(GIT));
-  await checker.read(r.root, [], review);
+  await checker.read([], review);
   fs.writeFileSync(review.filePath, JSON.stringify({ ...JSON.parse(fs.readFileSync(review.filePath, 'utf8')), checks }));
   review.dispose();
   review = await Review.load(review.filePath, state, r.root);
@@ -520,7 +520,7 @@ test("nothing waits for VS Code to store the checks' state", { timeout: 30_000 }
   try {
     // The approval of a review file that is gone
     void t.state.update(checkApprovalsKey(path.join(t.root, '.prereview', 'gone.json')), { commands: ['npm test'] });
-    await t.checks.read(t.root, [], t.review);
+    await t.checks.read([], t.review);
     fake.tasks.executeTask = async () => {
       throw new Error('There is no task provider registered');
     };
@@ -698,7 +698,7 @@ test('an approval is for one review, its base, target and checkout, and the bran
     const before = keys();
     assert.ok(['prereview.checkApprovals', 'prereview.checkReports', 'prereview.checkRuns'].every((k) => before.includes(k)));
     fs.rmSync(t.review.filePath);
-    await t.checks.read(t.root, [], undefined);
+    await t.checks.read([], undefined);
     assert.deepStrictEqual(keys(), before.filter((k) => k !== 'prereview.checkApprovals'));
   } finally {
     await t.done();

@@ -262,6 +262,11 @@ export const settings: Record<string, Record<string, unknown>> = {};
 export const workspace = {
   textDocuments: [] as FakeDocument[],
   workspaceFolders: undefined as { uri: Uri }[] | undefined,
+  getWorkspaceFolder: (uri: Uri) => workspace.workspaceFolders?.find(({ uri: folder }) => {
+    const relative = path.relative(folder.fsPath, uri.fsPath);
+    return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep);
+  }),
+  asRelativePath: (file: string) => file,
   getConfiguration: (section = '') => ({ get: (name: string) => settings[section]?.[name] }),
   registerTextDocumentContentProvider: () => ({ dispose() {} }),
   onDidChangeWorkspaceFolders: never,
@@ -286,6 +291,22 @@ export const workspace = {
   },
   onDidChangeTextDocument: changeDocument.event,
   onDidCloseTextDocument: closeDocument.event,
+};
+
+export const extensions = {
+  getExtension: (id: string) => id === 'vscode.git' ? {
+    activate: async () => ({
+      enabled: true,
+      onDidChangeEnablement: never,
+      getAPI: () => ({
+        state: 'initialized',
+        repositories: workspace.workspaceFolders?.map(({ uri }) => ({ rootUri: uri })) ?? [],
+        onDidChangeState: never,
+        onDidOpenRepository: never,
+        onDidCloseRepository: never,
+      }),
+    }),
+  } : undefined,
 };
 
 export const warnings: string[] = [];
@@ -376,6 +397,10 @@ export enum TaskPanelKind {
   Shared = 1,
   Dedicated = 2,
   New = 3,
+}
+
+export enum TaskScope {
+  Workspace = 2,
 }
 
 export enum TaskRevealKind {

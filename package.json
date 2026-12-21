@@ -76,17 +76,17 @@
     "viewsWelcome": [
       {
         "view": "prereview.reviews",
-        "when": "workbenchState == empty",
-        "contents": "Open a folder in a git repository to review an agent's changes.\n[Open Folder](command:vscode.openFolder)"
+        "when": "workbenchState == empty && prereview.noRepository",
+        "contents": "Open a folder containing a Git repository to review an agent's changes.\n[Open Folder](command:vscode.openFolder)"
       },
       {
         "view": "prereview.reviews",
-        "when": "prereview.noRepository",
-        "contents": "This folder isn't in a git repository.\n[Initialize Repository](command:git.init)"
+        "when": "workbenchState != empty && prereview.noRepository",
+        "contents": "Source Control has no Git repositories open.\n[Open Source Control](command:workbench.view.scm)"
       },
       {
         "view": "prereview.reviews",
-        "when": "workbenchState != empty && !prereview.noRepository",
+        "when": "!prereview.noRepository",
         "contents": "No reviews yet.\n[Start Review](command:prereview.startReview)"
       },
       {
