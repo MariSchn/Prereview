@@ -2035,7 +2035,7 @@ test('the Reviews list is only drawn again when what it shows changed', async ()
     await view.setRoots([root]);
     assert.strictEqual(drawn, 1);
     const reply = (body: string) =>
-      fs.writeFileSync(filePath, JSON.stringify({ ...JSON.parse(fs.readFileSync(filePath, 'utf8')), threads: [{ id: 't1', comments: [{ author: 'agent', body }] }] }));
+      fs.writeFileSync(filePath, JSON.stringify({ ...JSON.parse(fs.readFileSync(filePath, 'utf8')), title: 'Fix rounding', threads: [{ id: 't1', comments: [{ author: 'agent', body }] }] }));
     reply('one');
     await view.refresh();
     assert.strictEqual(drawn, 2);
@@ -2046,6 +2046,9 @@ test('the Reviews list is only drawn again when what it shows changed', async ()
     view.setActive(filePath);
     view.setActive(filePath);
     assert.strictEqual(drawn, 3);
+    const item = view.getTreeItem(view.entries[0]);
+    assert.strictEqual(item.description, 'active · 1 awaiting you');
+    assert.match(item.tooltip as string, /main ↔ working tree/);
   } finally {
     view.dispose();
     r.cleanup();
@@ -2057,7 +2060,7 @@ test("Changed Files is drawn again when only the steps in a file's tooltip chang
   try {
     r.write('a.ts', lines('one', 'two'));
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
-    agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'a', title: 'Old title', code: ['a.ts:2'] }] }));
+    agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'a', title: 'Old title', code: [{ file: 'a.ts', startLine: 2, endLine: 2, note: 'New return value' }] }] }));
     await until(() => !!review.coverage());
     const view = new FilesView();
     let drawn = 0;
@@ -2067,8 +2070,10 @@ test("Changed Files is drawn again when only the steps in a file's tooltip chang
     agentWrites(review, (data) => (data.walkthrough.steps[0].title = 'New title'));
     await until(() => steps(review.data)[0].title === 'New title');
     view.refresh();
-    const tooltip = (view.getTreeItem(view.getChildren()[0]).tooltip as { value: string }).value;
-    assert.deepStrictEqual([drawn, tooltip.includes('Step 1 · New title')], [2, true]);
+    const item = view.getTreeItem(view.getChildren()[0]);
+    assert.strictEqual(drawn, 2);
+    assert.strictEqual(item.description, '+1');
+    assert.match((item.tooltip as { value: string }).value, /Step 1 · New title, line 2: New return value/);
     review.dispose();
     await review.idle();
   } finally {

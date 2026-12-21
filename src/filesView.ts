@@ -170,19 +170,21 @@ export class FilesView implements vscode.TreeDataProvider<TreeNode<ChangedFile>>
     const file = node.file;
     const state = review.viewState(file);
     const open = review.data.threads.filter((t) => t.file === file.path && !t.resolved).length;
-    const stats = file.added === undefined ? 'binary' : `+${file.added} −${file.deleted}`;
+    const stats = file.added === undefined ? 'binary' : [file.added && `+${file.added}`, file.deleted && `−${file.deleted}`].filter(Boolean).join(' ');
     const item = new vscode.TreeItem(path.posix.basename(file.path));
     item.id = this.ids.get(node);
     item.resourceUri = vscode.Uri.from({ scheme: DECORATION_SCHEME, path: '/' + file.path, query: file.status });
     const inSteps = this.inSteps.get(file.path);
-    // Step numbers first and the agent's note last, so a narrow view cuts the note first
-    item.description = [inSteps?.steps.join(', '), inSteps?.label, inSteps?.moved, state === 'updated' ? 'changed since viewed' : '', stats, open ? `${open} open` : '', inSteps?.note]
+    // Keep the steps and their notes together in the tooltip.
+    item.description = [state === 'updated' ? 'changed since viewed' : '', stats, open ? `${open} open` : '', inSteps?.label, inSteps?.moved]
       .filter(Boolean)
       .join(' · ');
     const tooltip = [
       `${file.path} (${STATUS[file.status][0]}${file.status === 'R' ? ` from ${file.oldPath}` : ''})`,
       open ? `${open} open thread${open === 1 ? '' : 's'}` : '',
       state === 'updated' ? 'Changed since you marked it as viewed' : '',
+      inSteps?.label ?? '',
+      inSteps?.moved ?? '',
       ...(inSteps?.entries ?? []),
     ].filter(Boolean);
     if (inSteps?.entries.length) {

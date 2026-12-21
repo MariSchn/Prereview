@@ -41,9 +41,10 @@
     updated: ['awaitingYou', 'Changed since you viewed it. Mark as viewed'],
   };
   const saved = vscode.getState() || { resolvedOpen: false };
-  const wide = matchMedia('(min-width: 1100px)');
   // Everything below belongs to the review on show and is reset when another one is opened in the panel
   let reviewId;
+  let activeTab;
+  const scrollPositions = new Map();
   let seen = new Set();
   let parts = new Map();
   let primed = false;
@@ -61,10 +62,6 @@
   let openStep;
   // The step the tour was on at the last render, to open the one it moves to
   let tourStep;
-  // Whether every step was reviewed at the last render, to close the card once they are
-  let stepsDone = false;
-  // Whether the next toggle of the walkthrough card is the panel's own, not the reviewer's
-  let autoToggle = false;
   // The case followed through a step's picture, by `<step id>:flow` or `<step id>:sequence`
   const followed = new Map();
   // The rows of a step's table whose notes are open, by step id
@@ -85,7 +82,7 @@
         if (!entry.isIntersecting || entry.intersectionRect.height < 0.6 * Math.min(entry.boundingClientRect.height, window.innerHeight)) continue;
         const timer = setTimeout(() => {
           looking.delete(id);
-          if (document.visibilityState === 'visible') post({ type: 'seen', ids: [id] });
+          if (document.visibilityState === 'visible' && entry.target.checkVisibility()) post({ type: 'seen', ids: [id] });
         }, 1500);
         looking.set(id, timer);
       }
@@ -120,7 +117,6 @@
     if (event.target.closest?.('textarea, input')) return;
     post({ type: 'undo' });
   });
-  wide.addEventListener('change', () => state && render());
   vscode.postMessage({ type: 'ready' });
   setInterval(() => {
     for (const el of app.querySelectorAll('time[datetime]')) el.textContent = ago(el.getAttribute('datetime'));
@@ -133,6 +129,8 @@
   // Another review in the same panel: nothing typed, seen or scrolled carries over
   function reset(id) {
     reviewId = id;
+    activeTab = undefined;
+    scrollPositions.clear();
     seen = new Set();
     parts = new Map();
     primed = false;
@@ -143,8 +141,6 @@
     stepsFocus = null;
     openStep = undefined;
     tourStep = undefined;
-    stepsDone = false;
-    autoToggle = false;
     drafts.clear();
     followed.clear();
     notesOpen.clear();
@@ -172,6 +168,9 @@
 
   function observeUnread() {
     visibility.disconnect();
+    for (const timer of looking.values()) clearTimeout(timer);
+    looking.clear();
+    if (activeTab !== 'conversation') return;
     for (const card of app.querySelectorAll('.thread.unread')) visibility.observe(card);
   }
 
@@ -226,6 +225,7 @@
     copy: '<rect x="5.75" y="5.75" width="7.5" height="8" rx="1.25"/><path d="M10.25 5.75V3.5c0-.7-.55-1.25-1.25-1.25H4c-.7 0-1.25.55-1.25 1.25V10c0 .7.55 1.25 1.25 1.25h1.75"/>',
     diff: '<path d="M3.75 1.75h5l3.5 3.5v9h-8.5z"/><path d="M8 5.5v3.5M6.25 7.25h3.5M6.25 11.5h3.5"/>',
     finish: '<circle cx="8" cy="8" r="6.25"/><path d="m5.5 8.25 1.75 1.75 3.25-3.5"/>',
+    checks: '<path d="m1.5 4 1.5 1.5 3-3M8 4h6.5m-13 7 1.5 1.5 3-3M8 11h6.5"/>',
     check: '<path d="m3.25 8.5 3 3 6.5-7"/>',
     x: '<path d="m4.5 4.5 7 7M11.5 4.5l-7 7"/>',
     dash: '<path d="M4.5 8h7"/>',
@@ -235,6 +235,8 @@
     trash: '<path d="M2.75 4.25h10.5M6.25 4.25v-1.5h3.5v1.5M4.25 4.25l.6 9h6.3l.6-9"/>',
     outdated: '<circle cx="8" cy="8" r="6.25"/><path d="M8 4.75V8l2.25 1.5"/>',
     terminal: '<path d="M1.75 2.75h12.5v10.5H1.75z"/><path d="m4.5 6 2 2-2 2M8.25 10.25h3.25"/>',
+    more: '<circle class="f" cx="3" cy="8" r="1.25"/><circle class="f" cx="8" cy="8" r="1.25"/><circle class="f" cx="13" cy="8" r="1.25"/>',
+    steps: '<circle cx="3" cy="3" r="1"/><circle cx="3" cy="8" r="1"/><circle cx="3" cy="13" r="1"/><path d="M7 3h7M7 8h7M7 13h7"/>',
     chevron: '<path d="m6 3.75 4.25 4.25L6 12.25"/>',
     bold: '<path d="M4.75 2.75h3.75a2.6 2.6 0 0 1 0 5.25H4.75zM4.75 8h4.5a2.6 2.6 0 0 1 0 5.25h-4.5z"/>',
     italic: '<path d="M6.75 2.75h5M4.25 13.25h5M9.5 2.75 6.5 13.25"/>',
@@ -320,17 +322,6 @@
 
   function keys(...names) {
     return names.map((name) => h('kbd', {}, name));
-  }
-
-  function diffBlocks(added, deleted) {
-    const total = added + deleted;
-    const green = total ? Math.round((added / total) * 5) : 0;
-    const red = total ? 5 - green : 0;
-    return h(
-      'span',
-      { class: 'blocks', 'aria-hidden': 'true' },
-      Array.from({ length: 5 }, (_, i) => h('span', { class: i < green ? 'block added' : i < green + red ? 'block deleted' : 'block' })),
-    );
   }
 
   function command(name) {
@@ -439,7 +430,6 @@
     });
   }
 
-
   // Reuses a part of the page while the data it shows is unchanged, so its scroll position, focus, selection
   // and open <details> survive updates
   function part(key, data, build) {
@@ -478,23 +468,24 @@
     const animate = primed && !reduceMotion();
     used = new Set();
 
-    const content = place(part('content', 0, () => h('div', { class: 'content' })), [
-      fileProblem(),
-      changesProblem(),
-      description(),
-      walkthrough(),
-      ...groups(),
-      state.files.length || state.checks.rows.length || state.plan ? composer() : null,
-    ]);
-    const layout = part('layout', wide.matches, () => h('div', { class: 'layout' }));
-    if (wide.matches) {
-      // The rail comes first, so the keyboard reaches the status and files before the threads
-      const rail = place(part('rail', 0, () => h('aside', { class: 'rail', 'aria-label': 'Status and files' })), [statusCard(), checksCard(), filesCard()]);
-      place(layout, [rail.childNodes.length ? rail : null, content]);
-    } else {
-      place(layout, [statusCard(), checksCard(), content, filesCard()]);
+    const checks = checksCard();
+    const walkthrough = walkthroughCard(checks);
+    const files = filesCard();
+    const canComment = state.files.length || state.checks.rows.length || state.plan;
+    const panels = [
+      panel('conversation', [description(), ...groups(), canComment ? composer() : null]),
+      walkthrough && panel('walkthrough', [walkthrough]),
+      files && panel('files', [files]),
+      checks && panel('checks', [checks]),
+    ].filter(Boolean);
+    if (!activeTab) {
+      if (state.plan?.phase === 'draft' && state.walkthrough.state === 'steps') activeTab = 'walkthrough';
+      else if (files && !state.plan && !state.description && !state.threads.length) activeTab = state.walkthrough.state === 'steps' ? 'walkthrough' : 'files';
     }
-    place(app, [topbar(), header(), layout]);
+    if (!panels.some((p) => p.id === activeTab)) activeTab = 'conversation';
+    const nav = panels.length > 1 ? tabs(panels) : null;
+    place(app, [topbar(), header(), fileProblem(), changesProblem(), sinceReview(), nav, ...panels]);
+    showPanel();
     for (const key of parts.keys()) if (!used.has(key)) parts.delete(key);
     primed = true;
     titleObserver.disconnect();
@@ -544,12 +535,58 @@
     }
   }
 
+  // Keep the panels mounted so switching tabs preserves drafts, selections and expanded steps.
+  function panel(id, children) {
+    return place(part(`panel:${id}`, 0, () => h('div', { id, class: 'panel' })), children);
+  }
+
+  function showPanel() {
+    const tabs = app.querySelectorAll('.tabs > button');
+    for (const tab of tabs) {
+      const selected = tab.getAttribute('aria-controls') === activeTab;
+      tab.tabIndex = selected ? 0 : -1;
+      tab.setAttribute('aria-selected', String(selected));
+    }
+    for (const p of app.querySelectorAll('.panel')) {
+      p.hidden = p.id !== activeTab;
+      if (tabs.length) {
+        p.setAttribute('role', 'tabpanel');
+        p.setAttribute('aria-labelledby', `tab-${p.id}`);
+      } else {
+        p.removeAttribute('role');
+        p.removeAttribute('aria-labelledby');
+      }
+    }
+  }
+
+  function selectTab(id) {
+    if (activeTab === id) return;
+    scrollPositions.set(activeTab, window.scrollY);
+    activeTab = id;
+    showPanel();
+    updateStepStops();
+    observeUnread();
+    window.scrollTo(0, scrollPositions.get(id) ?? 0);
+    document.getElementById(`tab-${id}`).focus({ preventScroll: true });
+  }
+
+  function moveInTabs(event) {
+    const tabs = [...event.currentTarget.children];
+    const at = tabs.indexOf(event.target);
+    const next = { ArrowRight: (at + 1) % tabs.length, ArrowLeft: (at + tabs.length - 1) % tabs.length, Home: 0, End: tabs.length - 1 }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    selectTab(tabs[next].getAttribute('aria-controls'));
+  }
+
   function header() {
     const s = state;
     // Lines in files not marked as viewed, counting a file changed since then in full
     const unviewed = s.files.filter((f) => f.viewed !== 'viewed');
     const left = unviewed.reduce((n, f) => n + (f.added ?? 0) + (f.deleted ?? 0), 0);
-    const data = [s.title, s.titleFromAgent, s.base, s.target, s.worktree, s.files.length, s.added, s.deleted, left, unviewed.length, !!s.changesError, s.threads.length, !!s.plan];
+    const [tone, title, text, waiting] = status();
+    const ready = tone === 'idle' && s.files.length && s.plan?.phase !== 'draft';
+    const data = [tone, title, text, waiting, s.title, s.titleFromAgent, s.base, s.target, s.worktree, s.files.length, s.added, s.deleted, left, unviewed.length, !!s.changesError, s.threads.length, s.plan?.phase];
     return part('header', data, () =>
       h(
         'header',
@@ -561,14 +598,32 @@
           h(
             'div',
             { class: 'actions' },
-            s.files.length ? button('Open all changes', 'secondary', command('openAllChanges'), 'diff') : null,
-            h('span', { class: 'handoff' }, copyButton('primary', 'copy:header'), terminalButton()),
-            button('Finish review', 'ghost danger', command('finishReview'), 'finish'),
+            s.files.length
+              ? h(
+                  'button',
+                  { type: 'button', class: ready ? 'primary' : 'secondary', 'data-key': 'open-changes', title: 'Open all changes', 'aria-label': 'Open all changes', onclick: command('openAllChanges') },
+                  icon('diff'),
+                  h('span', {}, 'Open all changes'),
+                )
+              : null,
+            copyButton(ready || !s.threads.length ? 'secondary' : 'primary', 'copy:header'),
+            moreActions(),
           ),
         ),
         h(
           'div',
           { class: 'meta' },
+          waiting
+            ? h(
+                'button',
+                { class: 'plain topbar-status awaitingYou', type: 'button', title: 'Go to thread', 'data-key': 'go-to-thread', onclick: () => jumpTo(nextWaiting(waiting)) },
+                statusIcon(tone),
+                text,
+                icon('forward'),
+              )
+            : s.files.length || s.threads.length || s.plan
+              ? h('span', { class: `topbar-status ${tone}`, title: text }, statusIcon(tone), title)
+              : null,
           s.titleFromAgent
             ? h(
                 'span',
@@ -581,13 +636,11 @@
           s.worktree ? h('span', { class: 'meta-item', title: `Checked out in ${s.worktree}` }, icon('worktree'), 'In worktree') : null,
           s.files.length
             ? [
-                h('span', { class: 'meta-item' }, icon('file'), plural(s.files.length, 'file')),
                 h(
                   'span',
                   { class: 'meta-item diffstat', title: `${s.added} added, ${s.deleted} deleted` },
                   h('span', { class: 'added' }, `+${s.added}`),
                   h('span', { class: 'deleted' }, `−${s.deleted}`),
-                  diffBlocks(s.added, s.deleted),
                 ),
                 h(
                   'span',
@@ -608,8 +661,8 @@
   const COPY = {
     copyPrompt: ['Copy prompt for agent', 'Copies the review file path with an instruction to address it'],
     copyReviewAgentPrompt: ['Copy prompt for review agent', 'Copies the review file path with an instruction to review the changes'],
-    copyWalkthroughPrompt: ['Copy prompt', 'Copies the review file path with an instruction to write a walkthrough'],
-    copyPlanPrompt: ['Copy prompt', 'Copies the review file path with an instruction to plan the change in it, to paste with the task'],
+    copyWalkthroughPrompt: ['Copy walkthrough prompt', 'Copies the review file path with an instruction to write a walkthrough'],
+    copyPlanPrompt: ['Copy plan prompt', 'Copies the review file path with an instruction to plan the change in it, to paste with the task'],
   };
 
   // Copies what to tell an agent: the review file's path, with an instruction to address it, to review the changes, to
@@ -638,11 +691,6 @@
     return el;
   }
 
-  function terminalButton(reviewAgent = false) {
-    const label = reviewAgent ? 'Send to review agent terminal' : 'Send to agent terminal';
-    return iconButton('terminal', label, () => post({ type: reviewAgent ? 'sendToReviewAgentTerminal' : 'sendToTerminal' }), 'terminal-button');
-  }
-
   function status() {
     const { counts, threads } = state;
     if (counts.awaitingYou) {
@@ -650,12 +698,12 @@
         .filter((t) => t.status === 'awaitingYou')
         .sort((a, b) => Number(b.unread > 0) - Number(a.unread > 0))
         .map((t) => t.id);
-      const text = `${plural(counts.awaitingYou, 'thread')} ${counts.awaitingYou === 1 ? 'needs' : 'need'} your reply.`;
+      const text = `${plural(counts.awaitingYou, 'thread')} ${counts.awaitingYou === 1 ? 'needs' : 'need'} your reply`;
       return ['awaitingYou', 'Your turn', text, waiting];
     }
     if (counts.awaitingAgent) return ['awaitingAgent', "Agent's turn", 'Copy the prompt, or send it to the terminal your agent runs in.'];
     if (state.plan?.phase === 'draft' && state.walkthrough.state === 'steps') {
-      return ['idle', 'Plan ready for review', 'Comment on its steps, or approve it so the agent builds it.', null, 'approve'];
+      return ['idle', 'Plan ready for review', 'Comment on its steps, or approve it so the agent builds it.'];
     }
     if (counts.resolved) return ['resolved', 'All threads resolved', 'Finish the review once you are happy with the changes.'];
     if (!state.files.length && !state.threads.length) {
@@ -664,17 +712,17 @@
     return ['idle', 'Ready for review', 'Open the changes and comment on any line.'];
   }
 
-  function statusAction(tone, waiting, action) {
-    if (waiting) return button('Go to thread', 'secondary', () => jumpTo(nextWaiting(waiting)), null, 'go-to-thread');
-    if (action === 'approve') return button('Approve plan', 'primary', approvePlan, 'check', 'approve-plan:status');
-    if (tone === 'awaitingAgent') return h('span', { class: 'handoff' }, copyButton('secondary', 'copy:status'), terminalButton());
-    if (tone === 'resolved' && state.threads.length) return button('Finish review', 'secondary', command('finishReview'), 'finish');
-    if (!state.files.length) return button('Refresh', 'secondary', command('refresh'), 'refresh', 'refresh');
-    const w = state.walkthrough;
-    if (w.state === 'steps' && w.tour.next) {
-      return button(w.tour.started ? 'Continue walkthrough' : 'Start walkthrough', 'secondary', () => post({ type: 'continueWalkthrough' }), 'forward', 'walkthrough-status');
-    }
-    return button('Open all changes', 'secondary', command('openAllChanges'), 'diff');
+  function moreActions() {
+    const trigger = iconButton('more', 'More review actions', null, 'more', 'more-actions');
+    trigger.setAttribute('popovertarget', 'review-actions');
+    const menu = h(
+      'div',
+      { id: 'review-actions', popover: 'auto', class: 'more-actions', onclick: () => menu.hidePopover() },
+      button('Send to agent terminal', 'ghost', () => post({ type: 'sendToTerminal' }), 'terminal'),
+      !state.files.length ? button('Refresh', 'ghost', command('refresh'), 'refresh') : null,
+      button('Finish review', 'ghost danger', command('finishReview'), 'finish'),
+    );
+    return [trigger, menu];
   }
 
   function statusIcon(tone) {
@@ -698,53 +746,76 @@
     );
   }
 
-  function statusCard() {
-    if (!state.files.length && !state.threads.length && !state.plan) return null;
-    const { counts, threads, files } = state;
-    const [tone, title, text, waiting, action] = status();
-    const viewed = files.filter((f) => f.viewed === 'viewed').length;
-    const updated = files.filter((f) => f.viewed === 'updated').length;
+  function tabs(panels) {
+    const { counts, threads, files, walkthrough, checks, plan } = state;
+    const nav = part('tabs', 0, () => h('div', { class: 'tabs', role: 'tablist', 'aria-label': 'Review', onkeydown: moveInTabs }));
+    const tab = (id, name, glyph, summary, segments) =>
+      part(`tab:${id}`, [name, glyph, summary, segments], () =>
+        h(
+          'button',
+          {
+            id: `tab-${id}`,
+            class: 'plain tab',
+            type: 'button',
+            role: 'tab',
+            'aria-controls': id,
+            'data-key': `tab:${id}`,
+            title: `${name} · ${summary}`,
+            onclick: () => selectTab(id),
+          },
+          h('span', { class: 'tab-label' }, icon(glyph), name),
+          h('span', { class: 'tab-summary' }, segments ? meter(segments) : null, h('span', {}, summary)),
+        ),
+      );
+    const items = panels.map(({ id }) => {
+      if (id === 'conversation') {
+        return tab(id, 'Conversation', 'comment', threads.length ? `${counts.resolved} of ${threads.length} resolved` : 'No threads', [
+          [counts.resolved, 'resolved', 'Resolved'],
+          [counts.awaitingAgent, 'awaitingAgent', 'Awaiting agent'],
+          [counts.awaitingYou, 'awaitingYou', 'Awaiting you'],
+        ]);
+      }
+      if (id === 'files') {
+        const viewed = files.filter((f) => f.viewed === 'viewed').length;
+        const updated = files.filter((f) => f.viewed === 'updated').length;
+        return tab(id, 'Files', 'file', `${viewed} of ${files.length} viewed`, [
+          [viewed, 'resolved', 'Viewed'],
+          [updated, 'awaitingYou', 'Changed since viewed'],
+          [files.length - viewed - updated, 'rest', 'Not viewed'],
+        ]);
+      }
+      if (id === 'checks') {
+        const problem = checks.runError || checks.error || checks.unreadable || checks.rows.some((r) => r.tone === 'failing');
+        const summary = checks.running ? `Running · ${checks.summary}` : checks.summary;
+        return tab(id, 'Checks', problem ? 'x' : checks.running ? 'refresh' : 'checks', summary);
+      }
+      const label = plan ? 'Plan' : 'Walkthrough';
+      if (walkthrough.state !== 'steps') {
+        if (walkthrough.state === 'unreadable') return tab(id, label, 'x', 'Unreadable');
+        if (walkthrough.state === 'unsafeNames' || state.fileError) return tab(id, label, 'steps', 'Unavailable');
+        return tab(id, label, 'steps', plan || walkthrough.asked ? 'Requested' : 'Ask the agent');
+      }
+      const { reviewed, total } = walkthrough.progress;
+      const steps = plural(walkthrough.steps.length, 'step');
+      if (plan?.phase === 'draft') return tab(id, label, 'steps', `Draft · ${steps}`);
+      if (!total) return tab(id, label, 'steps', steps);
+      return tab(id, label, 'steps', `${reviewed} of ${total} reviewed`, [
+        [reviewed, 'resolved', 'Reviewed'],
+        [total - reviewed, 'rest', 'Not reviewed'],
+      ]);
+    });
+    return place(nav, items);
+  }
+
+  function sinceReview() {
+    const updated = state.files.filter((f) => f.viewed === 'updated').length;
     const sinceHandoff = state.handoff?.changed ?? 0;
     const stepsChanged = state.handoff?.steps ?? 0;
-    const progress = state.walkthrough.state === 'steps' && state.walkthrough.progress.total ? state.walkthrough.progress : null;
-    const data = [tone, title, text, waiting, action, counts, threads.length, files.length, viewed, updated, sinceHandoff, stepsChanged, progress, state.walkthrough.tour];
-    return part('status', data, () =>
+    if (!updated && !sinceHandoff) return null;
+    return part('since', [updated, sinceHandoff, stepsChanged], () =>
       h(
-        'section',
-        { class: `card status-card ${tone}`, 'aria-label': 'Review status' },
-        h(
-          'div',
-          { class: 'status-main' },
-          h('span', { class: 'status-icon' }, statusIcon(tone)),
-          h('div', { class: 'status-text' }, h('strong', {}, title), h('span', { class: 'muted' }, text)),
-        ),
-        h('div', { class: 'status-action' }, statusAction(tone, waiting, action)),
-        threads.length || files.length
-          ? h(
-              'div',
-              { class: 'meters' },
-              threads.length
-                ? meter('Threads', `${counts.resolved} of ${threads.length} resolved`, [
-                    [counts.resolved, 'resolved', 'Resolved'],
-                    [counts.awaitingAgent, 'awaitingAgent', 'Awaiting agent'],
-                    [counts.awaitingYou, 'awaitingYou', 'Awaiting you'],
-                  ])
-                : null,
-              progress
-                ? meter('Steps', `${progress.reviewed} of ${progress.total}`, [
-                    [progress.reviewed, 'resolved', 'Reviewed'],
-                    [progress.total - progress.reviewed, 'rest', 'Not reviewed'],
-                  ])
-                : null,
-              files.length
-                ? meter('Files viewed', `${viewed} of ${files.length}`, [
-                    [viewed, 'resolved', 'Viewed'],
-                    [updated, 'awaitingYou', 'Changed since viewed'],
-                    [files.length - viewed - updated, 'rest', 'Not viewed'],
-                  ])
-                : null,
-            )
-          : null,
+        'div',
+        { class: 'since' },
         updated
           ? h(
               'button',
@@ -876,30 +947,21 @@
   }
 
   function showChecks() {
-    const card = app.querySelector('.checks-card');
-    if (!card) return;
-    card.scrollIntoView({ behavior: reduceMotion() ? 'auto' : 'smooth', block: 'nearest' });
-    card.classList.remove('flash');
-    void card.offsetWidth;
-    card.classList.add('flash');
+    selectTab('checks');
+    window.scrollTo(0, 0);
   }
 
-  function meter(label, value, segments) {
+  function meter(segments) {
     return h(
-      'div',
-      { class: 'meter' },
-      h('div', { class: 'meter-label' }, h('span', {}, label), h('span', { class: 'meter-value' }, value)),
-      h(
-        'div',
-        { class: 'bar', role: 'img', 'aria-label': `${label}: ${value}` },
-        segments
-          .filter(([n]) => n)
-          .map(([n, cls, title]) => {
-            const seg = h('span', { class: `seg ${cls}`, title: `${title}: ${n}` });
-            seg.style.flexGrow = n;
-            return seg;
-          }),
-      ),
+      'span',
+      { class: 'bar', 'aria-hidden': 'true' },
+      segments
+        .filter(([n]) => n)
+        .map(([n, cls, title]) => {
+          const seg = h('span', { class: `seg ${cls}`, title: `${title}: ${n}` });
+          seg.style.flexGrow = n;
+          return seg;
+        }),
     );
   }
 
@@ -912,6 +974,7 @@
   function jumpTo(id) {
     const card = app.querySelector(`.thread[data-id="${CSS.escape(id)}"]`);
     if (!card) return;
+    selectTab('conversation');
     const group = card.closest('details.group');
     if (group) group.open = true;
     card.scrollIntoView({ behavior: reduceMotion() ? 'auto' : 'smooth', block: 'center' });
@@ -923,35 +986,20 @@
 
   function filesCard() {
     if (!state.files.length) return null;
-    const updated = state.files.some((f) => f.viewed === 'updated');
-    const card = part('files', 0, () => {
-      const list = h('ul', { class: 'file-list', 'aria-label': 'Changed files' });
+    const list = part('files', 0, () => {
+      const list = h('ul', { class: 'card file-list', 'aria-label': 'Changed files' });
       list.addEventListener('keydown', moveInFiles);
       list.addEventListener('focusin', (event) => {
         filesFocus = event.target.dataset.key ?? filesFocus;
         updateFileStops();
       });
-      return h('section', { class: 'card files-card', 'aria-label': 'Files' }, h('div'), list);
+      return list;
     });
-    const head = part('files-head', [state.files.length, updated], () =>
-      h(
-        'div',
-        { class: 'card-head' },
-        h('strong', {}, 'Files'),
-        h('span', { class: 'count' }, state.files.length),
-        h('span', { class: 'spacer' }),
-        updated ? iconButton('history', 'Open all changes since viewed', command('openAllSinceViewed')) : null,
-        iconButton('diff', 'Open all changes', command('openAllChanges')),
-      ),
-    );
-    const list = card.lastChild;
-    list.classList.toggle('has-updated', updated);
-    place(card, [head, list]);
-    place(
+    list.classList.toggle('has-updated', state.files.some((f) => f.viewed === 'updated'));
+    return place(
       list,
       state.files.map((f) => part(`file:${f.path}`, f, () => fileRow(f))),
     );
-    return card;
   }
 
   // The file list is one Tab stop: up and down move between files, left and right between a file's controls
@@ -985,6 +1033,7 @@
   function fileRow(f) {
     const [iconName, title] = VIEWED[f.viewed];
     const slash = f.path.lastIndexOf('/');
+    const steps = f.steps?.length ? `Step${f.steps.length === 1 ? '' : 's'} ${f.steps.join(', ')}` : '';
     const label = `Viewed: ${f.path}${f.viewed === 'updated' ? ', changed since you viewed it' : ''}`;
     return h(
       'li',
@@ -1015,9 +1064,9 @@
         h(
           'span',
           { class: 'file-path' },
+          slash >= 0 ? h('span', { class: 'file-dir' }, f.path.slice(0, slash + 1)) : null,
           h('span', { class: `file-name ${f.status}` }, f.path.slice(slash + 1)),
-          slash >= 0 ? h('span', { class: 'file-dir' }, f.path.slice(0, slash)) : null,
-          f.steps?.length ? h('span', { class: 'file-steps', title: `In step${f.steps.length === 1 ? '' : 's'} ${f.steps.join(', ')} of the walkthrough` }, f.steps.join(', ')) : null,
+          steps ? h('span', { class: 'file-steps', title: steps }, steps) : null,
         ),
         h('span', { class: 'file-threads', title: f.open ? plural(f.open, 'open thread') : undefined }, f.open ? [icon('comment'), f.open] : null),
         h('span', { class: 'added' }, f.added ? `+${f.added}` : ''),
@@ -1063,58 +1112,52 @@
   }
 
   function description() {
-    if (!state.description && !state.files.length && !state.threads.length) return null;
-    return part('description', [state.description ?? '', state.files.length], () =>
-      h(
-        'section',
-        { class: state.description ? 'card description' : 'card description pending', 'aria-label': 'Description' },
-        h(
-          'div',
-          { class: 'card-head' },
-          avatar(false, true),
-          h('span', { class: 'author' }, 'Agent'),
-          h('span', { class: 'muted' }, state.description ? 'wrote a description' : 'adds a title and description when it picks up the review'),
-        ),
-        state.description ? linkify(h('div', { class: 'card-body markdown', html: state.description })) : null,
+    if (!state.description) return null;
+    const section = part('description', 0, () => h('details', { class: 'description', open: true }));
+    return place(section, [
+      part('description-head', 0, () =>
+        h('summary', { 'data-key': 'description' }, avatar(false, true), h('strong', {}, 'Agent summary'), icon('chevron', 'toggle')),
       ),
-    );
+      part('description-body', [state.description, state.files.length], () => linkify(h('div', { class: 'markdown', html: state.description }))),
+    ]);
   }
 
-  function walkthrough() {
+  function walkthroughCard(checks) {
     const w = state.walkthrough;
     if (w.state === 'unreadable') {
       return part('walkthrough-row', w.state, () =>
         h(
           'div',
-          { class: 'walkthrough-row', 'data-flip': 'walkthrough' },
+          { class: 'empty-state', 'data-flip': 'walkthrough' },
           h('span', { class: 'muted' }, "The walkthrough in the review file can't be read."),
           button('Open review file', 'ghost', () => post({ type: 'openReviewFile' }), 'file'),
         ),
       );
     }
     if (w.state !== 'steps') {
-      // Without changes, the empty state offers the plan prompt, and the row says once the agent was asked for a plan
+      // Without changes, the empty state offers the plan prompt.
       if (!state.files.length && !state.plan) return null;
       const text =
         w.state === 'unsafeNames'
           ? "No walkthrough. Prereview doesn't offer the prompt for branch names with characters a shell treats specially."
           : state.plan
-            ? 'Asked the agent for a plan.'
+            ? 'The steps will appear here when the agent writes the plan.'
             : w.asked
-              ? 'Asked the agent for a walkthrough.'
-              : 'No walkthrough. For a large change, the agent that made it can write one.';
+              ? 'The steps will appear here when the agent writes the walkthrough.'
+              : 'Ask the agent to explain the change step by step, with links to the code.';
       // While the file can't be read, the prompt couldn't add the skeleton, so it isn't offered
       const offer = w.state === 'none' && !state.fileError && !state.plan;
       return part('walkthrough-row', [w.state, w.asked, offer, !!state.plan], () =>
         h(
           'div',
-          { class: 'walkthrough-row', 'data-flip': 'walkthrough' },
+          { class: 'empty-state', 'data-flip': 'walkthrough' },
+          h('strong', {}, state.plan ? 'Waiting for a plan' : w.asked ? 'Walkthrough requested' : 'No walkthrough yet'),
           h('span', { class: 'muted' }, text),
           offer
             ? h(
                 'span',
                 { class: 'handoff' },
-                copyButton('ghost', 'copy:walkthrough', 'copyWalkthroughPrompt'),
+                copyButton('primary', 'copy:walkthrough', 'copyWalkthroughPrompt'),
                 iconButton('terminal', 'Send to agent terminal', command('sendWalkthroughPromptToTerminal'), 'terminal-button'),
               )
             : null,
@@ -1127,43 +1170,25 @@
     // The step the reviewer opened, or the first one not reviewed
     const current = w.steps.find((s) => s.counted && s.state !== 'reviewed') ?? w.steps[0];
     const open = openStep === null || w.steps.some((s) => s.id === openStep) ? openStep : current?.id;
-    const card = part('walkthrough', 0, () =>
-      h('details', {
-        class: 'card walkthrough',
-        'aria-label': 'Walkthrough',
-        'data-flip': 'walkthrough',
-        open: saved.walkthroughOpen !== false,
-        ontoggle: (event) => {
-          if (autoToggle) {
-            autoToggle = false;
-            return;
-          }
-          saved.walkthroughOpen = event.target.open;
-          vscode.setState(saved);
-        },
-      }),
-    );
-    // Closed once every step is reviewed, so a long walkthrough doesn't bury the threads, and back as the reviewer left it
-    // once one isn't
-    const done = w.progress.total > 0 && w.progress.reviewed === w.progress.total;
-    const shown = !done && saved.walkthroughOpen !== false;
-    if (done !== stepsDone && card.open !== shown) {
-      autoToggle = true;
-      card.open = shown;
-    }
-    stepsDone = done;
+    const card = part('walkthrough', 0, () => h('section', { class: 'card walkthrough', 'aria-label': 'Walkthrough', 'data-flip': 'walkthrough' }));
     const plan = state.plan;
-    const head = part('walkthrough-head', [w.steps.length, w.progress, plan?.phase], () =>
+    const head = part('walkthrough-head', [w.steps.length, w.budget, plan?.phase, w.tour.next, w.tour.started], () =>
       h(
-        'summary',
-        { class: 'card-head', 'data-key': 'walkthrough' },
+        'div',
+        { class: 'card-head' },
         avatar(false, true),
-        h('span', { class: 'author' }, 'Agent'),
-        h('span', { class: 'muted' }, `wrote a ${plan ? 'plan' : 'walkthrough'} · ${plural(w.steps.length, 'step')}`),
+        h('strong', {}, plural(w.steps.length, 'step')),
+        w.budget ? h('span', { class: 'budget' }, icon('prereview', 'mark'), w.budget) : null,
         plan ? h('span', { class: `pill plan-phase ${plan.phase}` }, plan.phase === 'draft' ? 'Draft' : 'Approved') : null,
         h('span', { class: 'spacer' }),
-        w.progress.total ? h('span', { class: 'muted' }, `${w.progress.reviewed} of ${w.progress.total} reviewed`) : null,
-        icon('chevron', 'toggle'),
+        w.tour.next
+          ? h(
+              'button',
+              { class: 'primary', type: 'button', 'data-key': 'continue-walkthrough', title: `Next: ${w.tour.next}`, onclick: () => post({ type: 'continueWalkthrough' }) },
+              icon('forward'),
+              w.tour.started ? 'Continue walkthrough' : 'Start walkthrough',
+            )
+          : null,
       ),
     );
     // Where the plan stands, and approving it or taking the approval back
@@ -1174,7 +1199,7 @@
             { class: 'walkthrough-section plan-row' },
             plan.phase === 'draft'
               ? [
-                  h('span', { class: 'muted' }, 'A draft. Comment on its steps, or approve it so the agent builds it.'),
+                  h('span', { class: 'muted' }, 'Comment on the steps or approve the plan so the agent builds it.'),
                   button('Approve plan', 'primary', approvePlan, 'check', 'approve-plan'),
                 ]
               : [
@@ -1187,18 +1212,6 @@
         )
       : null;
     const attention = w.steps.filter((s) => s.attention);
-    const resume = w.tour.next
-      ? part('walkthrough-continue', [w.tour.next, w.tour.started, w.tour.notesOff], () =>
-          h(
-            'div',
-            { class: 'walkthrough-section continue' },
-            button(`${w.tour.started ? 'Continue' : 'Start'}: ${w.tour.next}`, 'primary', () => post({ type: 'continueWalkthrough' }), 'forward', 'continue-walkthrough'),
-            w.tour.notesOff
-              ? h('span', { class: 'muted' }, icon('prereview', 'mark'), "Comments are turned off (comments.visible), so the agent's notes don't show in diffs.")
-              : null,
-          ),
-        )
-      : null;
     const list = place(
       part('walkthrough-steps', 0, () => {
         const ol = h('ol', { class: 'steps', 'aria-label': 'Steps' });
@@ -1250,9 +1263,15 @@
       head,
       planRow,
       planFacts,
-      resume,
-      w.budget ? part('walkthrough-budget', w.budget, () => h('div', { class: 'walkthrough-section budget' }, icon('prereview', 'mark'), h('span', {}, w.budget))) : null,
-      w.map?.length ? part('change-map', [w.map, w.tests, mapMode, open, w.steps.map((s) => [s.id, s.number, s.state])], () => changeMap(w, open)) : null,
+      w.tour.next && w.tour.notesOff
+        ? part('walkthrough-notes-off', 0, () => h('div', { class: 'walkthrough-section muted' }, "Comments are turned off (comments.visible), so the agent's notes don't show in diffs."))
+        : null,
+      w.map?.length
+        ? place(
+            part('map-section', 0, () => h('details', { class: 'walkthrough-section map-section' })),
+            part('change-map', [w.map, w.tests, mapMode, open, w.steps.map((s) => [s.id, s.number, s.state])], () => changeMap(w, open)),
+          )
+        : null,
       w.unreadable ? part('walkthrough-unreadable', w.unreadable, () => unreadableRow(`${plural(w.unreadable, 'step')} in the walkthrough can't be read.`)) : null,
       attention.length
         ? part('look-closely', [attention, state.files.length], () =>
@@ -1311,7 +1330,7 @@
         : null,
       w.callers?.list.length ? part('callers', [w.callers, w.steps.map((s) => [s.id, s.number])], () => callersView(w)) : null,
       w.untested?.length ? part('untested', [w.untested, w.tests, w.steps.map((s) => [s.id, s.number])], () => untestedView(w)) : null,
-      part('verification', state.checks.summary, () =>
+      checks && part('verification', state.checks.summary, () =>
         h(
           'button',
           { class: 'plain walkthrough-section verification', type: 'button', title: 'Show the checks', onclick: showChecks },
@@ -1405,9 +1424,9 @@
           : null,
         s.open ? h('span', { class: 'step-open', title: plural(s.open, 'open thread') }, icon('comment'), s.open) : null,
       ),
-      s.checked ? mechanicalChecks(s.checked) : null,
-      s.same ? sameEdit(s.same) : null,
-      s.moved ? movedChanges(s.moved) : null,
+      expanded && s.checked ? mechanicalChecks(s.checked) : null,
+      expanded && s.same ? sameEdit(s.same) : null,
+      expanded && s.moved ? movedChanges(s.moved) : null,
       expanded
         ? h(
             'div',
@@ -1591,19 +1610,18 @@
         },
         text,
       );
-    return h(
-      'div',
-      { class: 'walkthrough-section' },
+    return [
       h(
-        'div',
-        { class: 'change-map-head' },
-        h('span', { class: 'section-label' }, 'Every change'),
+        'summary',
+        { class: 'change-map-head', 'data-key': 'change-map' },
+        icon('chevron', 'toggle'),
+        h('strong', {}, 'Every change'),
         h('span', { class: 'muted' }, summary),
-        w.tests ? h('div', { class: 'map-modes', role: 'group', 'aria-label': 'Show on the map' }, mode('steps', 'Steps'), mode('tests', 'Tests')) : null,
       ),
+      w.tests ? h('div', { class: 'map-modes', role: 'group', 'aria-label': 'Show on the map' }, mode('steps', 'Steps'), mode('tests', 'Tests')) : null,
       cells,
       h('div', { class: 'change-map-legend muted' }, icon('prereview', 'mark'), legend),
-    );
+    ];
   }
 
   // What the tests ran of the changed lines they measure, by the checks that measured it
@@ -2205,11 +2223,10 @@
     return h('div', { class: 'walkthrough-section unreadable' }, h('span', { class: 'muted' }, text), button('Open review file', 'ghost', () => post({ type: 'openReviewFile' })));
   }
 
-  // Opens a step in the walkthrough card and scrolls to it, as from a thread about it
+  // Opens a step in the walkthrough and scrolls to it, as from a thread about it
   function showStep(id) {
     openStep = id;
-    const card = app.querySelector('details.walkthrough');
-    if (card) card.open = true;
+    selectTab('walkthrough');
     render();
     const row = app.querySelector(`.step[data-step="${CSS.escape(id)}"]`);
     if (!row) return;
@@ -2230,7 +2247,14 @@
         emptyArt(),
         h('strong', {}, 'No comments yet'),
         h('span', { class: 'muted' }, draft ? 'Comment on lines in the diff, on a step of the plan, or leave a general comment below.' : 'Comment on lines in the diff, leave a general comment below, or have an agent review the changes first.'),
-        draft ? null : h('div', { class: 'empty-actions' }, h('span', { class: 'handoff' }, copyButton('secondary', 'copy:review-agent', 'copyReviewAgentPrompt'), terminalButton(true))),
+        draft
+          ? null
+          : h(
+              'span',
+              { class: 'handoff' },
+              copyButton('secondary', 'copy:review-agent', 'copyReviewAgentPrompt'),
+              iconButton('terminal', 'Send to review agent terminal', () => post({ type: 'sendToReviewAgentTerminal' }), 'terminal-button'),
+            ),
       ),
     );
   }
@@ -2602,6 +2626,7 @@
   function addToComposer(text, at) {
     const area = app.querySelector('textarea[data-key="new"]');
     if (!area) return;
+    selectTab('conversation');
     const typed = area.value.trim();
     area.value = !typed ? text : at === 'start' ? `${text}\n\n${area.value}` : `${area.value.trimEnd()}\n\n${text}`;
     area.dispatchEvent(new Event('input'));

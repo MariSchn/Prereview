@@ -602,7 +602,7 @@
         {
           "command": "prereview.sendToTerminal",
           "when": "view == prereview.files && prereview.active",
-          "group": "navigation@5"
+          "group": "2_reviewAgent@0"
         },
         {
           "command": "prereview.openSinceHandoff",
@@ -612,12 +612,12 @@
         {
           "command": "prereview.hideViewedFiles",
           "when": "view == prereview.files && prereview.active && !prereview.hidingViewed",
-          "group": "navigation@6"
+          "group": "3_view@2"
         },
         {
           "command": "prereview.showViewedFiles",
           "when": "view == prereview.files && prereview.active && prereview.hidingViewed",
-          "group": "navigation@6"
+          "group": "3_view@2"
         },
         {
           "command": "prereview.groupByStep",

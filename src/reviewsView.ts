@@ -218,7 +218,7 @@ export class ReviewsView implements vscode.TreeDataProvider<Item>, vscode.Dispos
     const active = entry.filePath === this.active;
     const tree = new vscode.TreeItem(entry.data.title || pair);
     tree.id = entry.filePath;
-    tree.description = [active && 'active', this.roots.length > 1 && vscode.workspace.asRelativePath(entry.root, true), entry.data.title && pair, entry.error ? "can't be read" : turn(entry.counts)].filter(Boolean).join(' · ');
+    tree.description = [active && 'active', this.roots.length > 1 && vscode.workspace.asRelativePath(entry.root, true), entry.error ? "can't be read" : turn(entry.counts)].filter(Boolean).join(' · ');
     tree.tooltip = entry.error
       ? `${path.basename(entry.filePath)} ${describeFileError(entry.error)}.\n${entry.error.message}`
       : `${entry.data.title ? `${entry.data.title}\n` : ''}${pair}\n${countsLabel(entry.counts)}\n${tildify(entry.filePath)}`;
@@ -239,7 +239,7 @@ export class ReviewsView implements vscode.TreeDataProvider<Item>, vscode.Dispos
 
 // Whose move it is in a review
 function turn(counts: Record<ThreadStatus, number>): string | undefined {
-  if (counts.awaitingYou) return `your turn · ${counts.awaitingYou} waiting`;
+  if (counts.awaitingYou) return `${counts.awaitingYou} awaiting you`;
   if (counts.awaitingAgent) return "agent's turn";
   if (counts.resolved) return 'all resolved';
   return undefined;
