@@ -813,15 +813,20 @@ test('parseReview reads the sequence a step draws, and the cases that go through
   });
   assert.deepStrictEqual((step.flow as Flow).cases, [{ label: 'Only a', nodes: ['a'] }]);
   // A message to a participant that isn't there and the code of one, which stays; a case without a label, one that
-  // isn't an object, and the messages of a case that aren't there, which drops the case once it has none
+  // isn't an object, and the messages of a case that aren't there, such as the one skipped, which drops the case once
+  // it has none. A case numbers the messages as the agent wrote them.
   const [bad] = walkthroughOf([
     {
       id: 'x',
-      sequence: { participants: [{ id: 'a' }], messages: [{ from: 'a', to: 'b' }, { from: 'a', to: 'a', code: 'x.ts:L1' }], cases: [{ label: 'Gone', messages: [2, 5, 0] }, { messages: [1] }, 'case'] },
+      sequence: {
+        participants: [{ id: 'a' }],
+        messages: [{ from: 'a', to: 'b' }, { from: 'a', to: 'a', code: 'x.ts:L1' }],
+        cases: [{ label: 'Gone', messages: [1, 5, 0] }, { label: 'Second', messages: [2] }, { messages: [1] }, 'case'],
+      },
       flow: { nodes: [{ id: 'a' }], cases: { label: 'x' } },
     },
   ]).steps;
-  assert.deepStrictEqual(bad.sequence, { participants: [{ id: 'a', label: 'a' }], messages: [{ from: 'a', to: 'a' }], unreadable: 7 });
+  assert.deepStrictEqual(bad.sequence, { participants: [{ id: 'a', label: 'a' }], messages: [{ from: 'a', to: 'a' }], cases: [{ label: 'Second', messages: [1] }], unreadable: 7 });
   assert.deepStrictEqual(bad.flow, { nodes: [{ id: 'a', label: 'a' }], edges: [], unreadable: 1 });
   const [none, wrong] = walkthroughOf([
     { id: 'n', sequence: null },

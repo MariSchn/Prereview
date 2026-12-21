@@ -9,6 +9,7 @@ import {
   AGENT_PROMPT,
   CodeRef,
   Comment,
+  Decision,
   FileError,
   REVIEWER,
   PLAN_APPROVED,
@@ -609,6 +610,27 @@ export class Review implements vscode.Disposable {
     this.markRead([id]);
     const thread = this.data.threads.find((t) => t.id === id);
     await this.noteCommented(id, thread?.file, thread?.side);
+  }
+
+  // The option the reviewer chose for a decision the agent left: a reply on the thread about it, open again for the
+  // agent, or a new thread on its code. The thread is looked up as the change is written, so a second click while the
+  // first is saved isn't another thread.
+  async choose(decision: Decision, option: string): Promise<void> {
+    const { id: decided, code } = decision;
+    const text = code?.startLine !== undefined ? await this.text(code.file) : undefined;
+    const snippet = text?.split(/\r?\n/).slice(code!.startLine! - 1, code!.endLine).join('\n');
+    let id = '';
+    await this.update((doc) => {
+      const thread = doc.data.threads.find((t) => t.decision === decided);
+      if (!thread) return (id = doc.addThread({ file: code?.file, startLine: code?.startLine, endLine: code?.endLine, snippet, decision: decided }, newComment(option)));
+      id = thread.id;
+      // A second click on the option chosen last adds nothing
+      if ([...thread.comments].reverse().find((c) => decision.options.includes(c.body.trim()))?.body.trim() === option) return;
+      doc.addComment(id, newComment(option));
+      doc.setResolved(id, false);
+    });
+    this.markRead([id]);
+    await this.noteCommented(id, code?.file);
   }
 
   async setResolved(id: string, resolved: boolean): Promise<void> {

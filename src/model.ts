@@ -1019,10 +1019,13 @@ function readSequence(raw: unknown, roots?: string[]): Sequence | 'unreadable' {
   const read = readBoxes(participants, roots);
   const sequence: Sequence = { participants: read.boxes, messages: [] };
   let unreadable = read.unreadable;
+  // The number each message the agent wrote has among those kept, by its own number from 1
+  const kept: (number | undefined)[] = [];
   for (const m of messages ?? []) {
     const message = objectOf(m) ?? {};
     const [from, to] = [nameOf(message.from), nameOf(message.to)];
     if (![from, to].every((id) => sequence.participants.some((p) => p.id === id))) {
+      kept.push(undefined);
       unreadable++;
       continue;
     }
@@ -1030,11 +1033,11 @@ function readSequence(raw: unknown, roots?: string[]): Sequence | 'unreadable' {
     const code = message.code === undefined ? undefined : codeRef(message.code, roots);
     if (message.code !== undefined && !code) unreadable++;
     sequence.messages.push({ from: from!, to: to!, ...(label !== undefined ? { label } : {}), ...(code ? { code } : {}), ...(message.event === true ? { event: true } : {}) });
+    kept.push(sequence.messages.length);
   }
-  const count = sequence.messages.length;
   const followed = readCases(cases, 'messages', (value) => {
     const n = entryLine(value);
-    return n !== undefined && n >= 1 && n <= count ? n : undefined;
+    return n === undefined ? undefined : kept[n - 1];
   });
   unreadable += followed.unreadable;
   if (followed.cases.length) sequence.cases = followed.cases.map(({ label, items }) => ({ label, messages: items }));

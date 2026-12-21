@@ -12,6 +12,13 @@ const symbol = (name: string, start: number, end: number, children: unknown[] = 
 const item = (name: string, file: string, line: number) => ({ name, uri: vscode.Uri.file(path.join(dir, file)), range: range(line, line + 3), selectionRange: range(line) });
 const call = (from: ReturnType<typeof item>, ...lines: number[]) => ({ from, fromRanges: lines.map((n) => range(n)) });
 
+// Everything a lookup gives, one answer per look
+async function looks<T>(found: AsyncIterable<T>): Promise<T[]> {
+  const all: T[] = [];
+  for await (const value of found) all.push(value);
+  return all;
+}
+
 test('callers are the code outside the change that calls the functions it changes, as the call hierarchy finds them', async () => {
   const files: ChangedFile[] = [
     { path: 'src/new.ts', oldPath: 'src/new.ts', status: 'A' },
@@ -49,7 +56,8 @@ test('callers are the code outside the change that calls the functions it change
     ),
   ];
   try {
-    const { callers, more } = await unchangedCallers(dir, files, hunks);
+    const [{ callers, more }, ...after] = await looks(unchangedCallers(dir, files, hunks));
+    assert.strictEqual(after.length, 0);
     assert.deepStrictEqual(asked, ['src/cart.ts']);
     assert.deepStrictEqual(callers.slice(0, 3), [
       { from: 'checkout', to: 'applyDiscount', file: 'src/api/checkout.ts', line: 20, changed: { file: 'src/cart.ts', line: 12 } },
@@ -63,23 +71,64 @@ test('callers are the code outside the change that calls the functions it change
   }
 });
 
-test('callers are looked up again while a changed file has no symbols, as before VS Code starts its language features', async () => {
-  const files: ChangedFile[] = [{ path: 'a.ts', oldPath: 'a.ts', status: 'M' }];
-  const hunks = new Map([['a.ts', [{ start: 2, added: 1, deleted: 0 }]]]);
+test('a file with no symbols is looked at again, as before VS Code starts its language features, and what was found shows meanwhile', async () => {
+  const files: ChangedFile[] = [
+    { path: 'a.ts', oldPath: 'a.ts', status: 'M' },
+    { path: 'notes.md', oldPath: 'notes.md', status: 'M' },
+  ];
+  const hunks = new Map([
+    ['a.ts', [{ start: 2, added: 1, deleted: 0 }]],
+    ['notes.md', [{ start: 1, added: 1, deleted: 0 }]],
+  ]);
   const f = item('f', 'a.ts', 0);
-  let asked = 0;
+  const heading = item('Notes', 'notes.md', 0);
+  const asked: string[] = [];
   const registered = [
-    vscode.commands.registerCommand('vscode.executeDocumentSymbolProvider', () => (asked++ ? [symbol('f', 0, 3)] : [])),
-    vscode.commands.registerCommand('vscode.prepareCallHierarchy', () => [f]),
-    vscode.commands.registerCommand('vscode.provideIncomingCalls', () => [call(item('g', 'b.ts', 0), 1)]),
+    vscode.commands.registerCommand('vscode.executeDocumentSymbolProvider', (uri: vscode.Uri) => {
+      const file = path.basename(uri.fsPath);
+      asked.push(file);
+      // Markdown answers at once, TypeScript once it started
+      return file === 'notes.md' ? [symbol('Notes', 0, 2)] : asked.filter((a) => a === file).length > 1 ? [symbol('f', 0, 3)] : [];
+    }),
+    vscode.commands.registerCommand('vscode.prepareCallHierarchy', (uri: vscode.Uri) => (path.basename(uri.fsPath) === 'a.ts' ? [f] : [heading])),
+    vscode.commands.registerCommand('vscode.provideIncomingCalls', (to: ReturnType<typeof item>) => (to === f ? [call(item('g', 'b.ts', 0), 1)] : [call(item('Index', 'index.md', 3), 4)])),
   ];
   try {
-    const { callers } = await unchangedCallers(dir, files, hunks);
-    assert.strictEqual(asked, 2);
+    const all = await looks(unchangedCallers(dir, files, hunks));
+    assert.deepStrictEqual(asked, ['a.ts', 'notes.md', 'a.ts']);
     assert.deepStrictEqual(
-      callers.map((c) => [c.from, c.to, c.file, c.line]),
-      [['g', 'f', 'b.ts', 2]],
+      all.map(({ callers }) => callers.map((c) => [c.from, c.to, c.file, c.line])),
+      [
+        [['Index', 'Notes', 'index.md', 5]],
+        [
+          ['Index', 'Notes', 'index.md', 5],
+          ['g', 'f', 'b.ts', 2],
+        ],
+      ],
     );
+  } finally {
+    registered.forEach((r) => r.dispose());
+  }
+});
+
+test('lines removed after a function change what holds them, not the function above them', async () => {
+  const files: ChangedFile[] = [{ path: 'c.ts', oldPath: 'c.ts', status: 'M' }];
+  // Removes the method after a(), which ends on line 4, the line above the removed ones; the class ends below them
+  const hunks = new Map([['c.ts', [{ start: 4, added: 0, deleted: 4 }]]]);
+  const c = item('C', 'c.ts', 0);
+  const prepared: number[] = [];
+  const registered = [
+    vscode.commands.registerCommand('vscode.executeDocumentSymbolProvider', () => [symbol('C', 0, 4, [symbol('a', 1, 3)])]),
+    vscode.commands.registerCommand('vscode.prepareCallHierarchy', (_uri: vscode.Uri, at: vscode.Position) => {
+      prepared.push(at.line);
+      return at.line === 0 ? [c] : [item('a', 'c.ts', 1)];
+    }),
+    vscode.commands.registerCommand('vscode.provideIncomingCalls', () => [call(item('main', 'main.ts', 0), 2)]),
+  ];
+  try {
+    const [{ callers }] = await looks(unchangedCallers(dir, files, hunks));
+    assert.deepStrictEqual(prepared, [0]);
+    assert.deepStrictEqual(callers, [{ from: 'main', to: 'C', file: 'main.ts', line: 3, changed: { file: 'c.ts', line: 4 } }]);
   } finally {
     registered.forEach((r) => r.dispose());
   }

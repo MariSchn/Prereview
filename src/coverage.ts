@@ -1,18 +1,21 @@
 import * as fs from 'fs/promises';
+import * as path from 'path';
 import { Span, repoPath } from './model';
 
 // How many times the tests ran each line, by file from the repository root
 export type Hits = Map<string, Map<number, number>>;
 
-// The `SF:` and `DA:` records of an lcov file, its source paths absolute in one of `roots` or from the repository root.
-// A file in several records adds up their counts, and a file outside the checkout is left out.
-export function parseLcov(text: string, roots: string[]): Hits {
+// The `SF:` and `DA:` records of an lcov file, its source paths absolute in one of `roots` or from `folder`, the one
+// its command ran in, from the repository root. A file in several records adds up their counts, and a file outside the
+// checkout is left out.
+export function parseLcov(text: string, roots: string[], folder = ''): Hits {
   const hits: Hits = new Map();
   let lines: Map<number, number> | undefined;
   for (const raw of text.split('\n')) {
     const line = raw.trim();
     if (line.startsWith('SF:')) {
-      const file = repoPath(line.slice(3), roots);
+      const source = line.slice(3);
+      const file = repoPath(folder && !path.win32.isAbsolute(source) ? `${folder}/${source}` : source, roots);
       lines = file === undefined ? undefined : hits.get(file);
       if (file !== undefined && !lines) hits.set(file, (lines = new Map()));
     } else if (line.startsWith('DA:') && lines) {
@@ -26,13 +29,13 @@ export function parseLcov(text: string, roots: string[]): Hits {
 const parsed = new Map<string, { stamp: string; hits: Hits }>();
 
 // An lcov file's lines, read again only once it changed; nothing for one that can't be read
-export async function readLcov(file: string, roots: string[]): Promise<Hits | undefined> {
+export async function readLcov(file: string, roots: string[], folder = ''): Promise<Hits | undefined> {
   try {
     const stat = await fs.stat(file);
-    const stamp = `${stat.mtimeMs}:${stat.size}`;
+    const stamp = `${stat.mtimeMs}:${stat.size}:${folder}`;
     const known = parsed.get(file);
     if (known?.stamp === stamp) return known.hits;
-    const hits = parseLcov(await fs.readFile(file, 'utf8'), roots);
+    const hits = parseLcov(await fs.readFile(file, 'utf8'), roots, folder);
     parsed.set(file, { stamp, hits });
     return hits;
   } catch {

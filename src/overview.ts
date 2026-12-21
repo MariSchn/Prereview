@@ -259,13 +259,8 @@ export class Overview implements vscode.Disposable {
       case 'decide': {
         const walkthrough = review.data.walkthrough;
         const decision = typeof walkthrough === 'object' ? walkthrough.decisions?.find((d) => d.id === message.id) : undefined;
-        const option = decision?.options[message.option];
-        if (!decision || option === undefined) throw new Error('This decision is no longer in the walkthrough.');
-        const thread = review.data.threads.find((t) => t.decision === decision.id);
-        if (thread) return review.reply(thread.id, option);
-        const { code } = decision;
-        await review.addThread({ ...(code ? { file: code.file, startLine: code.startLine, endLine: code.endLine } : {}), decision: decision.id }, option);
-        return;
+        if (!decision?.options.includes(message.option)) throw new Error('This decision is no longer in the walkthrough.');
+        return review.choose(decision, message.option);
       }
       case 'openStep': {
         const list = steps(review.data);
@@ -457,27 +452,44 @@ export class Overview implements vscode.Disposable {
     const dir = review.targetDir;
     const found = (review.data.checks ?? []).flatMap((check) => {
       const row = rows.find((r) => r.key === checkKey(check))!;
-      return dir && check.coverage && row.tone !== 'notRun' ? [{ file: path.join(dir, check.coverage), row }] : [];
+      // A command for a subfolder starts with cd <folder> &&, as the instructions ask, and its tools write source paths
+      // from there
+      const folder = /^cd\s+(\S+)\s*&&/.exec(check.command ?? '')?.[1] ?? '';
+      return dir && check.coverage && row.tone !== 'notRun' ? [{ file: path.join(dir, check.coverage), folder, row }] : [];
     });
     if (!dir || !found.length) return undefined;
     const roots = [dir, await fs.realpath(dir).catch(() => dir)];
-    const read = await Promise.all(found.map(async (f) => ({ row: f.row, hits: await readLcov(f.file, roots) })));
+    const read = await Promise.all(found.map(async (f) => ({ row: f.row, hits: await readLcov(f.file, roots, f.folder) })));
     const runs = read.filter((r): r is { row: CheckRow; hits: Hits } => r.hits !== undefined);
     return runs.length ? { reports: runs.map((r) => r.hits), names: runs.map((r) => r.row.name), older: runs.some((r) => r.row.tone === 'outdated') } : undefined;
   }
 
-  // The callers last found for the review, looked up again once its code changed
+  // The callers last found for the review, looked up again once its code changed and shown as they are found. The
+  // lookup stops once another review is shown or the code changed again, and starts over when the review shows next.
   private callersOf(review: Review) {
     const { targetDir: dir, hunks, hunksKey: key, files } = review;
     const known = this.callers.get(review.filePath);
     if (dir && hunks && key && known?.key !== key && !this.findingCallers) {
       this.findingCallers = true;
-      void unchangedCallers(dir, review.ordered(files), hunks)
-        .catch(() => ({ callers: [], more: 0 }))
-        .then((found) => {
-          this.callers.set(review.filePath, { key, found });
+      void (async () => {
+        for await (const found of unchangedCallers(dir, review.ordered(files), hunks)) {
+          const shown = this.callers.get(review.filePath);
+          if (shown?.key !== key || JSON.stringify(shown.found) !== JSON.stringify(found)) {
+            this.callers.set(review.filePath, { key, found });
+            void this.update();
+          }
+          if (this.review !== review || review.hunksKey !== key) {
+            this.callers.delete(review.filePath);
+            break;
+          }
+        }
+      })()
+        .catch(() => {
+          if (this.callers.get(review.filePath)?.key !== key) this.callers.set(review.filePath, { key, found: { callers: [], more: 0 } });
+        })
+        .finally(() => {
           this.findingCallers = false;
-          return this.update();
+          void this.update();
         });
     }
     return known?.found;
@@ -488,7 +500,10 @@ export class Overview implements vscode.Disposable {
     const list = review.placedSteps();
     if (state !== 'steps') return { state, asked: !!review.data.walkthrough };
     const { files } = review;
-    const present = await review.filesAt(list.flatMap((s) => [...s.code, ...pictureCode(s)].map((c) => c.file)).filter((file) => !files.some((f) => f.path === file)));
+    const w = review.data.walkthrough as Walkthrough;
+    // The code the walkthrough points at, of which the files the change leaves alone are looked up
+    const named = [...list.flatMap((s) => [...s.code, ...pictureCode(s), ...(s.recorded ? [s.recorded] : [])]), ...(w.decisions ?? []).flatMap((d) => d.code ?? [])];
+    const present = await review.filesAt(named.map((c) => c.file).filter((file) => !files.some((f) => f.path === file)));
     const covered = review.coverage();
     const unnamed = new Set(notInWalkthrough(list, files).map((f) => f.path));
     const span = (s: { start: number; end: number }, dash: string) => (s.start === s.end ? `${s.start}` : `${s.start}${dash}${s.end}`);
@@ -566,7 +581,6 @@ export class Overview implements vscode.Disposable {
         current: false,
       };
     };
-    const w = review.data.walkthrough as Walkthrough;
     return {
       state,
       unreadable: w.unreadable,
@@ -682,7 +696,13 @@ export class Overview implements vscode.Disposable {
             columns: table.columns,
             rows: await Promise.all(
               table.rows.map(async (row) => ({
-                cells: await Promise.all(row.cells.map(async (c) => (c.code ? { code: codeView(c.code) } : { html: c.text.trim() ? await this.markdown(c.text) : '' }))),
+                cells: await Promise.all(
+                  row.cells.map(async (c) => {
+                    // Text such as 10:30 reads as a file and line, so only a file that is there links
+                    const code = c.code && codeView(c.code);
+                    return code && code.state !== 'not found' ? { code } : { html: c.text.trim() ? await this.markdown(c.text) : '' };
+                  }),
+                ),
                 verdict: row.verdict,
                 test: row.test && codeView(row.test),
                 note: row.note ? await this.markdown(row.note) : undefined,

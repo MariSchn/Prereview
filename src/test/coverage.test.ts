@@ -58,6 +58,11 @@ test('an lcov file gives the times each line ran, by file from the repository ro
   );
 });
 
+test('the source paths of a command run in a subfolder are from that folder', () => {
+  const text = ['SF:src/a.ts', 'DA:1,1', 'end_of_record', 'SF:../shared/b.ts', 'DA:2,0', 'end_of_record', `SF:${path.join(root, 'c.ts')}`, 'DA:3,1', 'end_of_record'].join('\n');
+  assert.deepStrictEqual([...parseLcov(text, [root], 'web').keys()], ['web/src/a.ts', 'shared/b.ts', 'c.ts']);
+});
+
 test('several lcov files add up', () => {
   const a = parseLcov('SF:a.ts\nDA:1,1\nDA:2,0\nend_of_record\n', [root]);
   const b = parseLcov('SF:a.ts\nDA:2,4\nDA:3,0\nend_of_record\nSF:b.ts\nDA:1,1\nend_of_record\n', [root]);

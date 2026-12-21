@@ -135,7 +135,7 @@ The agent sets `checks`, replacing the whole list, when it is empty and after ea
 ]
 ```
 
-Each entry has a `name`, the exact `command` as run from the repository root, or none for something tried by hand, a `result` of `passed`, `failed` or `not run`, a one-line `note`, and `ranAt`. An entry is told apart by its command, or by its name without one. Entries without a name or command, without a result, or repeating another one are counted as unreadable. A check whose command also writes line coverage as an lcov file, to a path git ignores, names that file in `coverage`, from the repository root; Prereview reads the source paths in it as absolute or from the repository root. Prereview never writes `checks`; it notes which version of the code each entry first appeared on.
+Each entry has a `name`, the exact `command` as run from the repository root, or none for something tried by hand, a `result` of `passed`, `failed` or `not run`, a one-line `note`, and `ranAt`. An entry is told apart by its command, or by its name without one. Entries without a name or command, without a result, or repeating another one are counted as unreadable. A check whose command also writes line coverage as an lcov file, to a path git ignores, names that file in `coverage`, from the repository root; Prereview reads the source paths in it as absolute or from the folder the command runs in, the one after its leading `cd` or else the repository root. Prereview never writes `checks`; it notes which version of the code each entry first appeared on.
 
 A file gets a `walkthrough`, and instructions on writing and updating it, only when you ask the agent for one. It goes after `threads`:
 

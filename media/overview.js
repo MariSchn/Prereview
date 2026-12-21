@@ -1330,7 +1330,8 @@
     if (!active?.matches(STEP_STOPS)) return;
     const rows = [...event.currentTarget.children];
     const row = rows.find((r) => r.contains(active));
-    const controls = [...row.querySelectorAll(STEP_STOPS)];
+    // Not the boxes a flow hides as the code was before or after the change
+    const controls = [...row.querySelectorAll(STEP_STOPS)].filter((el) => el.checkVisibility({ visibilityProperty: true }));
     const step = { ArrowDown: 1, ArrowUp: -1, ArrowRight: 1, ArrowLeft: -1 }[event.key];
     // Space on a step marks it reviewed, or takes the mark back
     if (event.key === ' ' && active.matches('.step-head')) {
@@ -1356,7 +1357,8 @@
 
   function updateStepStops() {
     const buttons = [...app.querySelectorAll('.steps button.step-head, .steps button.entry-link, .steps button.flow-box, .steps button.sequence-message')];
-    const current = buttons.find((b) => b.dataset.key === stepsFocus && !b.disabled) ?? buttons[0];
+    // Not a box a flow hides as the code was before or after the change
+    const current = buttons.find((b) => b.dataset.key === stepsFocus && !b.disabled && b.checkVisibility({ visibilityProperty: true })) ?? buttons[0];
     for (const b of buttons) b.tabIndex = b === current ? 0 : -1;
   }
 
@@ -2162,7 +2164,7 @@
                   'aria-pressed': d.chosen === k ? 'true' : 'false',
                   'data-key': `decide:${d.id}:${k}`,
                   onclick: () => {
-                    if (d.chosen !== k) post({ type: 'decide', id: d.id, option: k });
+                    if (d.chosen !== k) post({ type: 'decide', id: d.id, option: o });
                   },
                 },
                 o,
