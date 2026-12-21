@@ -155,7 +155,7 @@ export class ReviewsView implements vscode.TreeDataProvider<Item>, vscode.Dispos
     for (const repo of repositories) {
       for (const entry of repo.entries) {
         // A worktree or submodule can show up through more than one registered checkout.
-        if (!entries.has(entry.filePath) || path.dirname(path.dirname(entry.filePath)) === entry.root) entries.set(entry.filePath, entry);
+        if (!entries.has(entry.filePath) || !path.relative(path.dirname(path.dirname(entry.filePath)), entry.root)) entries.set(entry.filePath, entry);
       }
       for (const suggestion of repo.suggestions) if (!suggestions.has(suggestion.dir)) suggestions.set(suggestion.dir, suggestion);
     }
