@@ -482,6 +482,7 @@
       if (state.plan?.phase === 'draft' && state.walkthrough.state === 'steps') activeTab = 'walkthrough';
       else if (files && !state.plan && !state.description && !state.threads.length) activeTab = state.walkthrough.state === 'steps' ? 'walkthrough' : 'files';
     }
+    const previousTab = activeTab;
     if (!panels.some((p) => p.id === activeTab)) activeTab = 'conversation';
     const nav = panels.length > 1 ? tabs(panels) : null;
     place(app, [topbar(), header(), fileProblem(), changesProblem(), sinceReview(), nav, ...panels]);
@@ -526,8 +527,14 @@
     } else if (focused && document.activeElement !== focused) {
       // The control that had the focus was moved or rebuilt: focus it or its new copy, without scrolling the page to it
       const copy = focused.isConnected ? focused : app.querySelector(`[data-key="${CSS.escape(focused.dataset.key)}"]`);
-      copy?.focus({ preventScroll: true });
-      if (copy && typing) copy.setSelectionRange(typing.start, typing.end);
+      if (copy) {
+        copy.focus({ preventScroll: true });
+        if (typing) copy.setSelectionRange(typing.start, typing.end);
+      } else if (previousTab !== activeTab) {
+        const fallback = app.querySelector('.tab[aria-selected="true"]') ?? app.querySelector('.title');
+        if (fallback.matches('.title')) fallback.tabIndex = -1;
+        fallback.focus();
+      }
     }
     if (replies.length) {
       const where = replies.length === 1 ? (replies[0].file ? ` on ${replies[0].file}` : ' to a general comment') : ` in ${replies.length} threads`;
