@@ -695,12 +695,17 @@ test('worktrees without a review are suggested, except the one with the default 
   const view = new ReviewsView();
   try {
     await git(root, ['worktree', 'add', '-q', '-b', 'agent', worktree]);
-    view.setRoot(root);
-    await view.refresh();
-    assert.deepStrictEqual(view.suggestions, [{ branch: 'agent', dir: worktree }]);
-    view.setRoot(worktree);
-    await view.refresh();
+    await view.setRoots([root]);
+    assert.deepStrictEqual(view.suggestions, [{ branch: 'agent', dir: worktree, root }]);
+    await view.setRoots([worktree]);
     assert.deepStrictEqual(view.suggestions, []);
+    await view.setRoots([root, worktree]);
+    assert.deepStrictEqual(view.suggestions, [{ branch: 'agent', dir: worktree, root }]);
+    const filePath = await createReview(root, 'main', 'agent', new fake.Memento());
+    await view.refresh();
+    assert.deepStrictEqual(view.entries.map((entry) => [entry.filePath, entry.root]), [[filePath, worktree]]);
+    await view.setRoots([]);
+    assert.deepStrictEqual(view.entries, []);
   } finally {
     view.dispose();
     await git(root, ['worktree', 'remove', '--force', worktree]).catch(() => undefined);
@@ -2027,8 +2032,7 @@ test('the Reviews list is only drawn again when what it shows changed', async ()
   view.onDidRead(() => read++);
   try {
     const filePath = await createReview(root, 'main', null, new fake.Memento());
-    view.setRoot(root);
-    await view.refresh();
+    await view.setRoots([root]);
     assert.strictEqual(drawn, 1);
     const reply = (body: string) =>
       fs.writeFileSync(filePath, JSON.stringify({ ...JSON.parse(fs.readFileSync(filePath, 'utf8')), threads: [{ id: 't1', comments: [{ author: 'agent', body }] }] }));

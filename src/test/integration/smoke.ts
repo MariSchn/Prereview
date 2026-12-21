@@ -1,4 +1,4 @@
-// Runs inside VS Code, started by runTests.ts, against its one-file repository.
+// Runs inside VS Code, started by runTests.ts.
 import * as assert from 'assert';
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
@@ -9,6 +9,7 @@ import { Checks, checkTask, exitOutcome } from '../../checks';
 import { Controller } from '../../controller';
 import { FilesView } from '../../filesView';
 import { Review, createReview } from '../../review';
+import { ReviewsView } from '../../reviewsView';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 // Waits up to five seconds for VS Code to catch up, which can take a while on CI machines
@@ -30,7 +31,8 @@ async function settles(): Promise<boolean> {
     listener.dispose();
   }
 }
-const root = () => vscode.workspace.workspaceFolders![0].uri.fsPath;
+const workspace = () => vscode.workspace.workspaceFolders![0].uri.fsPath;
+const root = () => path.join(workspace(), 'first');
 let controller: Controller;
 let review: Review;
 const windows = process.platform === 'win32';
@@ -90,6 +92,46 @@ const tests: [string, () => Promise<void>][] = [
       const commands = await vscode.commands.getCommands(true);
       const missing = extension.packageJSON.contributes.commands.map((c: { command: string }) => c.command).filter((c: string) => !commands.includes(c));
       assert.deepStrictEqual(missing, []);
+    },
+  ],
+  [
+    'discovers both repositories under the open folder and starts a review in the chosen one',
+    async () => {
+      const second = path.join(workspace(), 'second');
+      const reviews: ReviewsView = (controller as any).reviews;
+      await until(() => reviews.roots.length >= 2);
+      assert.deepStrictEqual([...reviews.roots].sort(), [root(), second].sort());
+      const quickPick = vscode.window.showQuickPick;
+      const createQuickPick = vscode.window.createQuickPick;
+      const prompts: string[] = [];
+      (vscode.window as { showQuickPick: unknown }).showQuickPick = async (items: vscode.QuickPickItem[], options: vscode.QuickPickOptions) => {
+        prompts.push(options.placeHolder!);
+        return prompts.length === 1 ? items.find((item) => item.label === '$(repo) second') : items[0];
+      };
+      (vscode.window as { createQuickPick: unknown }).createQuickPick = () => {
+        const accept = new vscode.EventEmitter<void>();
+        return {
+          items: [] as vscode.QuickPickItem[],
+          get selectedItems() { return this.items.slice(0, 1); },
+          onDidAccept: accept.event,
+          onDidChangeValue() {},
+          onDidHide() {},
+          show: () => accept.fire(),
+          hide() {},
+          dispose: () => accept.dispose(),
+        };
+      };
+      try {
+        await vscode.commands.executeCommand('prereview.startReview');
+        assert.strictEqual(prompts[0], 'Repository to review');
+        assert.strictEqual(controller.review?.root, second);
+        assert.deepStrictEqual(controller.review.files.map((file) => file.path), ['b.ts']);
+        await until(() => reviews.entries.some((entry) => entry.root === second));
+        assert.ok(reviews.entries.some((entry) => entry.root === second));
+      } finally {
+        (vscode.window as { showQuickPick: unknown }).showQuickPick = quickPick;
+        (vscode.window as { createQuickPick: unknown }).createQuickPick = createQuickPick;
+      }
     },
   ],
   [

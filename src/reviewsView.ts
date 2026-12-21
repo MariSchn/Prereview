@@ -6,6 +6,7 @@ import { FileError, ReviewData, ThreadStatus, countStatuses, describeFileError, 
 
 export interface ReviewEntry {
   filePath: string;
+  root: string;
   data: ReviewData;
   counts: Record<ThreadStatus, number>;
   // Set when the file can't be read; `data` then only holds what it compares, if that could be found
@@ -18,13 +19,14 @@ export interface ReviewEntry {
 export interface Suggestion {
   branch: string;
   dir: string;
+  root: string;
 }
 
 // The reviews of a repository: in its own .prereview folder, and in those of its other worktrees, except their
 // reviews of the working tree, which only show that worktree's changes. Files that can't be read are all listed.
 export async function listReviews(root: string, trees?: Worktree[]): Promise<ReviewEntry[]> {
   trees ??= await worktreeList(root).catch(() => []);
-  const lists = await Promise.all(reviewDirs(root, trees).map(readReviews));
+  const lists = await Promise.all(reviewDirs(root, trees).map((dir) => readReviews(root, dir)));
   return lists.flatMap((entries, i) => (i === 0 ? entries : entries.filter((e) => !e.data.base || e.data.target !== null)));
 }
 
@@ -53,7 +55,7 @@ function reviewDirs(root: string, trees: Worktree[]): string[] {
   return [root, ...trees.map((w) => w.dir).filter((dir) => !!path.relative(dir, root))];
 }
 
-async function readReviews(worktree: string): Promise<ReviewEntry[]> {
+async function readReviews(root: string, worktree: string): Promise<ReviewEntry[]> {
   const dir = path.join(worktree, '.prereview');
   const names = await fs.readdir(dir).catch(() => [] as string[]);
   const entries: ReviewEntry[] = [];
@@ -67,11 +69,11 @@ async function readReviews(worktree: string): Promise<ReviewEntry[]> {
     }
     try {
       const data = parseReview(text);
-      entries.push({ filePath, data, counts: countStatuses(data.threads) });
+      entries.push({ filePath, root, data, counts: countStatuses(data.threads) });
     } catch (e) {
       const pair = readPair(text);
       const data = { title: '', description: '', base: pair?.base ?? '', target: pair?.target ?? null, threads: [] };
-      entries.push({ filePath, data, counts: countStatuses([]), error: fileError(e as Error, text) });
+      entries.push({ filePath, root, data, counts: countStatuses([]), error: fileError(e as Error, text) });
     }
   }
   return entries;
@@ -114,23 +116,17 @@ export class ReviewsView implements vscode.TreeDataProvider<Item>, vscode.Dispos
   private watched = '';
   private timer?: NodeJS.Timeout;
   private version = 0;
-  root?: string;
-  private gitDir?: Promise<string>;
+  roots: readonly string[] = [];
   // What the list was last drawn with
   private shown?: string;
   entries: ReviewEntry[] = [];
   suggestions: Suggestion[] = [];
   active?: string;
 
-  setRoot(root: string): void {
-    if (root === this.root) return;
-    this.root = root;
-    // Where the repository lists its worktrees, which is outside the root when that is a linked worktree itself
-    this.gitDir = git(root, ['rev-parse', '--git-common-dir']).then(
-      (out) => path.resolve(root, out.trim()),
-      () => path.join(root, '.git'),
-    );
-    void this.refresh();
+  async setRoots(roots: string[]): Promise<void> {
+    if (roots.length === this.roots.length && roots.every((root, i) => root === this.roots[i])) return;
+    this.roots = roots;
+    await this.refresh();
   }
 
   setActive(filePath: string | undefined): void {
@@ -140,34 +136,48 @@ export class ReviewsView implements vscode.TreeDataProvider<Item>, vscode.Dispos
 
   async refresh(): Promise<void> {
     const version = ++this.version;
-    const root = this.root;
-    const trees = root ? await worktreeList(root).catch(() => []) : [];
-    const { entries, dirs } = root ? await allReviews(root, trees) : { entries: [], dirs: [] };
-    // Other worktrees' branches without a review, except the default branch, which reviews compare with
-    const unreviewed = trees.filter((w) => w.branch && w.dir !== root && !entries.some((e) => !e.submodule && e.data.target === w.branch));
-    const base = root && unreviewed.length ? defaultBase(await branches(root).catch(() => [])) : undefined;
-    const gitDir = await this.gitDir;
+    const repositories = await Promise.all(this.roots.map(async (root) => {
+      const trees = await worktreeList(root).catch(() => []);
+      const [{ entries, dirs }, gitDir] = await Promise.all([
+        allReviews(root, trees),
+        git(root, ['rev-parse', '--git-common-dir']).then((out) => path.resolve(root, out.trim()), () => path.join(root, '.git')),
+      ]);
+      // Other worktrees' branches without a review, except the default branch, which reviews compare with
+      const unreviewed = trees.filter((w) => w.branch && w.dir !== root && !entries.some((e) => !e.submodule && e.data.target === w.branch));
+      const base = unreviewed.length ? defaultBase(await branches(root).catch(() => [])) : undefined;
+      const suggestions = unreviewed.filter((w) => w.branch !== base).map((w) => ({ branch: w.branch!, dir: w.dir, root }));
+      return { entries, dirs, gitDir, suggestions };
+    }));
     if (version !== this.version) return;
-    if (root && gitDir) this.watch(dirs, gitDir);
-    this.entries = entries;
-    this.suggestions = unreviewed.filter((w) => w.branch !== base).map((w) => ({ branch: w.branch!, dir: w.dir }));
+    this.watch([...new Set(repositories.flatMap((repo) => repo.dirs))], [...new Set(repositories.map((repo) => repo.gitDir))]);
+    const entries = new Map<string, ReviewEntry>();
+    const suggestions = new Map<string, Suggestion>();
+    for (const repo of repositories) {
+      for (const entry of repo.entries) {
+        // A worktree or submodule can show up through more than one registered checkout.
+        if (!entries.has(entry.filePath) || !path.relative(path.dirname(path.dirname(entry.filePath)), entry.root)) entries.set(entry.filePath, entry);
+      }
+      for (const suggestion of repo.suggestions) if (!suggestions.has(suggestion.dir)) suggestions.set(suggestion.dir, suggestion);
+    }
+    this.entries = [...entries.values()];
+    this.suggestions = [...suggestions.values()];
     this.redraw();
     this.reread.fire();
   }
 
   // Drawing the list again gives each item a new command, and a click on an item drawn before is lost, which is likely
   // over a slow remote connection. So the list is only drawn again when something on it changed. Commands are left
-  // out: they only depend on which review an item is, and a review's holds all its comments.
+  // out: the review's data can change without changing what the item shows.
   private redraw(): void {
-    const shown = JSON.stringify(this.getChildren().map((item) => ({ ...this.getTreeItem(item), command: undefined })));
+    const shown = JSON.stringify(this.getChildren().map((item) => ({ ...this.getTreeItem(item), command: undefined, root: item.root })));
     if (shown === this.shown) return;
     this.shown = shown;
     this.changed.fire();
   }
 
   // The review folders of all worktrees, and the repository's list of worktrees, which agents add and remove
-  private watch(dirs: string[], gitDir: string): void {
-    const key = [...dirs, gitDir].join('\n');
+  private watch(dirs: string[], gitDirs: string[]): void {
+    const key = JSON.stringify([dirs, gitDirs]);
     if (key === this.watched) return;
     this.watched = key;
     for (const watcher of this.watchers) watcher.dispose();
@@ -175,7 +185,10 @@ export class ReviewsView implements vscode.TreeDataProvider<Item>, vscode.Dispos
       clearTimeout(this.timer);
       this.timer = setTimeout(() => void this.refresh(), 300);
     };
-    const patterns = [...dirs.map((dir) => new vscode.RelativePattern(dir, '.prereview/*.json')), new vscode.RelativePattern(gitDir, 'worktrees/*')];
+    const patterns = [
+      ...dirs.map((dir) => new vscode.RelativePattern(dir, '.prereview/*.json')),
+      ...gitDirs.map((dir) => new vscode.RelativePattern(dir, 'worktrees/*')),
+    ];
     this.watchers = patterns.map((pattern) => {
       const watcher = vscode.workspace.createFileSystemWatcher(pattern);
       watcher.onDidChange(schedule);
@@ -205,7 +218,7 @@ export class ReviewsView implements vscode.TreeDataProvider<Item>, vscode.Dispos
     const active = entry.filePath === this.active;
     const tree = new vscode.TreeItem(entry.data.title || pair);
     tree.id = entry.filePath;
-    tree.description = [active && 'active', entry.data.title && pair, entry.error ? "can't be read" : turn(entry.counts)].filter(Boolean).join(' · ');
+    tree.description = [active && 'active', this.roots.length > 1 && vscode.workspace.asRelativePath(entry.root, true), entry.data.title && pair, entry.error ? "can't be read" : turn(entry.counts)].filter(Boolean).join(' · ');
     tree.tooltip = entry.error
       ? `${path.basename(entry.filePath)} ${describeFileError(entry.error)}.\n${entry.error.message}`
       : `${entry.data.title ? `${entry.data.title}\n` : ''}${pair}\n${countsLabel(entry.counts)}\n${tildify(entry.filePath)}`;
@@ -216,6 +229,7 @@ export class ReviewsView implements vscode.TreeDataProvider<Item>, vscode.Dispos
   }
 
   dispose(): void {
+    this.version++;
     clearTimeout(this.timer);
     for (const watcher of this.watchers) watcher.dispose();
     this.changed.dispose();

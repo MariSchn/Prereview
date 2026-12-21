@@ -331,12 +331,12 @@ export function checkShell(windows: boolean, systemRoot: string | undefined, exi
 }
 
 // The task a check runs as, in a terminal of its own that its next run reuses, shown only when it fails
-export function checkTask(filePath: string, command: string, dir: string, label: string): vscode.Task {
+export function checkTask(filePath: string, command: string, dir: string, label: string, root = dir): vscode.Task {
   const windows = process.platform === 'win32';
   const shell = checkShell(windows, process.env.SystemRoot, existsSync);
   const task = new vscode.Task(
     { type: TASK_TYPE, review: filePath, command },
-    vscode.workspace.workspaceFolders![0],
+    checkWorkspaceFolder(root, dir) ?? vscode.TaskScope.Workspace,
     label,
     'Prereview',
     new vscode.ShellExecution(command, { cwd: dir, executable: shell.executable, shellArgs: shell.shellArgs, env: shell.env }),
@@ -390,12 +390,20 @@ export async function definitionEdits(
   return edits.sort((a, b) => Number(b.runs) - Number(a.runs));
 }
 
+function checkWorkspaceFolder(root: string, dir: string): vscode.WorkspaceFolder | undefined {
+  const folders = vscode.workspace.workspaceFolders;
+  return vscode.workspace.getWorkspaceFolder(vscode.Uri.file(dir)) ??
+    vscode.workspace.getWorkspaceFolder(vscode.Uri.file(root)) ??
+    (folders?.length === 1 ? folders[0] : undefined);
+}
+
 // The path of the workspace's .vscode/settings.json in a repository, whose terminal environment tasks take
-async function settingsPath(root: string): Promise<string> {
-  const folder = vscode.workspace.workspaceFolders?.[0];
+async function settingsPath(root: string, dir = root): Promise<string> {
+  const folder = checkWorkspaceFolder(root, dir);
   // git gives the root with symlinks resolved, and the folder may have been opened through one
   const real = folder && (await fs.realpath(folder.uri.fsPath).catch(() => folder.uri.fsPath));
-  return path.posix.join(real ? path.relative(root, real).split(path.sep).join('/') : '', '.vscode/settings.json');
+  const checkout = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(dir)) ? dir : root;
+  return path.posix.join(real ? path.relative(checkout, real).split(path.sep).join('/') : '', '.vscode/settings.json');
 }
 
 // The modal that approves commands to run, built from what is approved: a warning, how long the approval lasts, the
@@ -554,7 +562,7 @@ export class Checks implements vscode.Disposable {
   // which can't keep a checkout from picking filters for it to run, only the open review's are. Reports already there
   // at the first read may be about older code, so they are stamped as from before Prereview started. Approvals of
   // review files gone from disk are deleted, so a new review at the same path doesn't inherit them.
-  read(root: string | undefined, entries: ReviewEntry[], open: Review | undefined): Promise<void> {
+  read(entries: ReviewEntry[], open: Review | undefined): Promise<void> {
     return this.enqueue(async () => {
       const first = !this.started;
       this.started = true;
@@ -570,11 +578,11 @@ export class Checks implements vscode.Disposable {
       for (const entry of entries) {
         if (!entry.error) this.pairs.set(entry.filePath, entry.data);
         const unstamped = this.unstamped(entry.filePath, entry.data.checks);
-        if (!unstamped.length || !root) continue;
+        if (!unstamped.length) continue;
         let stamp: string | undefined = BEFORE_START;
         if (!first) {
           if (entry.filePath === open?.filePath || !hasAttrSource(git)) continue;
-          stamp = await codeVersion(entry.submodule ? path.join(root, entry.submodule) : root, entry.data, git).catch(() => undefined);
+          stamp = await codeVersion(entry.root, entry.data, git).catch(() => undefined);
         }
         if (stamp) changed = (await this.stamp(entry.filePath, unstamped, stamp)) || changed;
       }
@@ -843,7 +851,7 @@ export class Checks implements vscode.Disposable {
     // The path as it is now, which may have moved since the last refresh
     const refused = pathRefusal(dir, this.windows);
     if (refused) throw new Error(refused);
-    const settings = await settingsPath(root);
+    const settings = await settingsPath(root, dir);
     const edits = await definitionEdits(state.files, all, settings, async (file, side) => {
       try {
         return side === 'base' ? await show(root, state.merged, file.oldPath) : await fs.readFile(path.join(dir, file.path), 'utf8');
@@ -907,7 +915,7 @@ export class Checks implements vscode.Disposable {
       await this.store(job.filePath, job.command, job.run);
       job.state = 'running';
       this.changed.fire();
-      const execution = await vscode.tasks.executeTask(checkTask(job.filePath, job.command, job.dir, job.label));
+      const execution = await vscode.tasks.executeTask(checkTask(job.filePath, job.command, job.dir, job.label, job.root));
       job.execution ??= execution;
       if (job.stopped) execution.terminate();
     } catch (e) {
@@ -1048,7 +1056,7 @@ export class Checks implements vscode.Disposable {
 
   private async edits(review: Review): Promise<DefinitionEdit[]> {
     const commands = [...(review.data.checks ?? []).flatMap((c) => (c.command === undefined ? [] : [c.command])), ...this.pins(review.root)];
-    return definitionEdits(review.files, commands, await settingsPath(review.root), (file, side) => review.text(file.path, side === 'base' ? 'base' : undefined));
+    return definitionEdits(review.files, commands, await settingsPath(review.root, review.targetDir), (file, side) => review.text(file.path, side === 'base' ? 'base' : undefined));
   }
 
   // Takes the open review's version and stamps its new reports with it, unless they may be from before Prereview
