@@ -66,6 +66,8 @@ Where a picture explains a step better than words, the agent adds one: a flow of
 
 Prereview checks the steps against the diff: changes no step covers are listed under **Not in the walkthrough**, an entry whose lines hold no change says so, and once you have handed the review back, a step whose code the agent changed without updating the step is marked **Changed since described** until the agent updates it. Steps follow their code from round to round, so only changes to the lines a step points at count, not changes elsewhere in its files. **Ask the agent to fix the walkthrough** adds a request about both to the comment box.
 
+**Unchanged code that calls what changed** lists the code outside the change that calls a function it changes in a file it modifies, such as a test or caller that still relies on what the function did before, each caller once with the step of the change. Prereview asks the language's call hierarchy in VS Code, so it finds callers only in languages with one, and looks in the background once the overview shows the walkthrough. Clicking a caller opens it.
+
 Where a check names the line coverage its command writes, **Tests** on **Every change** colors each change by whether the tests ran all, some or none of its changed lines that the coverage measures, or it measures none, as in docs, and **Changed lines no test runs** lists the lines they missed. While that check is out of date, both say its coverage is **on older code**.
 
 Choices the agent leaves to you, such as a trade-off it couldn't settle, are listed after the steps under **Decide**, each with its question, the code it is about and the options. Choosing one adds it as a comment for the agent on that code; choosing another later replies in the same thread.

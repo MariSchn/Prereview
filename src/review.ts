@@ -426,6 +426,11 @@ export class Review implements vscode.Disposable {
     return pairLabel(this.data);
   }
 
+  // What the hunks were worked out from, which changes with any changed file
+  get hunksKey(): string | undefined {
+    return this.hunksFor;
+  }
+
   // Reads everything again, including where the branches point
   refresh(): Promise<void> {
     this.refsChanged = true;

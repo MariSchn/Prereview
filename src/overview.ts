@@ -2,6 +2,7 @@ import { randomBytes } from 'crypto';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { Caller, unchangedCallers } from './callers';
 import { CheckRow, Checks } from './checks';
 import { Hits, changeTests, countsIn, readLcov } from './coverage';
 import {
@@ -84,6 +85,10 @@ export class Overview implements vscode.Disposable {
   private posted?: string;
   private rendered = new Map<string, string>();
   private stale = new Map<string, string>();
+  // The code outside the change that calls what it changed, by review, with the code it was found on. Language servers
+  // can take a while, so Prereview looks it up in the background, for one review at a time.
+  private callers = new Map<string, { key: string; found: { callers: Caller[]; more: number } }>();
+  private findingCallers = false;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -461,6 +466,23 @@ export class Overview implements vscode.Disposable {
     return runs.length ? { reports: runs.map((r) => r.hits), names: runs.map((r) => r.row.name), older: runs.some((r) => r.row.tone === 'outdated') } : undefined;
   }
 
+  // The callers last found for the review, looked up again once its code changed
+  private callersOf(review: Review) {
+    const { targetDir: dir, hunks, hunksKey: key, files } = review;
+    const known = this.callers.get(review.filePath);
+    if (dir && hunks && key && known?.key !== key && !this.findingCallers) {
+      this.findingCallers = true;
+      void unchangedCallers(dir, review.ordered(files), hunks)
+        .catch(() => ({ callers: [], more: 0 }))
+        .then((found) => {
+          this.callers.set(review.filePath, { key, found });
+          this.findingCallers = false;
+          return this.update();
+        });
+    }
+    return known?.found;
+  }
+
   private async walkthrough(review: Review, rows: CheckRow[]) {
     const state = walkthroughState(review.data);
     const list = review.placedSteps();
@@ -515,6 +537,9 @@ export class Overview implements vscode.Disposable {
         return f.changes.map((c) => changeTests(c.added ? c.lines : undefined, counts));
       });
     const all = tested?.flat();
+    const callers = map && this.callersOf(review);
+    // The steps of the change at a line
+    const stepsAt = (file: string, line: number) => map?.find((f) => f.path === file)?.changes.find((c) => c.lines && line >= c.lines.start && line <= c.lines.end)?.steps ?? [];
     // Code a picture or a decision points at, with what the change does to it, opening as the step's entry on it if it
     // has one
     const codeAt = (ref: CodeRef, step?: Step, keys: string[] = []) => {
@@ -576,6 +601,11 @@ export class Overview implements vscode.Disposable {
         }),
       })),
       tests: tests && all && { names: tests.names, older: tests.older, ran: all.reduce((n, t) => n + t.ran, 0), measured: all.reduce((n, t) => n + t.measured, 0) },
+      // Code outside the change that calls a function it changed, with the steps of the change
+      callers: callers && {
+        list: callers.callers.map((c) => ({ from: c.from, to: c.to, file: c.file, line: c.line, steps: stepsAt(c.changed.file, c.changed.line) })),
+        more: callers.more,
+      },
       // The changed lines no test ran, with the change they are in
       untested:
         map &&

@@ -2093,17 +2093,25 @@ button.step-answered:hover {
 
 /* The choices the agent leaves to you */
 .decisions .section-label,
-.untested .section-label {
+.found .section-label {
   display: flex;
   align-items: baseline;
   gap: 10px;
 }
 
 .decisions .section-label .muted,
-.untested .section-label .muted {
+.found .section-label .muted {
   font-weight: normal;
   letter-spacing: normal;
   text-transform: none;
+}
+
+.found .entry-note code {
+  font-family: var(--mono);
+}
+
+.found-more {
+  margin-top: 4px;
 }
 
 .decision {

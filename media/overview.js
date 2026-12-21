@@ -1306,6 +1306,7 @@
             ),
           )
         : null,
+      w.callers?.list.length ? part('callers', [w.callers, w.steps.map((s) => [s.id, s.number])], () => callersView(w)) : null,
       w.untested?.length ? part('untested', [w.untested, w.tests, w.steps.map((s) => [s.id, s.number])], () => untestedView(w)) : null,
       part('verification', state.checks.summary, () =>
         h(
@@ -1615,12 +1616,49 @@
     return `tests ran ${t.ran} of ${lines}, not ${t.untested}`;
   }
 
+  // Code the change doesn't touch that calls a function it changes, as the language's call hierarchy finds it
+  function callersView(w) {
+    const steps = new Map(w.steps.map((s) => [s.id, s]));
+    const { list, more } = w.callers;
+    return h(
+      'div',
+      { class: 'walkthrough-section found' },
+      h('div', { class: 'section-label' }, 'Unchanged code that calls what changed', h('span', { class: 'muted' }, `${list.length + more}`)),
+      h(
+        'ul',
+        { class: 'entries' },
+        list.map((c) =>
+          h(
+            'li',
+            { class: 'entry fact' },
+            icon('prereview', 'mark'),
+            h(
+              'button',
+              { class: 'plain entry-link', type: 'button', title: 'Open', onclick: () => post({ type: 'openStop', key: '', path: c.file, line: c.line }) },
+              filePath(c.file),
+              h('span', { class: 'entry-lines' }, `${c.line}`),
+            ),
+            h(
+              'span',
+              { class: 'entry-note' },
+              h('code', {}, c.from),
+              ' calls ',
+              h('code', {}, c.to),
+              c.steps.length ? ` · ${c.steps.map((id) => `step ${steps.get(id)?.number}`).join(', ')}` : '',
+            ),
+          ),
+        ),
+      ),
+      more ? h('div', { class: 'muted found-more' }, `And ${plural(more, 'more caller')}`) : null,
+    );
+  }
+
   // The changed lines no test ran, by the coverage of the checks that measure it
   function untestedView(w) {
     const steps = new Map(w.steps.map((s) => [s.id, s]));
     return h(
       'div',
-      { class: 'walkthrough-section untested' },
+      { class: 'walkthrough-section found' },
       h(
         'div',
         { class: 'section-label' },
