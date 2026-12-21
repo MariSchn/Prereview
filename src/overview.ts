@@ -1,15 +1,23 @@
 import { randomBytes } from 'crypto';
+import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { Checks } from './checks';
+import { Caller, unchangedCallers } from './callers';
+import { CheckRow, Checks } from './checks';
+import { Hits, changeTests, countsIn, readLcov } from './coverage';
 import {
+  CodeRef,
   CommentKind,
+  Flow,
   REVIEWER,
+  Sequence,
   Step,
+  Table,
   Thread,
   ThreadStatus,
   Walkthrough,
   authorName,
+  checkKey,
   commentKind,
   checkPastable,
   countStatuses,
@@ -21,7 +29,8 @@ import {
 } from './model';
 import { approvedStep, notBuiltRequest, planHash, stepText, textDiff } from './plan';
 import { Position, Review } from './review';
-import { Claim, checkLabel, currentStop, entryFlag, filesInSteps, fixRequest, hunkSpan, moveLabel, notInWalkthrough, stepFiles, stopKeys, steps, threadInStep, walkthroughState } from './walkthrough';
+import { changeMap, codeState, flowLayers, lineAfter, removedState } from './visual';
+import { Claim, changedFileOf, checkLabel, currentStop, entryFlag, filesInSteps, fixRequest, hunkSpan, moveLabel, notInWalkthrough, stepFiles, stopKeys, steps, threadInStep, walkthroughState } from './walkthrough';
 
 // How many of a step's changes that aren't its common edit the card shows
 const SHOWN_DIFFERENT = 10;
@@ -76,6 +85,10 @@ export class Overview implements vscode.Disposable {
   private posted?: string;
   private rendered = new Map<string, string>();
   private stale = new Map<string, string>();
+  // The code outside the change that calls what it changed, by review, with the code it was found on. Language servers
+  // can take a while, so Prereview looks it up in the background, for one review at a time.
+  private callers = new Map<string, { key: string; found: { callers: Caller[]; more: number } }>();
+  private findingCallers = false;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -240,8 +253,14 @@ export class Overview implements vscode.Disposable {
         if (!body) return;
         const step = message.step === undefined ? undefined : steps(review.data).find((s) => s.id === message.step);
         if (message.step !== undefined && !step) throw new Error('This step is no longer in the walkthrough.');
-        await review.addThread(step ? { step: step.id } : {}, body);
+        await review.addThread({ ...(step ? { step: step.id } : {}), ...(message.explain === true ? { explain: true } : {}) }, body);
         return;
+      }
+      case 'decide': {
+        const walkthrough = review.data.walkthrough;
+        const decision = typeof walkthrough === 'object' ? walkthrough.decisions?.find((d) => d.id === message.id) : undefined;
+        if (!decision?.options.includes(message.option)) throw new Error('This decision is no longer in the walkthrough.');
+        return review.choose(decision, message.option);
       }
       case 'openStep': {
         const list = steps(review.data);
@@ -386,6 +405,7 @@ export class Overview implements vscode.Disposable {
     const { data } = review;
     const inSteps = filesInSteps(stepList, review.files);
     const changedSinceHandoff = review.changedSinceHandoff();
+    const checks = await this.checks.view(review);
     return {
       reviewId: review.filePath,
       title: data.title || review.title,
@@ -411,8 +431,8 @@ export class Overview implements vscode.Disposable {
       unreadable: data.unreadable,
       description: data.description ? await this.markdown(data.description) : undefined,
       plan: plan(review),
-      walkthrough: await this.walkthrough(review),
-      checks: await this.checks.view(review),
+      walkthrough: await this.walkthrough(review, checks.rows),
+      checks,
       handoff: review.handedOff && {
         at: review.handedOff,
         changed: changedSinceHandoff.length,
@@ -426,15 +446,70 @@ export class Overview implements vscode.Disposable {
     };
   }
 
-  private async walkthrough(review: Review) {
+  // The lcov files of the checks that write one and that you or the agent ran, with the names of those checks and
+  // whether any of them ran on older code
+  private async testRuns(review: Review, rows: CheckRow[]) {
+    const dir = review.targetDir;
+    const found = (review.data.checks ?? []).flatMap((check) => {
+      const row = rows.find((r) => r.key === checkKey(check))!;
+      // A command for a subfolder starts with cd <folder> &&, as the instructions ask, and its tools write source paths
+      // from there
+      const folder = /^cd\s+(\S+)\s*&&/.exec(check.command ?? '')?.[1] ?? '';
+      return dir && check.coverage && row.tone !== 'notRun' ? [{ file: path.join(dir, check.coverage), folder, row }] : [];
+    });
+    if (!dir || !found.length) return undefined;
+    const roots = [dir, await fs.realpath(dir).catch(() => dir)];
+    const read = await Promise.all(found.map(async (f) => ({ row: f.row, hits: await readLcov(f.file, roots, f.folder) })));
+    const runs = read.filter((r): r is { row: CheckRow; hits: Hits } => r.hits !== undefined);
+    return runs.length ? { reports: runs.map((r) => r.hits), names: runs.map((r) => r.row.name), older: runs.some((r) => r.row.tone === 'outdated') } : undefined;
+  }
+
+  // The callers last found for the review, looked up again once its code changed and shown as they are found. The
+  // lookup stops once another review is shown or the code changed again, and starts over when the review shows next.
+  private callersOf(review: Review) {
+    const { targetDir: dir, hunks, hunksKey: key, files } = review;
+    const known = this.callers.get(review.filePath);
+    if (dir && hunks && key && known?.key !== key && !this.findingCallers) {
+      this.findingCallers = true;
+      void (async () => {
+        for await (const found of unchangedCallers(dir, review.ordered(files), hunks)) {
+          const shown = this.callers.get(review.filePath);
+          if (shown?.key !== key || JSON.stringify(shown.found) !== JSON.stringify(found)) {
+            this.callers.set(review.filePath, { key, found });
+            void this.update();
+          }
+          if (this.review !== review || review.hunksKey !== key) {
+            this.callers.delete(review.filePath);
+            break;
+          }
+        }
+      })()
+        .catch(() => {
+          if (this.callers.get(review.filePath)?.key !== key) this.callers.set(review.filePath, { key, found: { callers: [], more: 0 } });
+        })
+        .finally(() => {
+          this.findingCallers = false;
+          void this.update();
+        });
+    }
+    return known?.found;
+  }
+
+  private async walkthrough(review: Review, rows: CheckRow[]) {
     const state = walkthroughState(review.data);
     const list = review.placedSteps();
     if (state !== 'steps') return { state, asked: !!review.data.walkthrough };
     const { files } = review;
-    const present = await review.filesAt(list.flatMap((s) => s.code.map((c) => c.file)).filter((file) => !files.some((f) => f.path === file)));
+    const w = review.data.walkthrough as Walkthrough;
+    // The code the walkthrough points at, of which the files the change leaves alone are looked up
+    const named = [...list.flatMap((s) => [...s.code, ...pictureCode(s), ...(s.recorded ? [s.recorded] : [])]), ...(w.decisions ?? []).flatMap((d) => d.code ?? [])];
+    const present = await review.filesAt(named.map((c) => c.file).filter((file) => !files.some((f) => f.path === file)));
     const covered = review.coverage();
     const unnamed = new Set(notInWalkthrough(list, files).map((f) => f.path));
     const span = (s: { start: number; end: number }, dash: string) => (s.start === s.end ? `${s.start}` : `${s.start}${dash}${s.end}`);
+    // A renamed file named by its old path shows and opens at its new one
+    const shownFile = (file: string) => files.find((f) => f.oldPath === file && f.path !== file && !files.some((g) => g.path === file))?.path ?? file;
+    const fileOf = (file: string) => changedFileOf(file, files)?.path ?? file;
     // Without hunks, the changed files no step names
     const uncovered = (covered?.uncovered ?? review.ordered([...files].filter((f) => unnamed.has(f.path))).map((file) => ({ file, hunks: [] }))).map(({ file, hunks }) => {
       const spans = hunks.flatMap((h) => hunkSpan(h) ?? []);
@@ -466,15 +541,104 @@ export class Overview implements vscode.Disposable {
     const rest = tour.find((t) => !t.step);
     // In a draft plan, entries point at code as it is before the change, and at files it will add
     const draft = review.planPhase === 'draft';
+    const map = review.hunks && !draft ? changeMap(list, files, review.hunks) : undefined;
+    // What the tests ran of each change on the map
+    const tests = map && (await this.testRuns(review, rows));
+    const tested =
+      map &&
+      tests &&
+      map.map((f) => {
+        const counts = countsIn(tests.reports, f.path);
+        return f.changes.map((c) => changeTests(c.added ? c.lines : undefined, counts));
+      });
+    const all = tested?.flat();
+    const callers = map && this.callersOf(review);
+    // The steps of the change at a line
+    const stepsAt = (file: string, line: number) => map?.find((f) => f.path === file)?.changes.find((c) => c.lines && line >= c.lines.start && line <= c.lines.end)?.steps ?? [];
+    // Code a picture or a decision points at, with what the change does to it, opening as the step's entry on it if it
+    // has one
+    const codeAt = (ref: CodeRef, step?: Step, keys: string[] = []) => {
+      const state = codeState(ref, files, review.hunks, present);
+      const entry = step ? step.code.findIndex((c) => fileOf(c.file) === fileOf(ref.file) && overlaps(c, ref)) : -1;
+      return {
+        key: keys[entry] ?? '',
+        file: shownFile(ref.file),
+        line: ref.startLine,
+        lines: ref.startLine === undefined ? undefined : span({ start: ref.startLine, end: ref.endLine ?? ref.startLine }, '–'),
+        state: draft ? (state === 'not found' ? 'new file' : undefined) : state,
+        current: !!current && fileOf(current.file) === fileOf(ref.file) && overlaps(current.lines ? { startLine: current.lines.start, endLine: current.lines.end } : {}, ref),
+      };
+    };
+    // Code before the change that a box the change removes points at, opening the diff where it was
+    const removedAt = (ref: CodeRef) => {
+      const hunks = review.hunks?.get(fileOf(ref.file));
+      return {
+        key: '',
+        file: shownFile(ref.file),
+        line: ref.startLine !== undefined && hunks ? lineAfter(ref.startLine, hunks).line : ref.startLine,
+        lines: ref.startLine === undefined ? undefined : span({ start: ref.startLine, end: ref.endLine ?? ref.startLine }, '–'),
+        state: removedState(ref, files, review.hunks, present),
+        current: false,
+      };
+    };
     return {
       state,
-      unreadable: (review.data.walkthrough as Walkthrough).unreadable,
+      unreadable: w.unreadable,
+      // The choices the agent leaves to you, with the option last chosen in a thread about each
+      decisions: w.decisions
+        ? await Promise.all(
+            w.decisions.map(async (d) => {
+              const thread = review.data.threads.find((t) => t.decision === d.id);
+              const chosen = [...(thread?.comments ?? [])].reverse().map((c) => d.options.indexOf(c.body.trim())).find((k) => k >= 0);
+              return {
+                id: d.id,
+                title: d.title,
+                body: d.body ? await this.markdown(d.body) : undefined,
+                code: d.code && codeAt(d.code),
+                options: d.options,
+                chosen,
+                thread: thread?.id,
+              };
+            }),
+          )
+        : undefined,
+      unreadableDecisions: w.unreadableDecisions,
       budget: !files.length
         ? undefined
         : covered
           ? `Read ${covered.read} line${covered.read === 1 ? '' : 's'}${covered.generated ? ` · ${covered.generated} generated` : ''}`
           : review.coverageError && `Prereview can't work out which changes the steps cover: ${review.coverageError}`,
       progress: review.progress(),
+      // Every change, with the steps that claim it and the stop it opens at
+      map: map?.map((f, i) => ({
+        path: f.path,
+        changes: f.changes.map((c, k) => {
+          const t = tested?.[i][k];
+          return {
+            steps: c.steps,
+            key: c.keys[0],
+            line: c.lines?.start,
+            lines: c.lines && span(c.lines, '–'),
+            added: c.added,
+            deleted: c.deleted,
+            current: !!current && c.keys.includes(current.key),
+            tests: t && { tested: t.tested, ran: t.ran, measured: t.measured, untested: t.untested.map((s) => span(s, '–')).join(', ') },
+          };
+        }),
+      })),
+      tests: tests && all && { names: tests.names, older: tests.older, ran: all.reduce((n, t) => n + t.ran, 0), measured: all.reduce((n, t) => n + t.measured, 0) },
+      // Code outside the change that calls a function it changed, with the steps of the change
+      callers: callers && {
+        list: callers.callers.map((c) => ({ from: c.from, to: c.to, file: c.file, line: c.line, steps: stepsAt(c.changed.file, c.changed.line) })),
+        more: callers.more,
+      },
+      // The changed lines no test ran, with the change they are in
+      untested:
+        map &&
+        tested &&
+        map.flatMap((f, i) =>
+          f.changes.flatMap((c, k) => tested[i][k].untested.map((s) => ({ path: f.path, key: c.keys[0], line: s.start, lines: span(s, '–'), steps: c.steps }))),
+        ),
       tour: {
         // The step the tour is on, null for the changes no step claims
         step: at ? (at.step?.id ?? null) : undefined,
@@ -500,11 +664,52 @@ export class Overview implements vscode.Disposable {
       },
       steps: await Promise.all(
         list.map(async (s, i) => {
+          const asked = review.data.threads.find((t) => t.id === s.answers);
           const sizes = covered?.steps[i];
           const change = changes[i];
           const threads = review.data.threads.filter((t) => threadInStep(s, t, review.position(t), files));
           const flags = s.code.map((c) => entryFlag(c, files, present));
           const keys = stopKeys(s);
+          const codeView = (ref: CodeRef) => codeAt(ref, s, keys);
+          const flowView = (flow: Flow) => {
+            const nodes = new Map(flow.nodes.map((n) => [n.id, n]));
+            return {
+              layers: flowLayers(flow).map((layer) =>
+                layer.map((id) => {
+                  const n = nodes.get(id)!;
+                  // In a draft plan, a box the change will remove points at the code as it is
+                  return { id, label: n.label, code: n.code && (n.change === 'removed' && !draft ? removedAt(n.code) : codeView(n.code)), change: n.change };
+                }),
+              ),
+              edges: flow.edges,
+              cases: flow.cases,
+              unreadable: flow.unreadable,
+            };
+          };
+          const sequenceView = (sequence: Sequence) => ({
+            participants: sequence.participants.map((p) => ({ id: p.id, label: p.label, code: p.code && codeView(p.code) })),
+            messages: sequence.messages.map((m) => ({ from: m.from, to: m.to, label: m.label, event: m.event, code: m.code && codeView(m.code) })),
+            cases: sequence.cases,
+            unreadable: sequence.unreadable,
+          });
+          const tableView = async (table: Table) => ({
+            columns: table.columns,
+            rows: await Promise.all(
+              table.rows.map(async (row) => ({
+                cells: await Promise.all(
+                  row.cells.map(async (c) => {
+                    // Text such as 10:30 reads as a file and line, so only a file that is there links
+                    const code = c.code && codeView(c.code);
+                    return code && code.state !== 'not found' ? { code } : { html: c.text.trim() ? await this.markdown(c.text) : '' };
+                  }),
+                ),
+                verdict: row.verdict,
+                test: row.test && codeView(row.test),
+                note: row.note ? await this.markdown(row.note) : undefined,
+              })),
+            ),
+            unreadable: table.unreadable,
+          });
           const checked = sizes?.checks ?? [];
           const shown = checked.filter((c) => c.check.diff);
           // A change as a link to its stop, the first of an entry claiming it, with its label, and also as a mini-diff
@@ -527,6 +732,9 @@ export class Overview implements vscode.Disposable {
             title: s.title,
             body: s.body ? await this.markdown(s.body) : undefined,
             attention: s.attention ? await this.markdown(s.attention) : undefined,
+            flow: s.flow === 'unreadable' ? s.flow : s.flow?.nodes.length || s.flow?.unreadable ? flowView(s.flow) : undefined,
+            table: s.table === 'unreadable' ? s.table : s.table?.rows.length || s.table?.unreadable ? await tableView(s.table) : undefined,
+            sequence: s.sequence === 'unreadable' ? s.sequence : s.sequence?.participants.length || s.sequence?.unreadable ? sequenceView(s.sequence) : undefined,
             mechanical: !!s.mechanical,
             // What Prereview made of the changes only mechanical steps claim, as hints: how many look mechanical, the ones it
             // lists as diffs, and how many others it can't tell about
@@ -550,6 +758,7 @@ export class Overview implements vscode.Disposable {
             moved: sizes?.moved.length ? sizes.moved.map((c) => hunkLink(c, moveLabel(c.move).replace(/`/g, ''))) : undefined,
             files: new Set(s.code.map((c) => c.file)).size,
             unreadable: s.unreadable,
+            recorded: s.recorded && codeView(s.recorded),
             state: states[i],
             // Whether files changed since the step was reviewed, not only its text
             since: review.sinceReviewed(s).length > 0,
@@ -573,17 +782,28 @@ export class Overview implements vscode.Disposable {
             },
             canOpen: stepFiles(s, files).length > 0,
             open: threads.filter((t) => !t.resolved).length,
-            threads: threads.map((t) => ({ id: t.id, status: threadStatus(t), author: authorName(t.comments[0]?.author ?? ''), text: excerpt(t.comments[0]?.body ?? '') })),
+            threads: threads.map((t) => {
+              const k = list.findIndex((other) => other.answers === t.id);
+              return {
+                id: t.id,
+                status: threadStatus(t),
+                author: authorName(t.comments[0]?.author ?? ''),
+                text: excerpt(t.comments[0]?.body ?? ''),
+                answeredIn: k < 0 ? undefined : { id: list[k].id, number: k + 1 },
+              };
+            }),
+            // The question the agent added or extended the step to answer
+            answers: asked && { id: asked.id, text: excerpt(asked.comments[0]?.body ?? '') },
             code: s.code.map((c, k) => {
               const claims = sizes?.claims[k] ?? 0;
               return {
                 key: keys[k],
                 current: current?.key === keys[k],
-                // A renamed file named by its old path shows and opens at its new one
-                file: files.find((f) => f.oldPath === c.file && f.path !== c.file && !files.some((g) => g.path === c.file))?.path ?? c.file,
+                file: shownFile(c.file),
                 line: c.startLine,
                 lines: c.startLine === undefined ? undefined : c.startLine === c.endLine ? `${c.startLine}` : `${c.startLine}–${c.endLine}`,
                 note: c.note,
+                values: c.values,
                 flag: draft
                   ? flags[k] === 'not found'
                     ? 'new file'
@@ -666,6 +886,22 @@ function plan(review: Review) {
   const phase = review.planPhase;
   if (!phase) return undefined;
   return { phase, approvedAt: review.approval?.at, hash: planHash(steps(review.data)) };
+}
+
+// The code a step's pictures point at
+function pictureCode(step: Step): CodeRef[] {
+  const { flow, table, sequence } = step;
+  return [
+    ...(typeof flow === 'object' ? flow.nodes.flatMap((n) => n.code ?? []) : []),
+    ...(typeof table === 'object' ? table.rows.flatMap((r) => [...r.cells.flatMap((c) => c.code ?? []), ...(r.test ? [r.test] : [])]) : []),
+    ...(typeof sequence === 'object' ? [...sequence.participants, ...sequence.messages].flatMap((p) => p.code ?? []) : []),
+  ];
+}
+
+// Whether two pieces of code in one file share a line, a whole file sharing all of them
+function overlaps(a: Pick<CodeRef, 'startLine' | 'endLine'>, b: Pick<CodeRef, 'startLine' | 'endLine'>): boolean {
+  if (a.startLine === undefined || b.startLine === undefined) return true;
+  return a.startLine <= (b.endLine ?? b.startLine) && b.startLine <= (a.endLine ?? a.startLine);
 }
 
 // The start of a comment, on one line

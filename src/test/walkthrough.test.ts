@@ -1,11 +1,12 @@
 import { removeDir, tempDir } from './temp';
 import * as assert from 'assert';
+import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { test } from 'node:test';
 import { orderFiles } from '../fileTree';
 import { ChangedFile, Hunk, changedFiles, changedHunks, git } from '../git';
-import { CodeRef, ReviewData, Step } from '../model';
+import { CodeRef, Flow, ReviewData, Sequence, Step, Table } from '../model';
 import {
   TourContext,
   Checking,
@@ -163,6 +164,46 @@ test('a step is stale when code under its entries changed since its record and t
   // A title Prereview filled in moves with the step's place without making it rewritten
   const untitled = { ...step, title: 'Step 2', untitled: true };
   assert.strictEqual(stepHash({ ...untitled, title: 'Step 3' }), stepHash(untitled));
+});
+
+test("a step's pictures count toward what it says, without their line numbers, and a step without them means what it did", () => {
+  const step = entries('cart', [{ file: 'src/cart.ts', startLine: 4, endLine: 9 }]);
+  // What a step hashed to before steps could have pictures, so marks and records taken then still match
+  const before = createHash('sha1').update(JSON.stringify(['cart', undefined, undefined, undefined, undefined, [['src/cart.ts', undefined]]])).digest('hex');
+  assert.strictEqual(stepHash(step), before);
+  const flow: Flow = { nodes: [{ id: 'a', label: 'A', code: { file: 'src/cart.ts', startLine: 4, endLine: 9 } }], edges: [] };
+  const drawn = { ...step, flow };
+  assert.notStrictEqual(stepHash(drawn), before);
+  const moved = { ...step, flow: { ...flow, nodes: [{ ...flow.nodes[0], code: { file: 'src/cart.ts', startLine: 6, endLine: 11 } }] } };
+  assert.strictEqual(stepHash(moved), stepHash(drawn));
+  assert.notStrictEqual(stepHash({ ...step, flow: { ...flow, nodes: [{ ...flow.nodes[0], label: 'B' }] } }), stepHash(drawn));
+  assert.notStrictEqual(stepHash({ ...step, flow: { ...flow, nodes: [{ ...flow.nodes[0], change: 'removed' }] } }), stepHash(drawn));
+  const cell = (line: number) => ({ text: `src/cart.ts:${line}`, code: { file: 'src/cart.ts', startLine: line, endLine: line } });
+  const table: Table = { columns: ['Case'], rows: [{ cells: [cell(4)] }] };
+  assert.strictEqual(stepHash({ ...step, table: { ...table, rows: [{ cells: [cell(8)] }] } }), stepHash({ ...step, table }));
+  const pin = (line: number) => ({ file: 'test/cart.test.ts', startLine: line, endLine: line + 2 });
+  const judged: Table = { ...table, rows: [{ cells: [cell(4)], verdict: 'better', test: pin(3) }] };
+  assert.notStrictEqual(stepHash({ ...step, table: judged }), stepHash({ ...step, table }));
+  assert.strictEqual(stepHash({ ...step, table: { ...judged, rows: [{ ...judged.rows[0], test: pin(7) }] } }), stepHash({ ...step, table: judged }));
+  assert.notStrictEqual(stepHash({ ...step, table: { ...judged, rows: [{ ...judged.rows[0], note: 'Why' }] } }), stepHash({ ...step, table: judged }));
+  assert.notStrictEqual(stepHash({ ...step, table: 'unreadable' }), stepHash({ ...step, table }));
+  assert.notStrictEqual(stepHash({ ...drawn, flow: { ...flow, cases: [{ label: 'First', nodes: ['a'] }] } }), stepHash(drawn));
+  const sequence: Sequence = {
+    participants: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B', code: { file: 'src/cart.ts', startLine: 4 } }],
+    messages: [{ from: 'a', to: 'b', label: 'calls', code: { file: 'src/cart.ts', startLine: 5, endLine: 5 } }],
+  };
+  const told = stepHash({ ...step, sequence });
+  const message = sequence.messages[0];
+  assert.strictEqual(stepHash({ ...step, sequence: { ...sequence, messages: [{ ...message, code: { file: 'src/cart.ts', startLine: 9, endLine: 9 } }] } }), told);
+  assert.notStrictEqual(stepHash({ ...step, sequence: { ...sequence, messages: [{ ...message, event: true }] } }), told);
+  assert.notStrictEqual(stepHash({ ...step, sequence: { ...sequence, cases: [{ label: 'First', messages: [1] }] } }), told);
+  // Recorded values count too, and the test that recorded them, but not its line
+  const valued = { ...step, code: [{ ...step.code[0], values: { total: '9' } }] };
+  assert.notStrictEqual(stepHash(valued), before);
+  assert.notStrictEqual(stepHash({ ...valued, code: [{ ...step.code[0], values: { total: '10' } }] }), stepHash(valued));
+  const recorded = { ...valued, recorded: { file: 'test/cart.test.ts', startLine: 11 } };
+  assert.notStrictEqual(stepHash(recorded), stepHash(valued));
+  assert.strictEqual(stepHash({ ...recorded, recorded: { file: 'test/cart.test.ts', startLine: 14 } }), stepHash(recorded));
 });
 
 test('the request to fix the walkthrough names the stale steps and the changes no step explains', () => {

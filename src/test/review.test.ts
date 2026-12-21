@@ -121,6 +121,29 @@ test('only the old and new version of a changed file take comments', async () =>
   }
 });
 
+test('a decision chosen twice at once is one thread, and choosing again opens it for the agent', async () => {
+  const r = await repo({ 'a.ts': lines('one', 'two') });
+  try {
+    r.write('a.ts', lines('one', 'two', 'three'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    const decision = { id: 'cache', title: 'Keep the cache?', code: { file: 'a.ts', startLine: 2, endLine: 3 }, options: ['Keep', 'Drop'] };
+    await Promise.all([review.choose(decision, 'Keep'), review.choose(decision, 'Keep')]);
+    assert.deepStrictEqual(
+      onDisk(review).threads.map((t: any) => [t.decision, t.file, t.startLine, t.endLine, t.snippet, t.comments.map((c: any) => c.body)]),
+      [['cache', 'a.ts', 2, 3, 'two\nthree', ['Keep']]],
+    );
+    const id = review.data.threads[0].id;
+    await review.setResolved(id, true);
+    await review.choose(decision, 'Drop');
+    await review.choose(decision, 'Drop');
+    assert.deepStrictEqual([onDisk(review).threads[0].resolved, onDisk(review).threads[0].comments.map((c: any) => c.body)], [false, ['Keep', 'Drop']]);
+    review.dispose();
+    await review.idle();
+  } finally {
+    r.cleanup();
+  }
+});
+
 test('a thread follows its line when lines above it are deleted, and the new line is written back', async () => {
   const code = ['import x', 'const a = 1', '', 'function f() {', '  return a', '}'];
   const r = await repo({ 'a.ts': lines('old') });

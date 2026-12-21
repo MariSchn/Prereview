@@ -8,8 +8,10 @@ import {
   CHECKS_INSTRUCTIONS,
   PLAN_AGENT_INSTRUCTIONS,
   PLAN_INSTRUCTIONS,
+  Flow,
   REVIEWER,
   ReviewDocument,
+  Table,
   WALKTHROUGH_AGENT_INSTRUCTIONS,
   Walkthrough,
   agentPrompt,
@@ -557,6 +559,282 @@ test('walkthrough entries in another form are counted and never read as the whol
   assert.deepStrictEqual([b.id, b.title, b.body, b.mechanical, b.code], ['b', 'Step 2', undefined, undefined, []]);
 });
 
+test('parseReview reads the flow and table a step draws, with the code of boxes and of cells that are only a reference', () => {
+  const flow = {
+    nodes: [
+      { id: 'you', label: 'You' },
+      { id: 'start', label: 'Start Review', code: 'src/controller.ts:713-720' },
+      { id: 2, label: 'pickRepository()', code: { file: '/repo/src/controller.ts', startLine: 1063, endLine: '1076' } },
+      { label: 'Reviews list', code: 'src/reviewsView.ts' },
+    ],
+    edges: [
+      { from: 'you', to: 'start', label: 'clicks' },
+      { from: 'start', to: 2 },
+      { from: '2', to: 'Reviews list', label: '' },
+    ],
+  };
+  const table = {
+    columns: ['Setup', 'Before', 'After', 'Test'],
+    rows: [
+      ['Two folders', 'Only the first', 'Both', 'src/test/review.test.ts:668-700'],
+      ['Git off', 1, true, null],
+      ['Not only a reference', 'src/a.ts', 'src/a.ts:12 and more', ' src/b.ts:4 '],
+    ],
+  };
+  const [step] = walkthroughOf([{ id: 'open', title: 'Opening a review', flow, table }]).steps;
+  const ref = (file: string, startLine?: number, endLine?: number) => ({ file, startLine, endLine, note: undefined });
+  assert.deepStrictEqual(step.flow, {
+    nodes: [
+      { id: 'you', label: 'You' },
+      { id: 'start', label: 'Start Review', code: ref('src/controller.ts', 713, 720) },
+      { id: '2', label: 'pickRepository()', code: ref('src/controller.ts', 1063, 1076) },
+      { id: 'Reviews list', label: 'Reviews list', code: ref('src/reviewsView.ts') },
+    ],
+    edges: [
+      { from: 'you', to: 'start', label: 'clicks' },
+      { from: 'start', to: '2' },
+      { from: '2', to: 'Reviews list' },
+    ],
+  });
+  const read = step.table as Table;
+  assert.deepStrictEqual(read.columns, table.columns);
+  assert.deepStrictEqual(
+    read.rows.map((r) => r.cells.map((c) => (c.code ? [c.text, c.code.file, c.code.startLine, c.code.endLine] : c.text))),
+    [
+      ['Two folders', 'Only the first', 'Both', ['src/test/review.test.ts:668-700', 'src/test/review.test.ts', 668, 700]],
+      ['Git off', '1', 'true', ''],
+      ['Not only a reference', 'src/a.ts', 'src/a.ts:12 and more', [' src/b.ts:4 ', 'src/b.ts', 4, 4]],
+    ],
+  );
+  assert.strictEqual(read.unreadable, undefined);
+  // Prereview never writes them
+  const doc = new ReviewDocument(JSON.stringify({ base: 'main', threads: [], walkthrough: { steps: [{ id: 'open', title: 'T', flow, table }] } }));
+  assert.deepStrictEqual(JSON.parse(doc.toString()).walkthrough.steps[0], { id: 'open', title: 'T', flow, table });
+});
+
+test('a flow marks the boxes and arrows only the code after or before the change has', () => {
+  const flow = {
+    nodes: [
+      { id: 'start', code: 'src/controller.ts:713-720' },
+      { id: 'pick', code: 'src/controller.ts:1063-1076', added: true },
+      { id: 'first', code: 'src/controller.ts:700-705', removed: true },
+      { id: 'list', added: 'yes' },
+    ],
+    edges: [
+      { from: 'start', to: 'pick', added: true },
+      { from: 'start', to: 'first', label: 'path', removed: true },
+      { from: 'pick', to: 'list', removed: 1 },
+    ],
+  };
+  const read = walkthroughOf([{ id: 'open', flow }]).steps[0].flow as Flow;
+  assert.deepStrictEqual(
+    read.nodes.map((n) => [n.id, n.change]),
+    [
+      ['start', undefined],
+      ['pick', 'added'],
+      ['first', 'removed'],
+      ['list', undefined],
+    ],
+  );
+  assert.deepStrictEqual(read.edges, [
+    { from: 'start', to: 'pick', change: 'added' },
+    { from: 'start', to: 'first', label: 'path', change: 'removed' },
+    { from: 'pick', to: 'list' },
+  ]);
+  assert.strictEqual(read.unreadable, undefined);
+});
+
+test('a flow or table in another form is unreadable, and the parts of one that cannot be read are counted', () => {
+  const [a, b, c, d] = walkthroughOf([
+    {
+      id: 'a',
+      flow: {
+        nodes: [{ id: 'a' }, { id: 'a', label: 'Again' }, { label: '  ' }, 'box', { id: 'b', code: 'src/x.ts:L12' }, { id: 'c', code: { file: 'src/x.ts', lines: '1-2' } }],
+        edges: [{ from: 'a', to: 'b' }, { from: 'a', to: 'gone' }, ['a', 'b'], { from: 'b' }],
+      },
+      table: { rows: [['x', { text: 'y' }, ['z']], 'row', []] },
+    },
+    { id: 'b', flow: { edges: [] }, table: [['x']] },
+    { id: 'c', flow: ['a'], table: { columns: 'Setup', rows: [] } },
+    { id: 'd', flow: null, table: null },
+  ]).steps;
+  const flow = a.flow as Flow;
+  // A box with the id of another, two without a name, the code of two boxes, which stay, and three arrows
+  assert.deepStrictEqual(
+    [flow.nodes.map((n) => [n.id, n.label, n.code]), flow.edges, flow.unreadable],
+    [
+      [
+        ['a', 'a', undefined],
+        ['b', 'b', undefined],
+        ['c', 'c', undefined],
+      ],
+      [{ from: 'a', to: 'b' }],
+      8,
+    ],
+  );
+  const table = a.table as Table;
+  assert.deepStrictEqual([table.columns, table.rows.map((r) => r.cells.map((cell) => cell.text)), table.unreadable], [[], [['x', '', ''], []], 3]);
+  assert.deepStrictEqual([b.flow, b.table, c.flow, c.table], ['unreadable', 'unreadable', 'unreadable', 'unreadable']);
+  assert.deepStrictEqual(['flow' in d, 'table' in d], [false, false]);
+});
+
+test('a table row can judge its case, name the test that pins it and explain it', () => {
+  const table = {
+    columns: ['Setup', 'After'],
+    rows: [
+      { cells: ['Two folders', 'Both'], verdict: 'better', test: 'src/test/smoke.ts:97-136', note: 'A new smoke test opens **two**.' },
+      { cells: ['Git off', 'Nothing'], verdict: 'worse', test: null },
+      ['A list', 'is a row'],
+      { cells: ['Not judged'], note: ' ' },
+      { cells: ['Judged in another form'], verdict: 'fine', test: 'src/x.ts:L1' },
+      { cells: 'x' },
+      { verdict: 'same' },
+    ],
+  };
+  const read = walkthroughOf([{ id: 't', title: 'T', table }]).steps[0].table as Table;
+  assert.deepStrictEqual(
+    read.rows.map((r) => [r.cells.map((c) => c.text), r.verdict, r.test && [r.test.file, r.test.startLine, r.test.endLine], r.note]),
+    [
+      [['Two folders', 'Both'], 'better', ['src/test/smoke.ts', 97, 136], 'A new smoke test opens **two**.'],
+      [['Git off', 'Nothing'], 'worse', undefined, undefined],
+      [['A list', 'is a row'], undefined, undefined, undefined],
+      [['Not judged'], undefined, undefined, undefined],
+      [['Judged in another form'], undefined, undefined, undefined],
+    ],
+  );
+  // A verdict and a test in another form, and two rows without cells
+  assert.strictEqual(read.unreadable, 4);
+});
+
+test('an entry can have the values a test run held at its code, and its step the test that recorded them', () => {
+  const [step] = walkthroughOf([
+    {
+      id: 'cart',
+      title: 'T',
+      recorded: 'test/cart.test.ts:11',
+      code: [
+        { file: 'src/cart.ts', startLine: 4, endLine: 9, values: { subtotal: '10.005', discount: { percent: 10 }, total: 9, code: null } },
+        { file: 'src/cart.ts', values: { total: '9' } },
+        { file: 'src/pricing.ts', startLine: 7, values: 'total: 9' },
+        { file: 'src/pricing.ts', lines: '7-8', values: {} },
+      ],
+    },
+  ]).steps;
+  assert.deepStrictEqual(
+    step.code.map((c) => [c.file, c.startLine, c.values]),
+    [
+      ['src/cart.ts', 4, { subtotal: '10.005', discount: '{"percent":10}', total: '9', code: 'null' }],
+      ['src/cart.ts', undefined, { total: '9' }],
+      ['src/pricing.ts', 7, undefined],
+    ],
+  );
+  assert.deepStrictEqual([step.recorded?.file, step.recorded?.startLine, step.unreadable], ['test/cart.test.ts', 11, 1]);
+  const [other] = walkthroughOf([{ id: 'a', title: 'A', recorded: 'test/cart.test.ts:L11', code: [] }]).steps;
+  assert.strictEqual('recorded' in other, false);
+});
+
+test('a question for the agent to answer in the walkthrough is a thread with explain, and its answer a step that answers it', () => {
+  const doc = new ReviewDocument(JSON.stringify({ base: 'main', threads: [], walkthrough: { steps: [{ id: 'cart', title: 'Cart', code: [] }] } }));
+  const id = doc.addThread({ step: 'cart', explain: true }, { id: 'c', author: REVIEWER, body: 'What if the code expired?' });
+  doc.addThread({ step: 'cart' }, { id: 'd', author: REVIEWER, body: 'Nit' });
+  const raw = JSON.parse(doc.toString());
+  assert.deepStrictEqual(
+    raw.threads.map((t: any) => [t.step, t.explain]),
+    [
+      ['cart', true],
+      ['cart', undefined],
+    ],
+  );
+  raw.threads.push({ id: 'odd', explain: 'yes', comments: [{ body: 'Hm' }] });
+  raw.walkthrough.steps.push({ id: 'expired', title: 'An expired code', answers: id, code: [] }, { id: 'other', title: 'Other', answers: 3, code: [] });
+  const data = parseReview(JSON.stringify(raw));
+  assert.deepStrictEqual(
+    data.threads.map((t) => t.explain),
+    [true, undefined, undefined],
+  );
+  assert.deepStrictEqual(
+    (data.walkthrough as Walkthrough).steps.map((s) => s.answers),
+    [undefined, id, undefined],
+  );
+});
+
+test('the walkthrough can leave decisions to the reviewer, and a thread with decision holds the option chosen', () => {
+  const decisions = [
+    { id: 'git-off', title: 'Show nothing with Git off?', body: 'It used to work.', code: 'src/controller.ts:213', options: ['Keep', 'Fall back'] },
+    { title: 'Wait for Source Control', options: ['Keep waiting', ' ', 3], code: 'src/controller.ts:L714' },
+    { id: 'git-off', title: 'Again', options: ['Keep'] },
+    { id: 'none', title: 'No options', options: [] },
+    'decide',
+  ];
+  const withDecisions = (list: unknown) => parseReview(JSON.stringify({ base: 'main', threads: [], walkthrough: { steps: [], decisions: list } }), { roots: ['/repo'] }).walkthrough as Walkthrough;
+  const w = withDecisions(decisions);
+  assert.deepStrictEqual(
+    w.decisions?.map((d) => [d.id, d.title, d.body, d.code && [d.code.file, d.code.startLine], d.options]),
+    [
+      ['git-off', 'Show nothing with Git off?', 'It used to work.', ['src/controller.ts', 213], ['Keep', 'Fall back']],
+      ['Wait for Source Control', 'Wait for Source Control', undefined, undefined, ['Keep waiting']],
+    ],
+  );
+  assert.strictEqual(w.unreadableDecisions, 3);
+  assert.deepStrictEqual([withDecisions('decide').unreadableDecisions, 'decisions' in walkthroughOf([])], [1, false]);
+  const doc = new ReviewDocument(JSON.stringify({ base: 'main', threads: [], walkthrough: { steps: [], decisions } }));
+  doc.addThread({ file: 'src/controller.ts', startLine: 213, endLine: 213, decision: 'git-off' }, { id: 'c', author: REVIEWER, body: 'Fall back' });
+  assert.deepStrictEqual(
+    parseReview(doc.toString()).threads.map((t) => [t.file, t.decision]),
+    [['src/controller.ts', 'git-off']],
+  );
+});
+
+test('parseReview reads the sequence a step draws, and the cases that go through a flow or sequence', () => {
+  const sequence = {
+    participants: [{ id: 'vscode', label: 'VS Code' }, { id: 'ext', label: 'activate()', code: 'src/extension.ts:3-9' }, { label: 'Source Control' }],
+    messages: [
+      { from: 'vscode', to: 'ext', label: 'activates', code: 'src/extension.ts:3' },
+      { from: 'Source Control', to: 'ext', label: 'first scan done', event: true },
+      { from: 'ext', to: 'ext', event: 'yes' },
+    ],
+    cases: [{ label: 'Started during the scan', messages: [1, '2', 3] }],
+  };
+  const flow = { nodes: [{ id: 'a' }, { id: 'b' }], edges: [{ from: 'a', to: 'b' }], cases: [{ label: 'Only a', nodes: ['a'] }] };
+  const [step] = walkthroughOf([{ id: 'start', sequence, flow }]).steps;
+  const ref = (file: string, startLine?: number, endLine?: number) => ({ file, startLine, endLine, note: undefined });
+  assert.deepStrictEqual(step.sequence, {
+    participants: [
+      { id: 'vscode', label: 'VS Code' },
+      { id: 'ext', label: 'activate()', code: ref('src/extension.ts', 3, 9) },
+      { id: 'Source Control', label: 'Source Control' },
+    ],
+    messages: [
+      { from: 'vscode', to: 'ext', label: 'activates', code: ref('src/extension.ts', 3, 3) },
+      { from: 'Source Control', to: 'ext', label: 'first scan done', event: true },
+      { from: 'ext', to: 'ext' },
+    ],
+    cases: [{ label: 'Started during the scan', messages: [1, 2, 3] }],
+  });
+  assert.deepStrictEqual((step.flow as Flow).cases, [{ label: 'Only a', nodes: ['a'] }]);
+  // A message to a participant that isn't there and the code of one, which stays; a case without a label, one that
+  // isn't an object, and the messages of a case that aren't there, such as the one skipped, which drops the case once
+  // it has none. A case numbers the messages as the agent wrote them.
+  const [bad] = walkthroughOf([
+    {
+      id: 'x',
+      sequence: {
+        participants: [{ id: 'a' }],
+        messages: [{ from: 'a', to: 'b' }, { from: 'a', to: 'a', code: 'x.ts:L1' }],
+        cases: [{ label: 'Gone', messages: [1, 5, 0] }, { label: 'Second', messages: [2] }, { messages: [1] }, 'case'],
+      },
+      flow: { nodes: [{ id: 'a' }], cases: { label: 'x' } },
+    },
+  ]).steps;
+  assert.deepStrictEqual(bad.sequence, { participants: [{ id: 'a', label: 'a' }], messages: [{ from: 'a', to: 'a' }], cases: [{ label: 'Second', messages: [1] }], unreadable: 7 });
+  assert.deepStrictEqual(bad.flow, { nodes: [{ id: 'a', label: 'a' }], edges: [], unreadable: 1 });
+  const [none, wrong] = walkthroughOf([
+    { id: 'n', sequence: null },
+    { id: 'w', sequence: { messages: [] } },
+  ]).steps;
+  assert.deepStrictEqual(['sequence' in none, wrong.sequence], [false, 'unreadable']);
+});
+
 test('parseReview reads numeric and duplicate step ids, fills in missing ones, and reads `step` on threads', () => {
   const data = parseReview(
     JSON.stringify({
@@ -721,4 +999,15 @@ test('parseReview reads checks under the names agents use, and counts the entrie
   const doc = new ReviewDocument(JSON.stringify({ base: 'main', threads: [], checks }));
   doc.addThread({}, { id: 'c', author: REVIEWER, body: 'Hi' });
   assert.deepStrictEqual(JSON.parse(doc.toString()).checks, checks);
+});
+
+test('a check can name the lcov file it writes, inside the checkout', () => {
+  const check = (coverage: unknown) => ({ name: String(coverage), command: `test ${String(coverage)}`, result: 'passed', coverage });
+  const data = parseReview(JSON.stringify({ base: 'main', checks: ['coverage/lcov.info', './out/../lcov.info', '/tmp/lcov.info', '../lcov.info', ' ', 3].map(check) }));
+  assert.deepStrictEqual(
+    data.checks?.map((c) => c.coverage),
+    ['coverage/lcov.info', 'lcov.info', undefined, undefined, undefined, undefined],
+  );
+  assert.strictEqual(data.unreadableChecks, undefined);
+  assert.ok(!('coverage' in data.checks![2]));
 });

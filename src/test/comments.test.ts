@@ -125,8 +125,11 @@ test("the tour's notes sit above their code without a reply box, link mentions t
     fs.writeFileSync(path.join(root, 'new.ts'), 'x\n');
     const review = await Review.open(root, 'main', null, new fake.Memento());
     const data = JSON.parse(fs.readFileSync(review.filePath, 'utf8'));
-    const code = [{ file: 'a.ts', startLine: 3, endLine: 3, note: 'Adds three, used in `new.ts:1`' }, 'new.ts'];
-    fs.writeFileSync(review.filePath, JSON.stringify({ ...data, walkthrough: { steps: [{ id: 'c', title: 'Count', body: 'Counts to three.', attention: 'Off by one?', code }] } }));
+    const code = [{ file: 'a.ts', startLine: 3, endLine: 3, note: 'Adds three, used in `new.ts:1`' }, { file: 'new.ts', values: { x: 'x', count: 3 } }];
+    fs.writeFileSync(
+      review.filePath,
+      JSON.stringify({ ...data, walkthrough: { steps: [{ id: 'c', title: 'Count', body: 'Counts to three.', attention: 'Off by one?', recorded: 'a.ts:3', code }] } }),
+    );
     await review.refresh();
     const [step] = await review.tourSteps();
     const notes = new WalkthroughNotes(fake.Uri.file('/media') as any);
@@ -141,7 +144,7 @@ test("the tour's notes sit above their code without a reply box, link mentions t
     assert.strictEqual(agent.label, '1 of 2');
     assert.match(agent.body.value, /^Counts to three\.\n\nHere: Adds three, used in \[`new\.ts:1`\]\(command:prereview\.openNoteLink\?.*\)\n\nLook closely: Off by one\?$/);
     assert.deepStrictEqual(agent.body.isTrusted, { enabledCommands: ['prereview.openNoteLink'] });
-    assert.match(added.comments[0].body.value, /^Here: \[`new\.ts`\]/);
+    assert.match(added.comments[0].body.value, /^Here: \[`new\.ts`\]\(command:[^)]*\)\n\nRecorded in a run of \[`a\.ts:3`\]\(command:[^)]*\):\n\n- `x`: `x`\n- `count`: `3`$/);
     // Shown again unchanged, the notes stay; at another stop, they are made anew with that one open
     notes.show(review, step, 1, step.stops[0].key);
     assert.strictEqual(fake.commentThreads.length, before + 2);

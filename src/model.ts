@@ -31,6 +31,10 @@ export interface Thread {
   unreadable?: number;
   // The walkthrough step the thread is about
   step?: string;
+  // Whether it asks the agent to answer in the walkthrough, with a step
+  explain?: boolean;
+  // The decision of the walkthrough whose option the reviewer chose in it
+  decision?: string;
 }
 
 // Code a walkthrough step explains: a whole file's changes, or lines of the file as it is now
@@ -39,6 +43,8 @@ export interface CodeRef {
   startLine?: number;
   endLine?: number;
   note?: string;
+  // What a test run held at an entry's code, by name
+  values?: Record<string, string>;
   // Set where Prereview followed the entry's code to the lines it is on now: the lines the agent wrote, and whether
   // all of them changed since
   written?: Span;
@@ -58,12 +64,107 @@ export interface Step {
   code: CodeRef[];
   // Entries in `code` that could not be read
   unreadable?: number;
+  // The test whose run recorded the values of its entries
+  recorded?: CodeRef;
+  // The thread whose question the agent added or extended the step to answer
+  answers?: string;
+  // Pictures of the step the agent drew, or 'unreadable' for one that can't be read
+  flow?: Flow | 'unreadable';
+  table?: Table | 'unreadable';
+  sequence?: Sequence | 'unreadable';
+}
+
+// Boxes and arrows that show how calls, data or events move through the code
+export interface Flow {
+  nodes: FlowNode[];
+  edges: FlowEdge[];
+  // The boxes each case goes through, in order
+  cases?: { label: string; nodes: string[] }[];
+  // Boxes, arrows and cases that could not be read, and boxes whose code could not be read
+  unreadable?: number;
+}
+
+// What happens in which order between parts of the code, such as at startup
+export interface Sequence {
+  participants: FlowNode[];
+  messages: SequenceMessage[];
+  // The messages each case goes through, by their number from 1
+  cases?: { label: string; messages: number[] }[];
+  // Participants, messages and cases that could not be read, and those whose code could not be read
+  unreadable?: number;
+}
+
+// A message from one participant of a sequence to another, by their ids, with the code that sends it. An event is one
+// the receiver listens for, rather than a call.
+export interface SequenceMessage {
+  from: string;
+  to: string;
+  label?: string;
+  code?: CodeRef;
+  event?: boolean;
+}
+
+// A box of a flow, with the code it stands for unless it is something else, such as the user. A box the change removes
+// stands for code before it.
+export interface FlowNode {
+  id: string;
+  label: string;
+  code?: CodeRef;
+  change?: FlowChange;
+}
+
+// An arrow from one box of a flow to another, by their ids
+export interface FlowEdge {
+  from: string;
+  to: string;
+  label?: string;
+  change?: FlowChange;
+}
+
+// A box or arrow of a flow only the code after the change has, or only the code before it
+export type FlowChange = 'added' | 'removed';
+
+// Cases side by side
+export interface Table {
+  columns: string[];
+  rows: TableRow[];
+  // Rows, cells, verdicts and tests that could not be read
+  unreadable?: number;
+}
+
+// A row of a table and, for a case whose behavior the agent judged, what the change does to it, the test that pins it
+// and a note on it
+export interface TableRow {
+  cells: TableCell[];
+  verdict?: Verdict;
+  test?: CodeRef;
+  note?: string;
+}
+
+export type Verdict = 'better' | 'same' | 'worse';
+
+// A cell of a table, with the code it links to when it is only a reference to lines
+export interface TableCell {
+  text: string;
+  code?: CodeRef;
 }
 
 export interface Walkthrough {
   steps: Step[];
   // Steps that could not be read
   unreadable?: number;
+  // Choices the agent leaves to the reviewer, and how many could not be read
+  decisions?: Decision[];
+  unreadableDecisions?: number;
+}
+
+// A choice the agent leaves to the reviewer: a question about code, and the options to answer it with
+export interface Decision {
+  id: string;
+  title: string;
+  body?: string;
+  code?: CodeRef;
+  options: string[];
 }
 
 export type CheckResult = 'passed' | 'failed' | 'not run';
@@ -77,6 +178,8 @@ export interface Check {
   ranAt?: string;
   // Keys the agent set that Prereview doesn't apply when it runs the command, such as `cwd`
   unapplied?: string[];
+  // The lcov file the command writes line coverage to, from the repository root
+  coverage?: string;
 }
 
 // Whether the review starts from the agent's plan, and whether the reviewer approved it, as the file says
@@ -141,6 +244,7 @@ export const CHECKS_INSTRUCTIONS =
   '[{"name": "<short name>", "command": "<the exact command, run from the repository root>", "result": "passed" | "failed" | "not run", "note": "<one line>", "ranAt": "<the current time, ISO 8601>"}]. ' +
   'Give each command on one line as CI runs it (bash on macOS and Linux, cmd on Windows), with cd <folder> && for a subfolder and without pipes, ;, ||, a single &, redirection or ${...}, so its exit code is the result. ' +
   'Unless the reviewer asked you not to, run in full each check that CI runs and that works on this machine, such as tests, type checks and linters (the CI configuration, contributing docs and package scripts list them), with commands that finish on their own. ' +
+  'Where a test command can also write line coverage as lcov with what is already installed (such as node --test with --experimental-test-coverage and the lcov reporter, jest with --coverage, vitest with --coverage --coverage.reporter=lcov or pytest with --cov --cov-report=lcov), add that to it, keeping its usual output and writing to a file git ignores, and give its check "coverage": "<that file, from the repository root>". ' +
   'Run them where `target` is checked out (the working tree if it is null); if it is checked out nowhere, do not check it out, and report each check as "not run". ' +
   'Do not run checks that deploy, publish or use credentials, remote services or shared data; add them as "not run". ' +
   'Add each check you could not run as "not run", with what it needs (credentials, a service, another platform) in `note`. ' +
@@ -170,7 +274,17 @@ export const WALKTHROUGH_INSTRUCTIONS =
   'For lines you only removed, give the line above or below them; name deleted, binary, empty, untracked, mode-only and only renamed files by path. ' +
   'Every changed line belongs in a step, except in lock files and files .gitattributes marks linguist-generated; put other regenerated files in a mechanical step. ' +
   'Give a step that only renames, moves, reformats or regenerates code "mechanical": true, and "renames": {"<old name>": "<new name>"} for the identifiers it renames. ' +
-  'Add "attention" only for what needs a careful look or what you are unsure of. A thread with `step` is about that step.';
+  'Add "attention" only for what needs a careful look or what you are unsure of. ' +
+  'Where a picture explains a step better than words, add one: "flow": {"nodes": [{"id", "label", "code": "<path>:<start>-<end>"}], "edges": [{"from": "<node id>", "to": "<node id>", "label"}]} to show how calls, data or events move through the code, in about 3 to 12 boxes, leaving out "code" for a box that is not code, such as the user, and where the change reshapes the flow, giving nodes and edges only the new code has "added": true and those only the old code had "removed": true, with the "code" of a removed node from the - side of the `@@` lines; ' +
+  '"sequence": {"participants": [{"id", "label", "code"}], "messages": [{"from": "<participant id>", "to": "<participant id>", "label", "code": "<path>:<line>"}]} to show what happens in which order between a few parts, such as at startup, with "event": true on a message the receiver listens for rather than is called with; ' +
+  'or "table": {"columns": [...], "rows": [[...]]} to compare cases side by side, such as what each did before and does after the change, where a cell that is only "<path>:<start>-<end>" links to that code. ' +
+  'Where the change makes a case work better, the same or worse, write its row as {"cells": [...], "verdict": "better", "same" or "worse", "test": "<path>:<start>-<end>", "note"}, with the test that pins the case if one does, and a note on why. ' +
+  'Where real data makes a step easier to follow, run a test that goes through its code, give its entries "values": {"<name>": "<value>"} with what that run held there, such as arguments and results, and give the step "recorded": "<test path>:<line>"; write only values you saw in the run, never ones you worked out, and remove any logging you added to see them. ' +
+  'Give a flow "cases": [{"label", "nodes": ["<node id>", ...]}], or a sequence "cases": [{"label", "messages": [<message number from 1>, ...]}], for the path each case takes through it. Prereview lays the pictures out and marks which code changed. ' +
+  'A thread with `step` is about that step. ' +
+  'Put choices you leave to the reviewer, such as a trade-off you could not settle, in "decisions" next to "steps": [{"id", "title": "<the question>", "body": "<markdown on what each option means>", "code": "<path>:<start>-<end>", "options": ["<what you built>", "<the alternative>"]}]. ' +
+  'A thread with "decision": "<id>" holds the option the reviewer chose: carry it out, or say why not, and reply. ' +
+  'A thread with "explain": true asks you to explain something in the walkthrough: answer it with a new step where it fits in the reading order, or by extending a step, give that step "answers": "<thread id>" and a picture where one helps, and reply in the thread saying which step answers it.';
 
 // The instructions of a file with a walkthrough after ABOUT, which those of a file with a plan share
 const WALKTHROUGH_REST =
@@ -580,6 +694,8 @@ export class ReviewDocument {
         comments,
         ...(comments.length < entries.length ? { unreadable: entries.length - comments.length } : {}),
         ...(step !== undefined ? { step } : {}),
+        ...(t.explain === true ? { explain: true } : {}),
+        ...(typeof t.decision === 'string' && t.decision ? { decision: t.decision } : {}),
       });
     }
     const walkthrough = 'walkthrough' in raw ? this.readWalkthrough(raw.walkthrough, options.roots) : undefined;
@@ -628,6 +744,7 @@ export class ReviewDocument {
       const refs = entries.map((e) => codeRef(e, roots));
       const code = refs.filter((c): c is CodeRef => !!c);
       this.entries.set(id, { code: entries, at: refs.flatMap((c, i) => (c ? [i] : [])) });
+      const recorded = s.recorded === undefined ? undefined : codeRef(s.recorded, roots);
       steps.push({
         id,
         title,
@@ -638,9 +755,20 @@ export class ReviewDocument {
         renames: s.renames && typeof s.renames === 'object' && !Array.isArray(s.renames) && Object.values(s.renames).every((v) => typeof v === 'string') ? s.renames : undefined,
         code,
         ...(code.length < entries.length ? { unreadable: entries.length - code.length } : {}),
+        ...(recorded ? { recorded } : {}),
+        ...(typeof s.answers === 'string' && s.answers ? { answers: s.answers } : {}),
+        ...(s.flow !== undefined && s.flow !== null ? { flow: readFlow(s.flow, roots) } : {}),
+        ...(s.table !== undefined && s.table !== null ? { table: readTable(s.table, roots) } : {}),
+        ...(s.sequence !== undefined && s.sequence !== null ? { sequence: readSequence(s.sequence, roots) } : {}),
       });
     }
-    return { steps, ...(unreadable ? { unreadable } : {}) };
+    const decisions = readDecisions(w.decisions, roots);
+    return {
+      steps,
+      ...(unreadable ? { unreadable } : {}),
+      ...(decisions.list.length ? { decisions: decisions.list } : {}),
+      ...(decisions.unreadable ? { unreadableDecisions: decisions.unreadable } : {}),
+    };
   }
 
   // Adds the empty walkthrough the walkthrough prompt asks the agent to fill in, unless the file has one
@@ -659,11 +787,11 @@ export class ReviewDocument {
     this.raw.plan = phase;
   }
 
-  addThread(location: Pick<Thread, 'file' | 'side' | 'startLine' | 'endLine' | 'snippet' | 'step'>, comment: Comment): string {
-    const { file, side, startLine, endLine, snippet, step } = location;
+  addThread(location: Pick<Thread, 'file' | 'side' | 'startLine' | 'endLine' | 'snippet' | 'step' | 'explain' | 'decision'>, comment: Comment): string {
+    const { file, side, startLine, endLine, snippet, step, explain, decision } = location;
     const id = newId();
     if (!Array.isArray(this.raw.threads)) this.raw.threads = [];
-    this.raw.threads.push({ id, file, side, startLine, endLine, snippet, step, resolved: false, comments: [comment] });
+    this.raw.threads.push({ id, file, side, startLine, endLine, snippet, step, explain, decision, resolved: false, comments: [comment] });
     return id;
   }
 
@@ -805,7 +933,9 @@ function readChecks(raw: unknown): { checks: Check[]; unreadable: number } {
     // A command of another type isn't read as a manual check; null or a blank one means there is none
     if (!name || !result || (c?.command != null && typeof c.command !== 'string')) continue;
     const unapplied = UNAPPLIED.filter((key) => c[key] !== undefined);
-    const check: Check = { name, command, result, note: text('note', 'reason'), ranAt: text('ranAt'), ...(unapplied.length ? { unapplied } : {}) };
+    const lcov = text('coverage');
+    const coverage = lcov && repoPath(lcov);
+    const check: Check = { name, command, result, note: text('note', 'reason'), ranAt: text('ranAt'), ...(unapplied.length ? { unapplied } : {}), ...(coverage ? { coverage } : {}) };
     if (keys.has(checkKey(check))) continue;
     keys.add(checkKey(check));
     checks.push(check);
@@ -818,21 +948,23 @@ export function checkKey(check: Check): string {
   return check.command !== undefined ? `command:${check.command}` : `name:${check.name}`;
 }
 
-// An entry of a step's `code`: "path", "path:n", "path:start-end" or {file, startLine?, endLine?, note?}. Anything else
-// can't be read, also an entry that would otherwise claim the whole file by accident, such as one with `lines`.
+// An entry of a step's `code`: "path", "path:n", "path:start-end" or {file, startLine?, endLine?, note?, values?}.
+// Anything else can't be read, also an entry that would otherwise claim the whole file by accident, such as one with
+// `lines`. A value that isn't text is kept as its JSON.
 function codeRef(entry: unknown, roots?: string[]): CodeRef | undefined {
   let file: unknown;
   let start: unknown;
   let end: unknown;
   let note: unknown;
+  let values: unknown;
   if (typeof entry === 'string') {
     const m = /^(.+?)(?::(\d+)(?:-(\d+))?)?$/.exec(entry);
     if (!m) return undefined;
     [file, start, end] = [m[1], m[2], m[3]];
   } else if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
     const e = entry as Record<string, unknown>;
-    [file, start, end, note] = [e.file, e.startLine, e.endLine, e.note];
-    if (start === undefined && Object.keys(e).some((k) => !['file', 'startLine', 'endLine', 'note'].includes(k))) return undefined;
+    [file, start, end, note, values] = [e.file, e.startLine, e.endLine, e.note, e.values];
+    if (start === undefined && Object.keys(e).some((k) => !['file', 'startLine', 'endLine', 'note', 'values'].includes(k))) return undefined;
   } else {
     return undefined;
   }
@@ -847,7 +979,199 @@ function codeRef(entry: unknown, roots?: string[]): CodeRef | undefined {
   const endLine = rawEnd === undefined ? undefined : Math.max(rawEnd, 1);
   const repoFile = repoPath(file, roots);
   if (!repoFile) return undefined;
-  return { file: repoFile, startLine, endLine, note: typeof note === 'string' && note ? note : undefined };
+  const held = Object.entries(objectOf(values) ?? {}).map(([name, value]) => [name, typeof value === 'string' ? value : JSON.stringify(value)]);
+  return { file: repoFile, startLine, endLine, note: typeof note === 'string' && note ? note : undefined, ...(held.length ? { values: Object.fromEntries(held) } : {}) };
+}
+
+// A step's flow: boxes and arrows `from` one box `to` another, either marked `"added": true` or `"removed": true` when
+// only the code after or before the change has it, and the cases that go through it. An arrow in another form or to a
+// box that isn't there is skipped and counted.
+function readFlow(raw: unknown, roots?: string[]): Flow | 'unreadable' {
+  const { nodes, edges, cases } = objectOf(raw) ?? {};
+  if (!Array.isArray(nodes) || (edges !== undefined && !Array.isArray(edges))) return 'unreadable';
+  const read = readBoxes(nodes, roots);
+  const flow: Flow = { nodes: read.boxes, edges: [] };
+  let unreadable = read.unreadable;
+  for (const e of edges ?? []) {
+    const edge = objectOf(e) ?? {};
+    const [from, to] = [nameOf(edge.from), nameOf(edge.to)];
+    if (![from, to].every((id) => flow.nodes.some((n) => n.id === id))) {
+      unreadable++;
+      continue;
+    }
+    const label = nameOf(edge.label);
+    const change = flowChange(edge);
+    flow.edges.push({ from: from!, to: to!, ...(label !== undefined ? { label } : {}), ...(change ? { change } : {}) });
+  }
+  const followed = readCases(cases, 'nodes', (value) => flow.nodes.find((n) => n.id === nameOf(value))?.id);
+  unreadable += followed.unreadable;
+  if (followed.cases.length) flow.cases = followed.cases.map(({ label, items }) => ({ label, nodes: items }));
+  return unreadable ? { ...flow, unreadable } : flow;
+}
+
+// A step's sequence: participants in the form of a flow's boxes, and the messages between them in order, each `from`
+// one participant `to` another with an optional `label`, `code` and `"event": true`, and the cases that go through
+// it. A message in another form or with a participant that isn't there is skipped and counted, and one whose code
+// can't be read is counted and kept without it.
+function readSequence(raw: unknown, roots?: string[]): Sequence | 'unreadable' {
+  const { participants, messages, cases } = objectOf(raw) ?? {};
+  if (!Array.isArray(participants) || (messages !== undefined && !Array.isArray(messages))) return 'unreadable';
+  const read = readBoxes(participants, roots);
+  const sequence: Sequence = { participants: read.boxes, messages: [] };
+  let unreadable = read.unreadable;
+  // The number each message the agent wrote has among those kept, by its own number from 1
+  const kept: (number | undefined)[] = [];
+  for (const m of messages ?? []) {
+    const message = objectOf(m) ?? {};
+    const [from, to] = [nameOf(message.from), nameOf(message.to)];
+    if (![from, to].every((id) => sequence.participants.some((p) => p.id === id))) {
+      kept.push(undefined);
+      unreadable++;
+      continue;
+    }
+    const label = nameOf(message.label);
+    const code = message.code === undefined ? undefined : codeRef(message.code, roots);
+    if (message.code !== undefined && !code) unreadable++;
+    sequence.messages.push({ from: from!, to: to!, ...(label !== undefined ? { label } : {}), ...(code ? { code } : {}), ...(message.event === true ? { event: true } : {}) });
+    kept.push(sequence.messages.length);
+  }
+  const followed = readCases(cases, 'messages', (value) => {
+    const n = entryLine(value);
+    return n === undefined ? undefined : kept[n - 1];
+  });
+  unreadable += followed.unreadable;
+  if (followed.cases.length) sequence.cases = followed.cases.map(({ label, items }) => ({ label, messages: items }));
+  return unreadable ? { ...sequence, unreadable } : sequence;
+}
+
+// The boxes of a flow or the participants of a sequence: each with an `id` or a `label` and, unless it isn't code,
+// `code` in an entry's form. One in another form or with an id another one has is skipped and counted, and one whose
+// code can't be read is counted and kept without it.
+function readBoxes(list: unknown[], roots?: string[]): { boxes: FlowNode[]; unreadable: number } {
+  const boxes: FlowNode[] = [];
+  let unreadable = 0;
+  for (const b of list) {
+    const box = objectOf(b) ?? {};
+    const id = nameOf(box.id) ?? nameOf(box.label);
+    if (id === undefined || boxes.some((other) => other.id === id)) {
+      unreadable++;
+      continue;
+    }
+    const code = box.code === undefined ? undefined : codeRef(box.code, roots);
+    if (box.code !== undefined && !code) unreadable++;
+    const change = flowChange(box);
+    boxes.push({ id, label: nameOf(box.label) ?? id, ...(code ? { code } : {}), ...(change ? { change } : {}) });
+  }
+  return { boxes, unreadable };
+}
+
+// A box or arrow marked "added": true or "removed": true
+function flowChange(raw: Record<string, unknown>): FlowChange | undefined {
+  return raw.added === true ? 'added' : raw.removed === true ? 'removed' : undefined;
+}
+
+// The cases that go through a flow or sequence: each a `label` and, under `key`, the boxes or messages it goes through
+// in order, which `item` finds. A case in another form is skipped and counted, and so is each box or message of a case
+// that isn't there.
+function readCases<T>(raw: unknown, key: string, item: (value: unknown) => T | undefined): { cases: { label: string; items: T[] }[]; unreadable: number } {
+  if (raw === undefined || raw === null) return { cases: [], unreadable: 0 };
+  if (!Array.isArray(raw)) return { cases: [], unreadable: 1 };
+  const cases: { label: string; items: T[] }[] = [];
+  let unreadable = 0;
+  for (const c of raw) {
+    const label = nameOf(objectOf(c)?.label);
+    const list = objectOf(c)?.[key];
+    if (label === undefined || !Array.isArray(list)) {
+      unreadable++;
+      continue;
+    }
+    const items = list.map(item);
+    const found = items.filter((i): i is T => i !== undefined);
+    unreadable += items.length - found.length;
+    if (found.length) cases.push({ label, items: found });
+  }
+  return { cases, unreadable };
+}
+
+function objectOf(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+// The walkthrough's decisions: each with an `id` or a `title`, at least one option, and optional `body` and `code` in an
+// entry's form. One in another form or with an id another one has is skipped and counted, and so is a whole list in
+// another form; one whose code can't be read is kept without it.
+function readDecisions(raw: unknown, roots?: string[]): { list: Decision[]; unreadable: number } {
+  if (raw === undefined || raw === null) return { list: [], unreadable: 0 };
+  if (!Array.isArray(raw)) return { list: [], unreadable: 1 };
+  const list: Decision[] = [];
+  for (const d of raw) {
+    const { id, title, body, code, options } = objectOf(d) ?? {};
+    const name = nameOf(id) ?? nameOf(title);
+    const chosen = Array.isArray(options) ? options.filter((o): o is string => typeof o === 'string' && !!o.trim()) : [];
+    if (name === undefined || !chosen.length || list.some((other) => other.id === name)) continue;
+    const ref = code === undefined || code === null ? undefined : codeRef(code, roots);
+    list.push({
+      id: name,
+      title: nameOf(title) ?? name,
+      options: chosen,
+      ...(typeof body === 'string' && body.trim() ? { body } : {}),
+      ...(ref ? { code: ref } : {}),
+    });
+  }
+  return { list, unreadable: raw.length - list.length };
+}
+
+const VERDICTS: Verdict[] = ['better', 'same', 'worse'];
+
+// A step's table: `rows` under optional `columns`, each a list of cells or `cells` with a `verdict`, the `test` that
+// pins the case and a `note`. A row in another form is skipped and counted, and so is a cell that isn't text or a
+// number, which shows empty, and a verdict or test that can't be read. A cell that is only "path:n" or
+// "path:start-end" links to it.
+function readTable(raw: unknown, roots?: string[]): Table | 'unreadable' {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return 'unreadable';
+  const { columns, rows } = raw as Record<string, unknown>;
+  if (!Array.isArray(rows) || (columns !== undefined && !Array.isArray(columns))) return 'unreadable';
+  let unreadable = 0;
+  const textOf = (value: unknown) => {
+    const text = cellText(value);
+    if (text === undefined) unreadable++;
+    return text ?? '';
+  };
+  const table: Table = { columns: (columns ?? []).map(textOf), rows: [] };
+  for (const row of rows) {
+    const { cells, verdict, test, note } = Array.isArray(row) ? { cells: row } : (objectOf(row) ?? {});
+    if (!Array.isArray(cells)) {
+      unreadable++;
+      continue;
+    }
+    const judged = VERDICTS.find((v) => v === verdict);
+    const pinned = test === undefined || test === null ? undefined : codeRef(test, roots);
+    if (verdict !== undefined && verdict !== null && !judged) unreadable++;
+    if (test !== undefined && test !== null && !pinned) unreadable++;
+    table.rows.push({
+      cells: cells.map((value) => {
+        const text = textOf(value);
+        const code = /^\S+:\d+(-\d+)?$/.test(text.trim()) ? codeRef(text.trim(), roots) : undefined;
+        return code ? { text, code } : { text };
+      }),
+      ...(judged ? { verdict: judged } : {}),
+      ...(pinned ? { test: pinned } : {}),
+      ...(typeof note === 'string' && note.trim() ? { note } : {}),
+    });
+  }
+  return unreadable ? { ...table, unreadable } : table;
+}
+
+// An id, label or name an agent wrote as text or a number
+function nameOf(value: unknown): string | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+// A table cell's text: any text, a number or true or false, and nothing for null
+function cellText(value: unknown): string | undefined {
+  if (value === null) return '';
+  return typeof value === 'string' ? value : typeof value === 'number' || typeof value === 'boolean' ? String(value) : undefined;
 }
 
 // A line number as an agent writes it
@@ -867,7 +1191,7 @@ function lineNumber(value: unknown): number | undefined {
   return Number.isInteger(n) && n > 0 ? n : undefined;
 }
 
-function repoPath(file: string, roots: string[] = []): string | undefined {
+export function repoPath(file: string, roots: string[] = []): string | undefined {
   if (path.isAbsolute(file) || path.posix.isAbsolute(file) || path.win32.isAbsolute(file)) {
     for (const root of roots) {
       const rel = path.relative(root, file);

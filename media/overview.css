@@ -1339,6 +1339,42 @@ button.entry-link:disabled {
   color: var(--muted);
 }
 
+/* What a test run held at an entry's code, and which test it was */
+.entry-values {
+  display: grid;
+  flex-basis: 100%;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 2px 14px;
+  margin: 2px 0 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-size: 0.9em;
+}
+
+body.vscode-high-contrast .entry-values {
+  border: 1px solid var(--border);
+}
+
+.entry-values dt {
+  color: var(--muted);
+}
+
+.entry-values dd {
+  margin: 0;
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.entry-recorded {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  margin-top: 4px;
+  font-size: 0.9em;
+}
+
 button.verification {
   display: flex;
   flex-wrap: wrap;
@@ -1393,6 +1429,615 @@ button.verification:hover .verification-link {
 
 body.vscode-high-contrast .entry.current {
   outline: 1px solid var(--vscode-contrastActiveBorder);
+}
+
+/* Every change, a cell each, by file */
+.change-map-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  margin-bottom: 8px;
+}
+
+.change-map-head .section-label {
+  margin: 0;
+}
+
+.change-map {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+
+.change-map-file {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-width: 100%;
+}
+
+.change-map-cells {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.change-map-name {
+  overflow: hidden;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.8em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.change-cell {
+  display: inline-block;
+  flex: none;
+  width: 10px;
+  height: 16px;
+  padding: 0;
+  border: 1px solid color-mix(in srgb, var(--fg) 35%, transparent);
+  border-radius: 2px;
+  background: transparent;
+}
+
+button.change-cell:hover {
+  border-color: var(--fg);
+}
+
+button.change-cell:focus-visible {
+  outline-offset: 1px;
+}
+
+.change-cell.here {
+  border-color: var(--reviewer);
+  background: var(--reviewer);
+}
+
+.change-cell.reviewed {
+  border-color: var(--resolved);
+  background: color-mix(in srgb, var(--resolved) 45%, transparent);
+}
+
+.change-cell.other {
+  background: color-mix(in srgb, var(--fg) 22%, transparent);
+}
+
+.change-cell.none {
+  border-style: dashed;
+  border-color: var(--you);
+}
+
+/* What the tests ran of a change: all, some or none of its lines they measure, or none they measure */
+.change-cell.tested-all {
+  border-color: var(--added);
+  background: var(--added);
+}
+
+.change-cell.tested-some {
+  border-color: var(--added);
+  background: linear-gradient(to top, var(--added) 50%, transparent 50%);
+}
+
+.change-cell.tested-none {
+  border-color: var(--deleted);
+  background: color-mix(in srgb, var(--deleted) 25%, transparent);
+}
+
+.change-cell.tested-unmeasured {
+  border-style: dashed;
+}
+
+.map-modes {
+  display: flex;
+  gap: 4px;
+  margin-left: auto;
+  font-size: 0.9em;
+}
+
+/* The change at the tour's stop */
+.change-cell.current {
+  outline: 2px solid var(--vscode-focusBorder);
+  outline-offset: 1px;
+}
+
+.change-map-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  margin-top: 10px;
+  font-size: 0.9em;
+}
+
+.change-map-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.change-map-key .change-cell {
+  width: 8px;
+  height: 12px;
+}
+
+/* A step's flow: boxes in rows, with the arrows drawn under them */
+.flow {
+  margin: 4px 0;
+}
+
+.flow-canvas {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 40px;
+  padding: 2px 36px 2px 2px;
+}
+
+.flow-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 16px 36px;
+}
+
+.flow-box {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 9em;
+  max-width: 17em;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--fg);
+  white-space: normal;
+}
+
+button.flow-box:not(:disabled):hover {
+  border-color: var(--vscode-focusBorder);
+}
+
+button.flow-box:not(:disabled):hover .flow-label {
+  color: var(--vscode-textLink-foreground);
+}
+
+button.flow-box:disabled {
+  cursor: default;
+}
+
+.flow-box.outside {
+  border-style: dashed;
+  border-left-width: 1px;
+  background: var(--bg);
+  color: var(--muted);
+}
+
+.flow-box.new {
+  border-left-color: var(--added);
+}
+
+.flow-box.changed {
+  border-left-color: var(--modified);
+}
+
+.flow-box.removed {
+  border-left-color: var(--deleted);
+}
+
+.flow-box.not-found,
+.flow-box.new-file {
+  border-style: dashed;
+}
+
+.flow-box.current {
+  background: var(--vscode-list-inactiveSelectionBackground);
+}
+
+body.vscode-high-contrast .flow-box.current {
+  outline: 1px solid var(--vscode-contrastActiveBorder);
+}
+
+.flow-label {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.flow-code {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.85em;
+  overflow-wrap: anywhere;
+}
+
+.flow-arrows {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.flow-edge {
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.25;
+}
+
+.flow-head {
+  fill: var(--muted);
+}
+
+.flow-edge-label {
+  fill: var(--muted);
+  font-size: 0.8em;
+  text-anchor: middle;
+  dominant-baseline: middle;
+  paint-order: stroke;
+  stroke: var(--bg);
+  stroke-width: 8px;
+  stroke-linejoin: round;
+}
+
+.flow-edge-label.beside {
+  text-anchor: start;
+}
+
+/* A flow as the code was before the change, where what only the code after it has keeps its place, hidden, as it is
+   after, the other way round, or both, where what the change removes is dashed and the arrows it adds green */
+.flow-canvas.before .only-after,
+.flow-canvas.after .only-before {
+  visibility: hidden;
+}
+
+.flow-canvas.diff .flow-box.only-before {
+  border-style: dashed;
+  border-color: var(--deleted);
+}
+
+.flow-edge.removed {
+  stroke: var(--deleted);
+  stroke-dasharray: 5 4;
+}
+
+.flow-edge.added {
+  stroke: var(--added);
+}
+
+.flow-head.removed {
+  fill: var(--deleted);
+}
+
+.flow-head.added {
+  fill: var(--added);
+}
+
+/* The cases that go through a flow or sequence, and the one followed: what it goes through is lit, the rest dimmed */
+.picture-cases {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+  font-size: 0.9em;
+}
+
+button.case-button {
+  padding: 1px 9px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: none;
+  color: var(--fg);
+}
+
+button.case-button:hover {
+  background: var(--hover);
+}
+
+button.case-button[aria-pressed='true'] {
+  border-color: var(--vscode-focusBorder);
+  background: var(--vscode-list-inactiveSelectionBackground);
+}
+
+.flow-canvas.following .flow-box:not(.on),
+.following .flow-edge:not(.on),
+.following .flow-edge-label:not(.on),
+.following .sequence-message:not(.on) {
+  opacity: 0.35;
+}
+
+.flow-edge.on {
+  stroke: var(--vscode-focusBorder);
+  stroke-width: 2;
+}
+
+.flow-head.on {
+  fill: var(--vscode-focusBorder);
+}
+
+.case-order {
+  position: absolute;
+  top: -8px;
+  left: -8px;
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--vscode-badge-background);
+  color: var(--vscode-badge-foreground);
+  font-size: 0.75em;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: center;
+}
+
+body.vscode-high-contrast .case-order {
+  outline: 1px solid var(--vscode-contrastBorder);
+}
+
+/* A step's sequence: its participants as columns over their lifelines, and a row for each message, an arrow from one
+   lifeline to another that starts and ends in the middle of their columns */
+.sequence {
+  margin: 4px 0;
+}
+
+.sequence-scroll {
+  overflow-x: auto;
+  padding: 8px 0 4px;
+}
+
+.sequence-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--participants), minmax(120px, 1fr));
+  row-gap: 6px;
+  min-width: min-content;
+}
+
+.sequence-head {
+  justify-self: center;
+  min-width: 0;
+  max-width: calc(100% - 8px);
+  margin-bottom: 4px;
+}
+
+.sequence-lifeline {
+  justify-self: center;
+  width: 0;
+  border-left: 1px dashed var(--border);
+}
+
+.sequence-message {
+  --arrow: var(--muted);
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  margin: 0 calc(100% / var(--span) / 2);
+  padding: 2px 0 0;
+  color: var(--fg);
+  font-size: 0.85em;
+  text-align: center;
+}
+
+.sequence-message.new {
+  --arrow: var(--added);
+}
+
+.sequence-message.changed {
+  --arrow: var(--modified);
+}
+
+.sequence-message.removed {
+  --arrow: var(--deleted);
+}
+
+.sequence-label {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: baseline;
+  gap: 2px 5px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--bg);
+  overflow-wrap: anywhere;
+}
+
+.sequence-number {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+button.sequence-message:hover .sequence-label {
+  text-decoration: underline;
+}
+
+.sequence-message.current .sequence-label {
+  background: var(--vscode-list-inactiveSelectionBackground);
+}
+
+body.vscode-high-contrast .sequence-message.current .sequence-label {
+  outline: 1px solid var(--vscode-contrastActiveBorder);
+}
+
+.sequence-arrow {
+  position: relative;
+  align-self: stretch;
+  height: 0;
+  border: 0 solid var(--arrow);
+  border-top-width: 1.5px;
+}
+
+.sequence-arrow::after {
+  position: absolute;
+  top: -4.75px;
+  right: -1px;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  border-left: 7px solid var(--arrow);
+  content: '';
+}
+
+.sequence-message.leftward .sequence-arrow::after {
+  right: auto;
+  left: -1px;
+  border-right: 7px solid var(--arrow);
+  border-left: none;
+}
+
+.sequence-message.event .sequence-arrow {
+  border-style: dashed;
+}
+
+/* A message to itself: a loop out of its lifeline and back, under its label, which has the next column too */
+.sequence-message.self {
+  margin: 0;
+  align-items: flex-start;
+  padding-left: calc(100% / var(--span) / 2 + 6px);
+  text-align: left;
+}
+
+.sequence-message.self .sequence-arrow {
+  align-self: auto;
+  width: 22px;
+  height: 12px;
+  margin-left: -6px;
+  border-width: 1.5px 1.5px 1.5px 0;
+}
+
+.sequence-message.self .sequence-arrow::after {
+  top: auto;
+  right: auto;
+  bottom: -4.75px;
+  left: -1px;
+  border-right: 7px solid var(--arrow);
+  border-left: none;
+}
+
+/* What the change does to the code a box or a cell points at */
+.code-state {
+  color: var(--muted);
+  font-size: 0.8em;
+}
+
+.code-state.new {
+  color: var(--added);
+}
+
+.code-state.changed {
+  color: var(--modified);
+}
+
+.code-state.removed {
+  color: var(--deleted);
+}
+
+.code-state.not-found {
+  color: var(--you);
+}
+
+/* A step's table */
+.step-table {
+  overflow-x: auto;
+}
+
+.step-table table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.step-table th,
+.step-table td {
+  padding: 5px 10px 5px 0;
+  border-bottom: 1px solid var(--border-soft);
+  text-align: left;
+  vertical-align: top;
+}
+
+.step-table th {
+  color: var(--muted);
+  font-size: 0.85em;
+  font-weight: 600;
+}
+
+.step-table tr:last-child td {
+  border-bottom: none;
+}
+
+.step-table .markdown {
+  overflow-wrap: break-word;
+}
+
+.step-table .markdown > p {
+  margin: 0;
+}
+
+/* What the agent judges the change does to the case of a row, and how many rows it judged each way */
+.verdict {
+  display: block;
+  font-size: 0.75em;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.verdict.same {
+  color: var(--muted);
+}
+
+.verdict.better,
+.verdict-count.better {
+  color: var(--added);
+}
+
+.verdict.worse,
+.verdict-count.worse {
+  color: var(--deleted);
+}
+
+.table-tally {
+  margin-bottom: 6px;
+  color: var(--muted);
+  font-size: 0.9em;
+}
+
+.step-table td.row-toggle {
+  width: 24px;
+  padding: 2px 4px 0 0;
+}
+
+.row-toggle button[aria-expanded='true'] .toggle {
+  transform: rotate(90deg);
+}
+
+.step-table tr.open td {
+  border-bottom: none;
+}
+
+.step-table tr.row-note td {
+  padding-top: 0;
+}
+
+.row-note .markdown {
+  padding: 6px 10px;
+  border-left: 2px solid var(--border);
+  background: var(--surface);
+}
+
+.code-link {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
 }
 
 .step-size,
@@ -1462,6 +2107,124 @@ body.vscode-high-contrast .entry.current {
   margin: 0;
   padding: 0;
   list-style: none;
+}
+
+.step-threads li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+button.step-answered {
+  flex: none;
+  color: var(--vscode-textLink-foreground);
+}
+
+button.step-answered:hover {
+  text-decoration: underline;
+}
+
+/* The choices the agent leaves to you */
+.decisions .section-label,
+.found .section-label {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.decisions .section-label .muted,
+.found .section-label .muted {
+  font-weight: normal;
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+.found .entry-note code {
+  font-family: var(--mono);
+}
+
+.found-more {
+  margin-top: 4px;
+}
+
+.decision {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+}
+
+.decision + .decision {
+  margin-top: 8px;
+}
+
+.decision-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+}
+
+.decision-title {
+  font-weight: 600;
+}
+
+.decision .markdown > :first-child {
+  margin-top: 0;
+}
+
+.decision .markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.decision-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.decision-options button.case-button {
+  height: auto;
+  min-height: 26px;
+  padding: 3px 12px;
+  line-height: 1.4;
+  text-align: left;
+  white-space: normal;
+}
+
+.decision-sent {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  font-size: 0.9em;
+}
+
+/* The question a step was added to answer */
+.step-answers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 6px 10px;
+  border-left: 2px solid var(--agent);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: var(--surface);
+}
+
+.step-answers > .icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--agent);
+}
+
+.step-answers > span {
+  flex: 1 1 24ch;
+  min-width: 0;
 }
 
 button.step-thread {

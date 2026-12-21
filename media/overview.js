@@ -21,8 +21,19 @@
     changed: ['awaitingYou', 'Changed since you reviewed it'],
     unreviewed: ['circle', 'Not reviewed'],
   };
+  // What the change does to the code a box or a table cell points at
+  const CODE_STATES = {
+    new: 'Code the change adds',
+    changed: 'Code the change edits',
+    unchanged: "Code the change doesn't touch",
+    removed: 'Code the change removes',
+    generated: 'A lock file or generated file, which needs no step',
+    'not found': 'There is no such file in the version under review',
+    'new file': 'A file the plan adds',
+  };
+  const VERDICTS = { better: 'Better', same: 'Same', worse: 'Worse' };
   // The controls the step list moves the focus between with the arrow keys
-  const STEP_STOPS = 'button.step-head, button.entry-link:not(:disabled)';
+  const STEP_STOPS = 'button.step-head, button.entry-link:not(:disabled), button.flow-box:not(:disabled), button.sequence-message:not(:disabled)';
   const CHECK_ICONS = { failing: 'x', passed: 'resolved', reported: 'circle', notRun: 'dash', outdated: 'circle', pending: 'outdated', running: 'refresh', neutral: 'dash' };
   const VIEWED = {
     unviewed: ['circle', 'Mark as viewed'],
@@ -54,6 +65,14 @@
   let stepsDone = false;
   // Whether the next toggle of the walkthrough card is the panel's own, not the reviewer's
   let autoToggle = false;
+  // The case followed through a step's picture, by `<step id>:flow` or `<step id>:sequence`
+  const followed = new Map();
+  // The rows of a step's table whose notes are open, by step id
+  const notesOpen = new Map();
+  // What a step's flow shows, by step id: the code before the change, after it, or by default both
+  const flowModes = new Map();
+  // What the map of every change shows: the steps that claim each change, or what the tests ran of it
+  let mapMode = 'steps';
   // A thread with new replies counts as read once most of it, or most of the panel for a long one, has been on screen
   // for a moment
   const looking = new Map();
@@ -127,6 +146,10 @@
     stepsDone = false;
     autoToggle = false;
     drafts.clear();
+    followed.clear();
+    notesOpen.clear();
+    flowModes.clear();
+    mapMode = 'steps';
     app.replaceChildren();
     window.scrollTo(0, 0);
   }
@@ -1187,7 +1210,13 @@
         });
         return ol;
       }),
-      w.steps.map((s) => part(`step:${s.id}`, [s, s.id === open, state.files.length, state.plan?.phase], () => stepRow(s, s.id === open))),
+      w.steps.map((s) =>
+        part(
+          `step:${s.id}`,
+          [s, s.id === open, state.files.length, state.plan?.phase, followed.get(`${s.id}:flow`), followed.get(`${s.id}:sequence`), [...(notesOpen.get(s.id) ?? [])], flowModes.get(s.id)],
+          () => stepRow(s, s.id === open),
+        ),
+      ),
     );
     // How the code holds to the plan approved in this window
     const facts = w.plan;
@@ -1223,6 +1252,7 @@
       planFacts,
       resume,
       w.budget ? part('walkthrough-budget', w.budget, () => h('div', { class: 'walkthrough-section budget' }, icon('prereview', 'mark'), h('span', {}, w.budget))) : null,
+      w.map?.length ? part('change-map', [w.map, w.tests, mapMode, open, w.steps.map((s) => [s.id, s.number, s.state])], () => changeMap(w, open)) : null,
       w.unreadable ? part('walkthrough-unreadable', w.unreadable, () => unreadableRow(`${plural(w.unreadable, 'step')} in the walkthrough can't be read.`)) : null,
       attention.length
         ? part('look-closely', [attention, state.files.length], () =>
@@ -1242,6 +1272,7 @@
           )
         : null,
       list,
+      w.decisions || w.unreadableDecisions ? part('decisions', [w.decisions, w.unreadableDecisions], () => decisionsView(w)) : null,
       w.uncovered.length || w.fix
         ? part('uncovered', [w.uncovered, w.fix, state.files.length], () =>
             h(
@@ -1278,6 +1309,8 @@
             ),
           )
         : null,
+      w.callers?.list.length ? part('callers', [w.callers, w.steps.map((s) => [s.id, s.number])], () => callersView(w)) : null,
+      w.untested?.length ? part('untested', [w.untested, w.tests, w.steps.map((s) => [s.id, s.number])], () => untestedView(w)) : null,
       part('verification', state.checks.summary, () =>
         h(
           'button',
@@ -1297,7 +1330,8 @@
     if (!active?.matches(STEP_STOPS)) return;
     const rows = [...event.currentTarget.children];
     const row = rows.find((r) => r.contains(active));
-    const controls = [...row.querySelectorAll(STEP_STOPS)];
+    // Not the boxes a flow hides as the code was before or after the change
+    const controls = [...row.querySelectorAll(STEP_STOPS)].filter((el) => el.checkVisibility({ visibilityProperty: true }));
     const step = { ArrowDown: 1, ArrowUp: -1, ArrowRight: 1, ArrowLeft: -1 }[event.key];
     // Space on a step marks it reviewed, or takes the mark back
     if (event.key === ' ' && active.matches('.step-head')) {
@@ -1322,8 +1356,9 @@
   }
 
   function updateStepStops() {
-    const buttons = [...app.querySelectorAll('.steps button.step-head, .steps button.entry-link')];
-    const current = buttons.find((b) => b.dataset.key === stepsFocus && !b.disabled) ?? buttons[0];
+    const buttons = [...app.querySelectorAll('.steps button.step-head, .steps button.entry-link, .steps button.flow-box, .steps button.sequence-message')];
+    // Not a box a flow hides as the code was before or after the change
+    const current = buttons.find((b) => b.dataset.key === stepsFocus && !b.disabled && b.checkVisibility({ visibilityProperty: true })) ?? buttons[0];
     for (const b of buttons) b.tabIndex = b === current ? 0 : -1;
   }
 
@@ -1348,6 +1383,7 @@
         h('span', { class: 'step-number' }, s.number),
         h('span', { class: 'step-title' }, s.title),
         s.attention ? h('span', { class: 'pill attention' }, 'Look closely') : null,
+        s.answers ? h('span', { class: 'pill', title: 'Added to answer a question' }, 'Answer') : null,
         s.mechanical ? h('span', { class: 'pill', title: 'The agent says this step only renames, moves, reformats or regenerates code' }, 'Mechanical') : null,
         s.checked && s.checked.looks === s.checked.total
           ? h('span', { class: 'pill fact', title: "Each change looks like only the declared renames or whitespace to Prereview, a hint that doesn't replace reading it" }, icon('prereview', 'mark'), 'Looks mechanical')
@@ -1376,7 +1412,19 @@
         ? h(
             'div',
             { class: 'step-body' },
+            s.answers
+              ? h(
+                  'div',
+                  { class: 'step-answers' },
+                  icon('comment'),
+                  h('span', {}, h('strong', {}, 'Added to answer a question'), ` · ${s.answers.text}`),
+                  button('Go to thread', 'ghost', () => jumpTo(s.answers.id)),
+                )
+              : null,
             s.body ? linkify(h('div', { class: 'markdown', html: s.body })) : null,
+            s.flow ? flowView(s) : null,
+            s.sequence ? sequenceView(s) : null,
+            s.table ? tableView(s) : null,
             s.plan?.changed
               ? h(
                   'div',
@@ -1416,10 +1464,12 @@
                       c.claims ? h('span', { class: 'entry-claims', title: 'How many of the changes in this file the entry covers' }, c.claims) : null,
                       c.note ? h('span', { class: 'entry-note' }, c.note) : null,
                       c.flag ? h('span', { class: 'pill fact', title: FLAGS[c.flag] }, icon('prereview', 'mark'), c.flag) : null,
+                      c.values ? h('dl', { class: 'entry-values' }, Object.entries(c.values).flatMap(([name, value]) => [h('dt', {}, name), h('dd', {}, value)])) : null,
                     ),
                   ),
                 )
               : null,
+            s.recorded && s.code.some((c) => c.values) ? h('div', { class: 'entry-recorded muted' }, 'Values recorded in a run of', codeLink(s.recorded, `recorded:${s.id}`)) : null,
             s.unreadable ? unreadableRow(`${s.unreadable} ${s.unreadable === 1 ? 'entry' : 'entries'} of this step can't be read.`) : null,
             s.threads.length
               ? h(
@@ -1436,6 +1486,9 @@
                         h('span', { class: 'author' }, `${t.author}:`),
                         h('span', { class: 'step-thread-text' }, t.text),
                       ),
+                      t.answeredIn && t.answeredIn.id !== s.id
+                        ? h('button', { class: 'plain step-answered', type: 'button', onclick: () => showStep(t.answeredIn.id) }, `Answered in step ${t.answeredIn.number}`)
+                        : null,
                     ),
                   ),
                 )
@@ -1452,6 +1505,576 @@
           )
         : null,
     );
+  }
+
+  // Every change as a cell, by file in the reading order: those of the open step, those only in steps reviewed, those in
+  // other steps and those in none. A cell opens its change in the diff, as the tour's stop for it.
+  function changeMap(w, open) {
+    const steps = new Map(w.steps.map((s) => [s.id, s]));
+    const opened = steps.get(open);
+    const tests = w.tests && mapMode === 'tests';
+    const kindOf = (c) =>
+      tests
+        ? `tested-${c.tests.tested}`
+        : !c.steps.length
+          ? 'none'
+          : opened && c.steps.includes(opened.id)
+            ? 'here'
+            : c.steps.every((id) => steps.get(id)?.state === 'reviewed')
+              ? 'reviewed'
+              : 'other';
+    const all = w.map.flatMap((f) => f.changes);
+    const count = (kind) => all.filter((c) => kindOf(c) === kind).length;
+    const summary = tests
+      ? testsSummary(w.tests)
+      : [plural(all.length, 'change'), opened ? `${count('here')} in step ${opened.number}` : null, count('none') ? `${count('none')} in no step` : null]
+          .filter(Boolean)
+          .join(' · ');
+    const cells = h('div', { class: 'change-map', role: 'group', 'aria-label': `Every change: ${summary}`, onkeydown: moveInMap });
+    for (const f of w.map) {
+      cells.append(
+        h(
+          'div',
+          { class: 'change-map-file' },
+          h(
+            'div',
+            { class: 'change-map-cells' },
+            f.changes.map((c, i) => {
+              const where = c.steps.length ? c.steps.map((id) => `step ${steps.get(id)?.number}`).join(', ') : 'in no step';
+              const label = `${f.path}${c.lines ? `:${c.lines}` : ''} · ${where}${tests ? ` · ${testedText(c.tests)}` : ''}`;
+              return h('button', {
+                class: `change-cell ${kindOf(c)}${c.current ? ' current' : ''}`,
+                type: 'button',
+                tabindex: -1,
+                title: label,
+                'aria-label': label,
+                'data-key': `change:${f.path}:${i}`,
+                onclick: () => post({ type: 'openStop', key: c.key, path: f.path, line: c.line, at: c.line }),
+              });
+            }),
+          ),
+          h('span', { class: 'change-map-name', title: f.path }, f.path.slice(f.path.lastIndexOf('/') + 1)),
+        ),
+      );
+    }
+    const first = cells.querySelector('.change-cell.current') ?? cells.querySelector('.change-cell.here') ?? cells.querySelector('.change-cell');
+    if (first) first.tabIndex = 0;
+    const legend = (
+      tests
+        ? [
+            ['tested-all', 'Tests ran every line'],
+            ['tested-some', 'Some lines'],
+            ['tested-none', 'No line'],
+            ['tested-unmeasured', 'Not measured'],
+          ]
+        : [
+            ['here', opened && `Step ${opened.number}`],
+            ['reviewed', 'Steps reviewed'],
+            ['other', 'Other steps'],
+            ['none', 'No step'],
+          ]
+    )
+      .filter(([kind, text]) => text && count(kind))
+      .map(([kind, text]) => h('span', { class: 'change-map-key' }, h('span', { class: `change-cell ${kind}`, 'aria-hidden': 'true' }), text));
+    const mode = (id, text) =>
+      h(
+        'button',
+        {
+          class: 'case-button',
+          type: 'button',
+          'aria-pressed': mapMode === id ? 'true' : 'false',
+          'data-key': `map-mode:${id}`,
+          onclick: () => {
+            mapMode = id;
+            render();
+          },
+        },
+        text,
+      );
+    return h(
+      'div',
+      { class: 'walkthrough-section' },
+      h(
+        'div',
+        { class: 'change-map-head' },
+        h('span', { class: 'section-label' }, 'Every change'),
+        h('span', { class: 'muted' }, summary),
+        w.tests ? h('div', { class: 'map-modes', role: 'group', 'aria-label': 'Show on the map' }, mode('steps', 'Steps'), mode('tests', 'Tests')) : null,
+      ),
+      cells,
+      h('div', { class: 'change-map-legend muted' }, icon('prereview', 'mark'), legend),
+    );
+  }
+
+  // What the tests ran of the changed lines they measure, by the checks that measured it
+  function testsSummary(t) {
+    const by = t.names.length === 1 ? t.names[0] : 'Tests';
+    const text = t.measured ? `${by} ran ${t.ran} of ${t.measured} changed lines of code` : `${by} measured none of the changed lines`;
+    return t.older ? `${text} · on older code` : text;
+  }
+
+  function testedText(t) {
+    if (t.tested === 'unmeasured') return 'not measured';
+    const lines = t.measured === 1 ? 'its line' : `its ${t.measured} lines`;
+    if (t.tested === 'all') return `tests ran ${lines}`;
+    if (t.tested === 'none') return `no test ran ${lines}`;
+    return `tests ran ${t.ran} of ${lines}, not ${t.untested}`;
+  }
+
+  // Code the change doesn't touch that calls a function it changes, as the language's call hierarchy finds it
+  function callersView(w) {
+    const steps = new Map(w.steps.map((s) => [s.id, s]));
+    const { list, more } = w.callers;
+    return h(
+      'div',
+      { class: 'walkthrough-section found' },
+      h('div', { class: 'section-label' }, 'Unchanged code that calls what changed', h('span', { class: 'muted' }, `${list.length + more}`)),
+      h(
+        'ul',
+        { class: 'entries' },
+        list.map((c) =>
+          h(
+            'li',
+            { class: 'entry fact' },
+            icon('prereview', 'mark'),
+            h(
+              'button',
+              { class: 'plain entry-link', type: 'button', title: 'Open', onclick: () => post({ type: 'openStop', key: '', path: c.file, line: c.line }) },
+              filePath(c.file),
+              h('span', { class: 'entry-lines' }, `${c.line}`),
+            ),
+            h(
+              'span',
+              { class: 'entry-note' },
+              h('code', {}, c.from),
+              ' calls ',
+              h('code', {}, c.to),
+              c.steps.length ? ` · ${c.steps.map((id) => `step ${steps.get(id)?.number}`).join(', ')}` : '',
+            ),
+          ),
+        ),
+      ),
+      more ? h('div', { class: 'muted found-more' }, `And ${plural(more, 'more caller')}`) : null,
+    );
+  }
+
+  // The changed lines no test ran, by the coverage of the checks that measure it
+  function untestedView(w) {
+    const steps = new Map(w.steps.map((s) => [s.id, s]));
+    return h(
+      'div',
+      { class: 'walkthrough-section found' },
+      h(
+        'div',
+        { class: 'section-label' },
+        'Changed lines no test runs',
+        h('span', { class: 'muted' }, [plural(w.tests.measured - w.tests.ran, 'line'), w.tests.older ? 'on older code' : null].filter(Boolean).join(' · ')),
+      ),
+      h(
+        'ul',
+        { class: 'entries' },
+        w.untested.map((u) =>
+          h(
+            'li',
+            { class: 'entry fact' },
+            icon('prereview', 'mark'),
+            h(
+              'button',
+              { class: 'plain entry-link', type: 'button', title: 'Open in diff', onclick: () => post({ type: 'openStop', key: u.key, path: u.path, line: u.line, at: u.line }) },
+              filePath(u.path),
+              h('span', { class: 'entry-lines' }, u.lines),
+            ),
+            h('span', { class: 'entry-note' }, u.steps.length ? u.steps.map((id) => `step ${steps.get(id)?.number}`).join(', ') : 'in no step'),
+          ),
+        ),
+      ),
+    );
+  }
+
+  // The map is one Tab stop: the arrow keys, Home and End move between its cells
+  function moveInMap(event) {
+    const cells = [...event.currentTarget.querySelectorAll('.change-cell')];
+    const at = cells.indexOf(document.activeElement);
+    const to = { ArrowRight: at + 1, ArrowDown: at + 1, ArrowLeft: at - 1, ArrowUp: at - 1, Home: 0, End: cells.length - 1 }[event.key];
+    if (at < 0 || to === undefined || !cells[to]) return;
+    event.preventDefault();
+    cells[at].tabIndex = -1;
+    cells[to].tabIndex = 0;
+    cells[to].focus();
+  }
+
+  // A step's flow: its boxes in the rows Prereview laid them out in, each with code opening it beside, and arrows drawn
+  // between them once they are on screen, which a list spells out for screen readers. The case followed lights the
+  // boxes it goes through, numbered in its order, and the arrows between them.
+  function flowView(s) {
+    const f = s.flow;
+    if (f === 'unreadable') return unreadableRow("This step's flow can't be read.");
+    const nodes = f.layers.flat();
+    const labels = new Map(nodes.map((n) => [n.id, n.label]));
+    // Where the change adds or removes boxes or arrows, the flow shows the code before it, after it or both. Before it,
+    // what only the code after it has keeps its place, hidden, and the other way round, and so do the arrows of a box.
+    const changes = new Map(nodes.map((n) => [n.id, n.change]));
+    const mode = nodes.some((n) => n.change) || f.edges.some((e) => e.change) ? (flowModes.get(s.id) ?? 'diff') : undefined;
+    const hidden = { before: 'added', after: 'removed' }[mode];
+    const edges = f.edges
+      .filter((e) => !hidden || ![e.change, changes.get(e.from), changes.get(e.to)].includes(hidden))
+      .map((e) => ({ ...e, change: mode === 'diff' ? (e.change ?? changes.get(e.from) ?? changes.get(e.to)) : undefined }));
+    const path = f.cases?.[followed.get(`${s.id}:flow`)];
+    const order = new Map();
+    path?.nodes.forEach((id, i) => order.set(id, [...(order.get(id) ?? []), i + 1]));
+    const lit = new Set(path?.nodes.slice(1).flatMap((id, i) => [`${path.nodes[i]}\n${id}`, `${id}\n${path.nodes[i]}`]));
+    const boxes = new Map();
+    const rows = f.layers.map((layer) =>
+      h(
+        'div',
+        { class: 'flow-row' },
+        layer.map((n) => {
+          const box = n.code ? codeBox(n, `flow:${s.id}:${n.id}`) : h('div', { class: 'flow-box outside' }, h('span', { class: 'flow-label' }, n.label));
+          if (n.change) box.classList.add(n.change === 'added' ? 'only-after' : 'only-before');
+          if (order.has(n.id)) {
+            box.classList.add('on');
+            box.prepend(h('span', { class: 'case-order', 'aria-hidden': 'true' }, order.get(n.id).join(', ')));
+          }
+          boxes.set(n.id, box);
+          return box;
+        }),
+      ),
+    );
+    const arrows = svg('svg', { class: 'flow-arrows', 'aria-hidden': 'true' });
+    const canvas = h('div', { class: `flow-canvas${path ? ' following' : ''}${mode ? ` ${mode}` : ''}` }, rows, arrows);
+    const observer = new ResizeObserver(() => {
+      if (!canvas.isConnected) return observer.disconnect();
+      drawArrows(canvas, arrows, boxes, edges, lit);
+    });
+    observer.observe(canvas);
+    const caption = [
+      nodes.some((n) => n.code?.state) && 'Prereview marks each box with what the change does to its code.',
+      mode === 'diff' && 'Dashed boxes and arrows are gone after the change, and green arrows are new.',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    return h(
+      'figure',
+      { class: 'flow', 'aria-label': `Flow of step ${s.number}` },
+      mode ? flowModeButtons(s, mode) : null,
+      f.cases ? caseButtons(s, 'flow', f.cases) : null,
+      canvas,
+      edges.length || path
+        ? h(
+            'ul',
+            { class: 'visually-hidden' },
+            edges.map((e) => h('li', {}, `${labels.get(e.from)} to ${labels.get(e.to)}${e.label ? `: ${e.label}` : ''}${e.change ? `, ${e.change} by the change` : ''}`)),
+            path ? h('li', {}, `${path.label}: ${path.nodes.map((id) => labels.get(id)).join(', then ')}`) : null,
+          )
+        : null,
+      caption ? h('figcaption', { class: 'entry fact' }, icon('prereview', 'mark'), h('span', {}, caption)) : null,
+      f.unreadable ? unreadableRow(`${plural(f.unreadable, 'part')} of this flow can't be read.`) : null,
+    );
+  }
+
+  // A box of a flow or a participant of a sequence that stands for code, opening it beside
+  function codeBox(n, key) {
+    const c = n.code;
+    return h(
+      'button',
+      {
+        class: `plain flow-box${c.state ? ` ${stateClass(c.state)}` : ''}${c.current ? ' current' : ''}`,
+        type: 'button',
+        title: codeTitle(c),
+        disabled: c.state === 'not found' || c.state === 'new file',
+        'data-key': key,
+        onclick: () => post({ type: 'openStop', key: c.key, path: c.file, line: c.line, at: c.line }),
+      },
+      h('span', { class: 'flow-label' }, n.label),
+      h('span', { class: 'flow-code' }, c.file.slice(c.file.lastIndexOf('/') + 1), c.lines ? `:${c.lines}` : ''),
+      c.state ? h('span', { class: `code-state ${stateClass(c.state)}` }, c.state) : null,
+    );
+  }
+
+  let flowArrows = 0;
+
+  // Draws a flow's arrows where its boxes are: down to a box in a lower row, sideways to one in the same row, and around
+  // the right side to one it goes back up to, to the box itself or past boxes in the way. Those the case followed goes
+  // along are lit, and in the diff, the others the change adds or removes are marked so.
+  function drawArrows(canvas, arrows, boxes, edges, lit) {
+    const origin = canvas.getBoundingClientRect();
+    const rect = (el) => {
+      const r = el.getBoundingClientRect();
+      const [left, top] = [r.left - origin.left, r.top - origin.top];
+      return { left, top, right: left + r.width, bottom: top + r.height, x: left + r.width / 2, y: top + r.height / 2 };
+    };
+    arrows.setAttribute('viewBox', `0 0 ${origin.width} ${origin.height}`);
+    arrows.dataset.marker ??= `flow-arrow-${++flowArrows}`;
+    const marker = (id, head) => {
+      const m = svg('marker', { id, viewBox: '0 0 10 10', refX: 9, refY: 5, markerUnits: 'userSpaceOnUse', markerWidth: 9, markerHeight: 9, orient: 'auto-start-reverse' });
+      m.append(svg('path', { class: head, d: 'M0 1 10 5 0 9z' }));
+      return m;
+    };
+    const defs = svg('defs', {});
+    defs.append(
+      marker(arrows.dataset.marker, 'flow-head'),
+      marker(`${arrows.dataset.marker}-on`, 'flow-head on'),
+      marker(`${arrows.dataset.marker}-added`, 'flow-head added'),
+      marker(`${arrows.dataset.marker}-removed`, 'flow-head removed'),
+    );
+    const drawn = [defs];
+    for (const e of edges) {
+      const [a, b] = [rect(boxes.get(e.from)), rect(boxes.get(e.to))];
+      const on = lit.has(`${e.from}\n${e.to}`);
+      let p;
+      // A path past boxes in the way, and where its label goes, beside it
+      let d, beside;
+      if (e.from === e.to) p = [[a.right, a.y - 6], [a.right + 28, a.y - 20], [a.right + 28, a.y + 20], [a.right, a.y + 6]];
+      else if (b.top >= a.bottom - 1) {
+        const middle = (a.bottom + b.top) / 2;
+        // The boxes in the rows between the two, which an arrow with one in its way goes down the right side of
+        const between = [...boxes.values()]
+          .filter((el) => el.checkVisibility({ visibilityProperty: true }))
+          .map(rect)
+          .filter((r) => r.top < b.top && r.bottom > a.bottom);
+        if (between.some((r) => r.left < Math.max(a.x, b.x) && r.right > Math.min(a.x, b.x))) {
+          const side = Math.max(a.right, b.right, ...between.map((r) => r.right)) + 24;
+          const bend = Math.min(24, (b.y - a.y) / 2);
+          d = `M${a.right},${a.y} Q${side},${a.y} ${side},${a.y + bend} V${b.y - bend} Q${side},${b.y} ${b.right},${b.y}`;
+          beside = [side + 6, (a.y + b.y) / 2];
+        } else p = [[a.x, a.bottom], [a.x, middle], [b.x, middle], [b.x, b.top]];
+      } else if (b.bottom <= a.top + 1) {
+        const side = Math.max(a.right, b.right) + 24;
+        p = [[a.right, a.y], [side, a.y], [side, b.y], [b.right, b.y]];
+      } else if (b.left >= a.right) p = [[a.right, a.y], [(a.right + b.left) / 2, a.y], [(a.right + b.left) / 2, b.y], [b.left, b.y]];
+      else p = [[a.left, a.y], [(a.left + b.right) / 2, a.y], [(a.left + b.right) / 2, b.y], [b.right, b.y]];
+      const look = on ? 'on' : e.change;
+      drawn.push(svg('path', { class: `flow-edge${e.change ? ` ${e.change}` : ''}${on ? ' on' : ''}`, d: d ?? `M${p[0]} C${p[1]} ${p[2]} ${p[3]}`, 'marker-end': `url(#${arrows.dataset.marker}${look ? `-${look}` : ''})` }));
+      if (!e.label) continue;
+      // The middle of the curve
+      const at = beside ?? [0, 1].map((i) => (p[0][i] + 3 * p[1][i] + 3 * p[2][i] + p[3][i]) / 8);
+      const text = svg('text', { class: `flow-edge-label${beside ? ' beside' : ''}${on ? ' on' : ''}`, x: at[0], y: at[1] });
+      // In full in the list for screen readers
+      text.textContent = e.label.length > 48 ? `${e.label.slice(0, 47)}…` : e.label;
+      drawn.push(text);
+    }
+    arrows.replaceChildren(...drawn);
+  }
+
+  // A step's sequence: its participants as columns over their lifelines, and its messages in order as arrows from one
+  // lifeline to another, each with code opening it beside, which a list spells out for screen readers. The case followed
+  // lights the messages it goes through.
+  function sequenceView(s) {
+    const q = s.sequence;
+    if (q === 'unreadable') return unreadableRow("This step's sequence can't be read.");
+    const column = new Map(q.participants.map((p, i) => [p.id, i + 1]));
+    const names = new Map(q.participants.map((p) => [p.id, p.label]));
+    const path = q.cases?.[followed.get(`${s.id}:sequence`)];
+    const grid = h('div', { class: `sequence-grid${path ? ' following' : ''}` });
+    grid.style.setProperty('--participants', String(q.participants.length));
+    q.participants.forEach((p, i) => {
+      const head = p.code ? codeBox(p, `sequence:${s.id}:${p.id}`) : h('div', { class: 'flow-box outside' }, h('span', { class: 'flow-label' }, p.label));
+      head.classList.add('sequence-head');
+      head.style.gridColumn = String(i + 1);
+      const line = h('div', { class: 'sequence-lifeline', 'aria-hidden': 'true' });
+      line.style.gridColumn = String(i + 1);
+      line.style.gridRow = `2 / span ${Math.max(q.messages.length, 1)}`;
+      grid.append(head, line);
+    });
+    q.messages.forEach((m, i) => {
+      const [a, b] = [column.get(m.from), column.get(m.to)];
+      const c = m.code;
+      const el = h(
+        c ? 'button' : 'div',
+        {
+          class: `sequence-message${c ? ' plain' : ''}${b < a ? ' leftward' : ''}${a === b ? ' self' : ''}${m.event ? ' event' : ''}${c?.state ? ` ${stateClass(c.state)}` : ''}${c?.current ? ' current' : ''}${path?.messages.includes(i + 1) ? ' on' : ''}`,
+          ...(c
+            ? {
+                type: 'button',
+                title: codeTitle(c),
+                disabled: c.state === 'not found' || c.state === 'new file',
+                'data-key': `message:${s.id}:${i}`,
+                onclick: () => post({ type: 'openStop', key: c.key, path: c.file, line: c.line, at: c.line }),
+              }
+            : {}),
+        },
+        h('span', { class: 'sequence-label' }, h('span', { class: 'sequence-number' }, `${i + 1}.`), m.label ?? '', c?.state ? h('span', { class: `code-state ${stateClass(c.state)}` }, c.state) : null),
+        h('span', { class: 'sequence-arrow', 'aria-hidden': 'true' }),
+      );
+      // A message to itself also has the next column for its label
+      const [left, right] = a === b ? [a, Math.min(a + 1, q.participants.length)] : [Math.min(a, b), Math.max(a, b)];
+      el.style.gridColumn = `${left} / ${right + 1}`;
+      el.style.gridRow = String(i + 2);
+      el.style.setProperty('--span', String(right - left + 1));
+      grid.append(el);
+    });
+    const coded = [...q.participants, ...q.messages].some((p) => p.code?.state);
+    return h(
+      'figure',
+      { class: 'sequence', 'aria-label': `Sequence of step ${s.number}` },
+      q.cases ? caseButtons(s, 'sequence', q.cases) : null,
+      h('div', { class: 'sequence-scroll' }, grid),
+      q.messages.length
+        ? h(
+            'ol',
+            { class: 'visually-hidden' },
+            q.messages.map((m, i) => h('li', {}, `${names.get(m.from)} to ${names.get(m.to)}${m.label ? `: ${m.label}` : ''}${m.event ? ', an event' : ''}${path?.messages.includes(i + 1) ? `, in ${path.label}` : ''}`)),
+          )
+        : null,
+      coded || q.messages.some((m) => m.event)
+        ? h(
+            'figcaption',
+            { class: 'entry fact' },
+            icon('prereview', 'mark'),
+            h('span', {}, [coded ? 'Prereview marks each part with what the change does to its code.' : '', q.messages.some((m) => m.event) ? 'Dashed arrows are events the receiver listens for.' : ''].filter(Boolean).join(' ')),
+          )
+        : null,
+      q.unreadable ? unreadableRow(`${plural(q.unreadable, 'part')} of this sequence can't be read.`) : null,
+    );
+  }
+
+  // Whether a step's flow shows the code before the change, after it or both
+  function flowModeButtons(s, mode) {
+    const choice = (id, text) =>
+      h(
+        'button',
+        {
+          class: 'case-button',
+          type: 'button',
+          'aria-pressed': mode === id ? 'true' : 'false',
+          'data-key': `flow-mode:${s.id}:${id}`,
+          onclick: () => {
+            flowModes.set(s.id, id);
+            render();
+          },
+        },
+        text,
+      );
+    return h('div', { class: 'picture-cases', role: 'group', 'aria-label': 'Show the code as it was, as it is, or both' }, choice('before', 'Before'), choice('after', 'After'), choice('diff', 'Diff'));
+  }
+
+  // The cases that go through a step's flow or sequence, to follow one
+  function caseButtons(s, picture, cases) {
+    const key = `${s.id}:${picture}`;
+    const at = followed.get(key);
+    const choice = (i, text) =>
+      h(
+        'button',
+        {
+          class: 'case-button',
+          type: 'button',
+          'aria-pressed': at === i ? 'true' : 'false',
+          'data-key': `case:${key}:${i ?? 'all'}`,
+          onclick: () => {
+            if (i === undefined) followed.delete(key);
+            else followed.set(key, i);
+            render();
+          },
+        },
+        text,
+      );
+    return h('div', { class: 'picture-cases', role: 'group', 'aria-label': 'Follow a case' }, h('span', { class: 'muted' }, 'Follow'), choice(undefined, 'All'), cases.map((c, i) => choice(i, c.label)));
+  }
+
+  // A step's table, its cells that are only a reference to code opening it beside. A row the agent judged shows its
+  // verdict, and the test that pins it or that none does, and a row with a note opens to show it under the row.
+  function tableView(s) {
+    const t = s.table;
+    if (t === 'unreadable') return unreadableRow("This step's table can't be read.");
+    const width = Math.max(t.columns.length, ...t.rows.map((r) => r.cells.length));
+    const full = (cells) => [...cells, ...Array(width - cells.length).fill(null)];
+    const judged = t.rows.filter((r) => r.verdict);
+    const tests = judged.length > 0 || t.rows.some((r) => r.test);
+    const notes = t.rows.some((r) => r.note);
+    const open = notesOpen.get(s.id) ?? new Set();
+    const untested = judged.filter((r) => !r.test).length;
+    const tally = [
+      ...Object.keys(VERDICTS).flatMap((v) => {
+        const n = judged.filter((r) => r.verdict === v).length;
+        return n ? [h('span', { class: `verdict-count ${v}` }, `${n} ${v}`)] : [];
+      }),
+      untested ? h('span', {}, `${untested} without a test`) : null,
+    ].filter(Boolean);
+    const content = (c, key) => (!c ? null : c.code ? codeLink(c.code, key) : linkify(h('div', { class: 'markdown', html: c.html })));
+    const rows = t.rows.flatMap((r, i) => {
+      const cells = full(r.cells).map((c, k) => content(c, `cell:${s.id}:${i}:${k}`));
+      const shown = open.has(i);
+      const toggle = () => {
+        const next = new Set(open);
+        if (shown) next.delete(i);
+        else next.add(i);
+        notesOpen.set(s.id, next);
+        render();
+      };
+      const row = h(
+        'tr',
+        { class: shown ? 'open' : '' },
+        notes
+          ? h(
+              'td',
+              { class: 'row-toggle' },
+              r.note
+                ? h(
+                    'button',
+                    {
+                      class: 'icon-button',
+                      type: 'button',
+                      'aria-expanded': shown ? 'true' : 'false',
+                      'aria-label': `Note on ${cells[0]?.textContent.trim() || `row ${i + 1}`}`,
+                      title: shown ? 'Hide the note' : 'Show the note',
+                      'data-key': `note:${s.id}:${i}`,
+                      onclick: toggle,
+                    },
+                    icon('chevron', 'toggle'),
+                  )
+                : null,
+            )
+          : null,
+        cells.map((c, k) => h('td', {}, k === 0 && r.verdict ? h('span', { class: `verdict ${r.verdict}` }, VERDICTS[r.verdict]) : null, c)),
+        tests ? h('td', {}, r.test ? codeLink(r.test, `test:${s.id}:${i}`) : r.verdict ? h('span', { class: 'muted' }, 'No test') : null) : null,
+      );
+      if (!shown) return [row];
+      return [row, h('tr', { class: 'row-note' }, h('td', {}), h('td', { colspan: width + (tests ? 1 : 0) }, linkify(h('div', { class: 'markdown', html: r.note }))))];
+    });
+    return h(
+      'div',
+      { class: 'step-table' },
+      tally.length ? h('div', { class: 'table-tally' }, tally.flatMap((fact, i) => (i ? [' · ', fact] : [fact]))) : null,
+      h(
+        'table',
+        {},
+        t.columns.length
+          ? h('thead', {}, h('tr', {}, notes ? h('td', {}) : null, full(t.columns).map((c) => h('th', { scope: 'col' }, c ?? '')), tests ? h('th', { scope: 'col' }, 'Test') : null))
+          : null,
+        h('tbody', {}, rows),
+      ),
+      t.unreadable ? unreadableRow(`${plural(t.unreadable, 'part')} of this table can't be read.`) : null,
+    );
+  }
+
+  function codeLink(c, key) {
+    return h(
+      'span',
+      { class: 'code-link' },
+      h(
+        'button',
+        {
+          class: 'plain entry-link',
+          type: 'button',
+          title: codeTitle(c),
+          disabled: c.state === 'not found' || c.state === 'new file',
+          'data-key': key,
+          onclick: () => post({ type: 'openStop', key: c.key, path: c.file, line: c.line, at: c.line }),
+        },
+        filePath(c.file),
+        c.lines ? h('span', { class: 'entry-lines' }, c.lines) : null,
+      ),
+      c.state ? h('span', { class: `code-state ${stateClass(c.state)}` }, c.state) : null,
+    );
+  }
+
+  function codeTitle(c) {
+    const what = c.state ? `${CODE_STATES[c.state]}. ` : '';
+    return c.state === 'not found' || c.state === 'new file' ? CODE_STATES[c.state] : `${what}Open ${c.file}${c.lines ? `:${c.lines}` : ''} beside`;
+  }
+
+  function stateClass(state) {
+    return state.replace(' ', '-');
   }
 
   // What Prereview made of a mechanical step's changes, as hints, with the ones that need reading most as diffs
@@ -1515,17 +2138,67 @@
     post({ type: 'stepReviewed', id: s.id, reviewed: s.state !== 'reviewed' });
   }
 
+  // The choices the agent leaves to you: an option you choose goes to the agent as a comment on the decision's code
+  function decisionsView(w) {
+    const decisions = w.decisions ?? [];
+    const decided = decisions.filter((d) => d.chosen !== undefined).length;
+    return h(
+      'div',
+      { class: 'walkthrough-section decisions' },
+      h('div', { class: 'section-label' }, 'Decide', decisions.length ? h('span', { class: 'muted' }, `${decided} of ${decisions.length} decided`) : null),
+      decisions.map((d) =>
+        h(
+          'div',
+          { class: 'decision' },
+          h('div', { class: 'decision-head' }, h('span', { class: 'decision-title' }, d.title), d.code ? codeLink(d.code, `decision:${d.id}`) : null),
+          d.body ? linkify(h('div', { class: 'markdown', html: d.body })) : null,
+          h(
+            'div',
+            { class: 'decision-options', role: 'group', 'aria-label': `Your decision: ${d.title}` },
+            d.options.map((o, k) =>
+              h(
+                'button',
+                {
+                  class: 'case-button',
+                  type: 'button',
+                  'aria-pressed': d.chosen === k ? 'true' : 'false',
+                  'data-key': `decide:${d.id}:${k}`,
+                  onclick: () => {
+                    if (d.chosen !== k) post({ type: 'decide', id: d.id, option: o });
+                  },
+                },
+                o,
+              ),
+            ),
+          ),
+          d.chosen !== undefined
+            ? h(
+                'div',
+                { class: 'decision-sent muted' },
+                h('span', {}, `Added as a comment for the agent${d.code ? ` on ${d.code.file}${d.code.lines ? `:${d.code.lines}` : ''}` : ''}.`),
+                d.thread ? button('Go to thread', 'ghost', () => jumpTo(d.thread)) : null,
+              )
+            : null,
+        ),
+      ),
+      w.unreadableDecisions ? unreadableRow(`${plural(w.unreadableDecisions, 'decision')} in the walkthrough can't be read.`) : null,
+    );
+  }
+
+  // A comment on a step, or a question the agent answers in the walkthrough
   function stepComment(s) {
-    const area = textarea(`step-comment:${s.id}`, { class: 'reply', rows: 1, placeholder: 'Comment on this step…', 'aria-label': `Comment on step ${s.number}` });
-    const send = () => {
+    const area = textarea(`step-comment:${s.id}`, { class: 'reply', rows: 1, placeholder: 'Comment on this step, or ask about it…', 'aria-label': `Comment on step ${s.number}` });
+    const send = (explain) => {
       const body = area.value.trim();
       if (!body) return;
-      post({ type: 'comment', body, step: s.id });
+      post({ type: 'comment', body, step: s.id, explain });
       area.value = '';
       area.dispatchEvent(new Event('input'));
     };
-    onSubmit(area, send);
-    return h('div', { class: 'step-comment' }, area, button('Comment', 'secondary', send));
+    onSubmit(area, () => send(false));
+    const ask = button('Ask', 'secondary', () => send(true));
+    ask.title = 'Ask the agent to answer with a step of the walkthrough';
+    return h('div', { class: 'step-comment' }, area, button('Comment', 'secondary', () => send(false)), ask);
   }
 
   function unreadableRow(text) {

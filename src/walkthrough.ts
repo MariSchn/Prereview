@@ -3,7 +3,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { orderFiles } from './fileTree';
 import { ChangedFile, Hunk, git, grepLines, hasWord, mapLimit } from './git';
-import { CodeRef, ReviewData, Span, Step, Thread, hasControlCharacter } from './model';
+import { CodeRef, FlowNode, ReviewData, Span, Step, Thread, hasControlCharacter } from './model';
 
 // Lines to read in a step beyond which it is a large one
 const LARGE = 400;
@@ -99,7 +99,7 @@ export function stepFiles<T extends { path: string; oldPath?: string }>(step: St
 
 // Whether an entry claims a hunk of its file: a bare path all of them, lines the hunks they overlap on the new side
 // and a deletion right above or below them, and any entry a hunk without lines
-function claims(ref: CodeRef, hunk: Hunk): boolean {
+export function claims(ref: CodeRef, hunk: Hunk): boolean {
   if (ref.startLine === undefined || hunk.added + hunk.deleted === 0) return true;
   const end = ref.endLine ?? ref.startLine;
   return hunk.added ? ref.startLine < hunk.start + hunk.added && end >= hunk.start : ref.startLine <= hunk.start + 1 && end >= hunk.start;
@@ -1274,12 +1274,35 @@ export function followedRecord(record: SavedRecord | undefined): StepRecord | un
   return record && 'stale' in record ? record : undefined;
 }
 
-// A step's meaning: what it says and which files, without its id or the line numbers, which only place it
+// A step's meaning: what it says and which files, without its id or the line numbers, which only place it. Its
+// pictures and recorded values count only when it has them, so the steps of a walkthrough without them mean what they
+// meant before.
 export function stepHash(step: Step): string {
-  const { title, untitled, body, attention, mechanical, renames, code } = step;
+  const { title, untitled, body, attention, mechanical, renames, code, recorded, flow, table, sequence } = step;
+  const boxes = (list: FlowNode[]) => list.map((n) => [n.id, n.label, n.code?.file, n.change]);
+  const extras = {
+    ...(recorded ? { recorded: recorded.file } : {}),
+    ...(flow ? { flow: typeof flow === 'object' ? [boxes(flow.nodes), flow.edges.map((e) => [e.from, e.to, e.label, e.change]), flow.cases] : flow } : {}),
+    ...(table
+      ? { table: typeof table === 'object' ? [table.columns, table.rows.map((r) => [r.cells.map((c) => c.code?.file ?? c.text), r.verdict, r.test?.file, r.note])] : table }
+      : {}),
+    ...(sequence
+      ? { sequence: typeof sequence === 'object' ? [boxes(sequence.participants), sequence.messages.map((m) => [m.from, m.to, m.label, m.code?.file, m.event]), sequence.cases] : sequence }
+      : {}),
+  };
   // A title Prereview filled in changes with the step's place, so it doesn't count
   return createHash('sha1')
-    .update(JSON.stringify([untitled ? '' : title, body, attention, mechanical, renames, code.map((c) => [c.file, c.note])]))
+    .update(
+      JSON.stringify([
+        untitled ? '' : title,
+        body,
+        attention,
+        mechanical,
+        renames,
+        code.map((c) => (c.values ? [c.file, c.note, c.values] : [c.file, c.note])),
+        ...(Object.keys(extras).length ? [extras] : []),
+      ]),
+    )
     .digest('hex');
 }
 
