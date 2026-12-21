@@ -37,7 +37,7 @@ Prereview is the review step without the pull request. The comments live on the 
 - **Review agents.** Let another agent review the change first. Its comments come in as threads, and you choose which ones the agent that made the change takes up.
 - **Local.** No account, backend or telemetry. A review is a JSON file in `.prereview/`, ignored by git.
 
-<img src="docs/assets/overview.png" width="880" alt="The review overview, with the agent's description, its walkthrough of the change, the checks it reports and a thread waiting on you">
+<img src="docs/assets/overview.png" width="880" alt="The Conversation tab with the agent's summary, a thread waiting on you and progress for Walkthrough, Files and Checks">
 
 ## Install
 
@@ -57,9 +57,9 @@ Prereview needs VS Code 1.99 or later, git, and a local git repository.
 
 1. Open **Prereview** in the activity bar and click **Start Review**. Pick the base branch, then what to compare it with: your working tree, or a branch, such as one an agent works on in its own worktree.
 2. Click a file in **Changed Files** to open its diff. Hover the line numbers and click **+** to comment, and tick the file once you have reviewed it.
-3. Click **Copy prompt for agent** in the overview and paste it into the agent that made the change, or use **Send to Agent Terminal**.
+3. Click **Copy prompt for agent** in the overview and paste it into the agent that made the change, or choose **Send to agent terminal** from the **⋯** menu.
 4. Replies show up in the threads, marked **New**. Resolve the threads that are done, reply to the rest, and send the review back.
-5. **Finish review** deletes the review. To keep it, for example for a pull request's description, copy it as Markdown first.
+5. **Finish review** in the **⋯** menu deletes the review. To keep it, for example for a pull request's description, copy it as Markdown first.
 
 The [guide](docs/guide.md) describes each feature in detail, and the format of the [review file](docs/guide.md#the-review-file).
 
