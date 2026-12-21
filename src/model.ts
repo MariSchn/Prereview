@@ -172,6 +172,8 @@ export interface Check {
   ranAt?: string;
   // Keys the agent set that Prereview doesn't apply when it runs the command, such as `cwd`
   unapplied?: string[];
+  // The lcov file the command writes line coverage to, from the repository root
+  coverage?: string;
 }
 
 // Whether the review starts from the agent's plan, and whether the reviewer approved it, as the file says
@@ -236,6 +238,7 @@ export const CHECKS_INSTRUCTIONS =
   '[{"name": "<short name>", "command": "<the exact command, run from the repository root>", "result": "passed" | "failed" | "not run", "note": "<one line>", "ranAt": "<the current time, ISO 8601>"}]. ' +
   'Give each command on one line as CI runs it (bash on macOS and Linux, cmd on Windows), with cd <folder> && for a subfolder and without pipes, ;, ||, a single &, redirection or ${...}, so its exit code is the result. ' +
   'Unless the reviewer asked you not to, run in full each check that CI runs and that works on this machine, such as tests, type checks and linters (the CI configuration, contributing docs and package scripts list them), with commands that finish on their own. ' +
+  'Where a test command can also write line coverage as lcov with what is already installed (such as node --test with --experimental-test-coverage and the lcov reporter, jest with --coverage, vitest with --coverage --coverage.reporter=lcov or pytest with --cov --cov-report=lcov), add that to it, keeping its usual output and writing to a file git ignores, and give its check "coverage": "<that file, from the repository root>". ' +
   'Run them where `target` is checked out (the working tree if it is null); if it is checked out nowhere, do not check it out, and report each check as "not run". ' +
   'Do not run checks that deploy, publish or use credentials, remote services or shared data; add them as "not run". ' +
   'Add each check you could not run as "not run", with what it needs (credentials, a service, another platform) in `note`. ' +
@@ -924,7 +927,9 @@ function readChecks(raw: unknown): { checks: Check[]; unreadable: number } {
     // A command of another type isn't read as a manual check; null or a blank one means there is none
     if (!name || !result || (c?.command != null && typeof c.command !== 'string')) continue;
     const unapplied = UNAPPLIED.filter((key) => c[key] !== undefined);
-    const check: Check = { name, command, result, note: text('note', 'reason'), ranAt: text('ranAt'), ...(unapplied.length ? { unapplied } : {}) };
+    const lcov = text('coverage');
+    const coverage = lcov && repoPath(lcov);
+    const check: Check = { name, command, result, note: text('note', 'reason'), ranAt: text('ranAt'), ...(unapplied.length ? { unapplied } : {}), ...(coverage ? { coverage } : {}) };
     if (keys.has(checkKey(check))) continue;
     keys.add(checkKey(check));
     checks.push(check);
@@ -1169,7 +1174,7 @@ function lineNumber(value: unknown): number | undefined {
   return Number.isInteger(n) && n > 0 ? n : undefined;
 }
 
-function repoPath(file: string, roots: string[] = []): string | undefined {
+export function repoPath(file: string, roots: string[] = []): string | undefined {
   if (path.isAbsolute(file) || path.posix.isAbsolute(file) || path.win32.isAbsolute(file)) {
     for (const root of roots) {
       const rel = path.relative(root, file);

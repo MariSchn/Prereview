@@ -1510,6 +1510,33 @@ button.change-cell:focus-visible {
   border-color: var(--you);
 }
 
+/* What the tests ran of a change: all, some or none of its lines they measure, or none they measure */
+.change-cell.tested-all {
+  border-color: var(--added);
+  background: var(--added);
+}
+
+.change-cell.tested-some {
+  border-color: var(--added);
+  background: linear-gradient(to top, var(--added) 50%, transparent 50%);
+}
+
+.change-cell.tested-none {
+  border-color: var(--deleted);
+  background: color-mix(in srgb, var(--deleted) 25%, transparent);
+}
+
+.change-cell.tested-unmeasured {
+  border-style: dashed;
+}
+
+.map-modes {
+  display: flex;
+  gap: 4px;
+  margin-left: auto;
+  font-size: 0.9em;
+}
+
 /* The change at the tour's stop */
 .change-cell.current {
   outline: 2px solid var(--vscode-focusBorder);
@@ -2065,13 +2092,15 @@ button.step-answered:hover {
 }
 
 /* The choices the agent leaves to you */
-.decisions .section-label {
+.decisions .section-label,
+.untested .section-label {
   display: flex;
   align-items: baseline;
   gap: 10px;
 }
 
-.decisions .section-label .muted {
+.decisions .section-label .muted,
+.untested .section-label .muted {
   font-weight: normal;
   letter-spacing: normal;
   text-transform: none;

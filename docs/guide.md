@@ -66,6 +66,8 @@ Where a picture explains a step better than words, the agent adds one: a flow of
 
 Prereview checks the steps against the diff: changes no step covers are listed under **Not in the walkthrough**, an entry whose lines hold no change says so, and once you have handed the review back, a step whose code the agent changed without updating the step is marked **Changed since described** until the agent updates it. Steps follow their code from round to round, so only changes to the lines a step points at count, not changes elsewhere in its files. **Ask the agent to fix the walkthrough** adds a request about both to the comment box.
 
+Where a check names the line coverage its command writes, **Tests** on **Every change** colors each change by whether the tests ran all, some or none of its changed lines that the coverage measures, or it measures none, as in docs, and **Changed lines no test runs** lists the lines they missed. While that check is out of date, both say its coverage is **on older code**.
+
 Choices the agent leaves to you, such as a trade-off it couldn't settle, are listed after the steps under **Decide**, each with its question, the code it is about and the options. Choosing one adds it as a comment for the agent on that code; choosing another later replies in the same thread.
 
 Comment on a step in its card, where the threads on its lines are listed too. **Ask** sends what you wrote as a question the agent answers in the walkthrough: it adds a step where the answer fits, or extends one, with a picture where one helps, and replies in your thread. That step says **Answer** and shows your question, and your thread links to it. A step counts as reviewed once every changed file it names is viewed, and **Open step** shows its files in one diff.
@@ -131,7 +133,7 @@ The agent sets `checks`, replacing the whole list, when it is empty and after ea
 ]
 ```
 
-Each entry has a `name`, the exact `command` as run from the repository root, or none for something tried by hand, a `result` of `passed`, `failed` or `not run`, a one-line `note`, and `ranAt`. An entry is told apart by its command, or by its name without one. Entries without a name or command, without a result, or repeating another one are counted as unreadable. Prereview never writes `checks`; it notes which version of the code each entry first appeared on.
+Each entry has a `name`, the exact `command` as run from the repository root, or none for something tried by hand, a `result` of `passed`, `failed` or `not run`, a one-line `note`, and `ranAt`. An entry is told apart by its command, or by its name without one. Entries without a name or command, without a result, or repeating another one are counted as unreadable. A check whose command also writes line coverage as an lcov file, to a path git ignores, names that file in `coverage`, from the repository root; Prereview reads the source paths in it as absolute or from the repository root. Prereview never writes `checks`; it notes which version of the code each entry first appeared on.
 
 A file gets a `walkthrough`, and instructions on writing and updating it, only when you ask the agent for one. It goes after `threads`:
 

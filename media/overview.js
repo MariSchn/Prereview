@@ -69,6 +69,8 @@
   const followed = new Map();
   // The rows of a step's table whose notes are open, by step id
   const notesOpen = new Map();
+  // What the map of every change shows: the steps that claim each change, or what the tests ran of it
+  let mapMode = 'steps';
   // A thread with new replies counts as read once most of it, or most of the panel for a long one, has been on screen
   // for a moment
   const looking = new Map();
@@ -144,6 +146,7 @@
     drafts.clear();
     followed.clear();
     notesOpen.clear();
+    mapMode = 'steps';
     app.replaceChildren();
     window.scrollTo(0, 0);
   }
@@ -1246,7 +1249,7 @@
       planFacts,
       resume,
       w.budget ? part('walkthrough-budget', w.budget, () => h('div', { class: 'walkthrough-section budget' }, icon('prereview', 'mark'), h('span', {}, w.budget))) : null,
-      w.map?.length ? part('change-map', [w.map, open, w.steps.map((s) => [s.id, s.number, s.state])], () => changeMap(w, open)) : null,
+      w.map?.length ? part('change-map', [w.map, w.tests, mapMode, open, w.steps.map((s) => [s.id, s.number, s.state])], () => changeMap(w, open)) : null,
       w.unreadable ? part('walkthrough-unreadable', w.unreadable, () => unreadableRow(`${plural(w.unreadable, 'step')} in the walkthrough can't be read.`)) : null,
       attention.length
         ? part('look-closely', [attention, state.files.length], () =>
@@ -1303,6 +1306,7 @@
             ),
           )
         : null,
+      w.untested?.length ? part('untested', [w.untested, w.tests, w.steps.map((s) => [s.id, s.number])], () => untestedView(w)) : null,
       part('verification', state.checks.summary, () =>
         h(
           'button',
@@ -1502,13 +1506,24 @@
   function changeMap(w, open) {
     const steps = new Map(w.steps.map((s) => [s.id, s]));
     const opened = steps.get(open);
+    const tests = w.tests && mapMode === 'tests';
     const kindOf = (c) =>
-      !c.steps.length ? 'none' : opened && c.steps.includes(opened.id) ? 'here' : c.steps.every((id) => steps.get(id)?.state === 'reviewed') ? 'reviewed' : 'other';
+      tests
+        ? `tested-${c.tests.tested}`
+        : !c.steps.length
+          ? 'none'
+          : opened && c.steps.includes(opened.id)
+            ? 'here'
+            : c.steps.every((id) => steps.get(id)?.state === 'reviewed')
+              ? 'reviewed'
+              : 'other';
     const all = w.map.flatMap((f) => f.changes);
     const count = (kind) => all.filter((c) => kindOf(c) === kind).length;
-    const summary = [plural(all.length, 'change'), opened ? `${count('here')} in step ${opened.number}` : null, count('none') ? `${count('none')} in no step` : null]
-      .filter(Boolean)
-      .join(' · ');
+    const summary = tests
+      ? testsSummary(w.tests)
+      : [plural(all.length, 'change'), opened ? `${count('here')} in step ${opened.number}` : null, count('none') ? `${count('none')} in no step` : null]
+          .filter(Boolean)
+          .join(' · ');
     const cells = h('div', { class: 'change-map', role: 'group', 'aria-label': `Every change: ${summary}`, onkeydown: moveInMap });
     for (const f of w.map) {
       cells.append(
@@ -1520,7 +1535,7 @@
             { class: 'change-map-cells' },
             f.changes.map((c, i) => {
               const where = c.steps.length ? c.steps.map((id) => `step ${steps.get(id)?.number}`).join(', ') : 'in no step';
-              const label = `${f.path}${c.lines ? `:${c.lines}` : ''} · ${where}`;
+              const label = `${f.path}${c.lines ? `:${c.lines}` : ''} · ${where}${tests ? ` · ${testedText(c.tests)}` : ''}`;
               return h('button', {
                 class: `change-cell ${kindOf(c)}${c.current ? ' current' : ''}`,
                 type: 'button',
@@ -1538,20 +1553,98 @@
     }
     const first = cells.querySelector('.change-cell.current') ?? cells.querySelector('.change-cell.here') ?? cells.querySelector('.change-cell');
     if (first) first.tabIndex = 0;
-    const legend = [
-      ['here', opened && `Step ${opened.number}`],
-      ['reviewed', 'Steps reviewed'],
-      ['other', 'Other steps'],
-      ['none', 'No step'],
-    ]
+    const legend = (
+      tests
+        ? [
+            ['tested-all', 'Tests ran every line'],
+            ['tested-some', 'Some lines'],
+            ['tested-none', 'No line'],
+            ['tested-unmeasured', 'Not measured'],
+          ]
+        : [
+            ['here', opened && `Step ${opened.number}`],
+            ['reviewed', 'Steps reviewed'],
+            ['other', 'Other steps'],
+            ['none', 'No step'],
+          ]
+    )
       .filter(([kind, text]) => text && count(kind))
       .map(([kind, text]) => h('span', { class: 'change-map-key' }, h('span', { class: `change-cell ${kind}`, 'aria-hidden': 'true' }), text));
+    const mode = (id, text) =>
+      h(
+        'button',
+        {
+          class: 'case-button',
+          type: 'button',
+          'aria-pressed': mapMode === id ? 'true' : 'false',
+          'data-key': `map-mode:${id}`,
+          onclick: () => {
+            mapMode = id;
+            render();
+          },
+        },
+        text,
+      );
     return h(
       'div',
       { class: 'walkthrough-section' },
-      h('div', { class: 'change-map-head' }, h('span', { class: 'section-label' }, 'Every change'), h('span', { class: 'muted' }, summary)),
+      h(
+        'div',
+        { class: 'change-map-head' },
+        h('span', { class: 'section-label' }, 'Every change'),
+        h('span', { class: 'muted' }, summary),
+        w.tests ? h('div', { class: 'map-modes', role: 'group', 'aria-label': 'Show on the map' }, mode('steps', 'Steps'), mode('tests', 'Tests')) : null,
+      ),
       cells,
       h('div', { class: 'change-map-legend muted' }, icon('prereview', 'mark'), legend),
+    );
+  }
+
+  // What the tests ran of the changed lines they measure, by the checks that measured it
+  function testsSummary(t) {
+    const by = t.names.length === 1 ? t.names[0] : 'Tests';
+    const text = t.measured ? `${by} ran ${t.ran} of ${t.measured} changed lines of code` : `${by} measured none of the changed lines`;
+    return t.older ? `${text} · on older code` : text;
+  }
+
+  function testedText(t) {
+    if (t.tested === 'unmeasured') return 'not measured';
+    const lines = t.measured === 1 ? 'its line' : `its ${t.measured} lines`;
+    if (t.tested === 'all') return `tests ran ${lines}`;
+    if (t.tested === 'none') return `no test ran ${lines}`;
+    return `tests ran ${t.ran} of ${lines}, not ${t.untested}`;
+  }
+
+  // The changed lines no test ran, by the coverage of the checks that measure it
+  function untestedView(w) {
+    const steps = new Map(w.steps.map((s) => [s.id, s]));
+    return h(
+      'div',
+      { class: 'walkthrough-section untested' },
+      h(
+        'div',
+        { class: 'section-label' },
+        'Changed lines no test runs',
+        h('span', { class: 'muted' }, [plural(w.tests.measured - w.tests.ran, 'line'), w.tests.older ? 'on older code' : null].filter(Boolean).join(' · ')),
+      ),
+      h(
+        'ul',
+        { class: 'entries' },
+        w.untested.map((u) =>
+          h(
+            'li',
+            { class: 'entry fact' },
+            icon('prereview', 'mark'),
+            h(
+              'button',
+              { class: 'plain entry-link', type: 'button', title: 'Open in diff', onclick: () => post({ type: 'openStop', key: u.key, path: u.path, line: u.line, at: u.line }) },
+              filePath(u.path),
+              h('span', { class: 'entry-lines' }, u.lines),
+            ),
+            h('span', { class: 'entry-note' }, u.steps.length ? u.steps.map((id) => `step ${steps.get(id)?.number}`).join(', ') : 'in no step'),
+          ),
+        ),
+      ),
     );
   }
 

@@ -1,7 +1,9 @@
 import { randomBytes } from 'crypto';
+import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { Checks } from './checks';
+import { CheckRow, Checks } from './checks';
+import { Hits, changeTests, countsIn, readLcov } from './coverage';
 import {
   CodeRef,
   CommentKind,
@@ -14,6 +16,7 @@ import {
   ThreadStatus,
   Walkthrough,
   authorName,
+  checkKey,
   commentKind,
   checkPastable,
   countStatuses,
@@ -402,6 +405,7 @@ export class Overview implements vscode.Disposable {
     const { data } = review;
     const inSteps = filesInSteps(stepList, review.files);
     const changedSinceHandoff = review.changedSinceHandoff();
+    const checks = await this.checks.view(review);
     return {
       reviewId: review.filePath,
       title: data.title || review.title,
@@ -427,8 +431,8 @@ export class Overview implements vscode.Disposable {
       unreadable: data.unreadable,
       description: data.description ? await this.markdown(data.description) : undefined,
       plan: plan(review),
-      walkthrough: await this.walkthrough(review),
-      checks: await this.checks.view(review),
+      walkthrough: await this.walkthrough(review, checks.rows),
+      checks,
       handoff: review.handedOff && {
         at: review.handedOff,
         changed: changedSinceHandoff.length,
@@ -442,7 +446,22 @@ export class Overview implements vscode.Disposable {
     };
   }
 
-  private async walkthrough(review: Review) {
+  // The lcov files of the checks that write one and that you or the agent ran, with the names of those checks and
+  // whether any of them ran on older code
+  private async testRuns(review: Review, rows: CheckRow[]) {
+    const dir = review.targetDir;
+    const found = (review.data.checks ?? []).flatMap((check) => {
+      const row = rows.find((r) => r.key === checkKey(check))!;
+      return dir && check.coverage && row.tone !== 'notRun' ? [{ file: path.join(dir, check.coverage), row }] : [];
+    });
+    if (!dir || !found.length) return undefined;
+    const roots = [dir, await fs.realpath(dir).catch(() => dir)];
+    const read = await Promise.all(found.map(async (f) => ({ row: f.row, hits: await readLcov(f.file, roots) })));
+    const runs = read.filter((r): r is { row: CheckRow; hits: Hits } => r.hits !== undefined);
+    return runs.length ? { reports: runs.map((r) => r.hits), names: runs.map((r) => r.row.name), older: runs.some((r) => r.row.tone === 'outdated') } : undefined;
+  }
+
+  private async walkthrough(review: Review, rows: CheckRow[]) {
     const state = walkthroughState(review.data);
     const list = review.placedSteps();
     if (state !== 'steps') return { state, asked: !!review.data.walkthrough };
@@ -486,6 +505,16 @@ export class Overview implements vscode.Disposable {
     // In a draft plan, entries point at code as it is before the change, and at files it will add
     const draft = review.planPhase === 'draft';
     const map = review.hunks && !draft ? changeMap(list, files, review.hunks) : undefined;
+    // What the tests ran of each change on the map
+    const tests = map && (await this.testRuns(review, rows));
+    const tested =
+      map &&
+      tests &&
+      map.map((f) => {
+        const counts = countsIn(tests.reports, f.path);
+        return f.changes.map((c) => changeTests(c.added ? c.lines : undefined, counts));
+      });
+    const all = tested?.flat();
     // Code a picture or a decision points at, with what the change does to it, opening as the step's entry on it if it
     // has one
     const codeAt = (ref: CodeRef, step?: Step, keys: string[] = []) => {
@@ -530,18 +559,30 @@ export class Overview implements vscode.Disposable {
           : review.coverageError && `Prereview can't work out which changes the steps cover: ${review.coverageError}`,
       progress: review.progress(),
       // Every change, with the steps that claim it and the stop it opens at
-      map: map?.map((f) => ({
+      map: map?.map((f, i) => ({
         path: f.path,
-        changes: f.changes.map((c) => ({
-          steps: c.steps,
-          key: c.keys[0],
-          line: c.lines?.start,
-          lines: c.lines && span(c.lines, '–'),
-          added: c.added,
-          deleted: c.deleted,
-          current: !!current && c.keys.includes(current.key),
-        })),
+        changes: f.changes.map((c, k) => {
+          const t = tested?.[i][k];
+          return {
+            steps: c.steps,
+            key: c.keys[0],
+            line: c.lines?.start,
+            lines: c.lines && span(c.lines, '–'),
+            added: c.added,
+            deleted: c.deleted,
+            current: !!current && c.keys.includes(current.key),
+            tests: t && { tested: t.tested, ran: t.ran, measured: t.measured, untested: t.untested.map((s) => span(s, '–')).join(', ') },
+          };
+        }),
       })),
+      tests: tests && all && { names: tests.names, older: tests.older, ran: all.reduce((n, t) => n + t.ran, 0), measured: all.reduce((n, t) => n + t.measured, 0) },
+      // The changed lines no test ran, with the change they are in
+      untested:
+        map &&
+        tested &&
+        map.flatMap((f, i) =>
+          f.changes.flatMap((c, k) => tested[i][k].untested.map((s) => ({ path: f.path, key: c.keys[0], line: s.start, lines: span(s, '–'), steps: c.steps }))),
+        ),
       tour: {
         // The step the tour is on, null for the changes no step claims
         step: at ? (at.step?.id ?? null) : undefined,

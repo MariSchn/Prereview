@@ -963,3 +963,14 @@ test('parseReview reads checks under the names agents use, and counts the entrie
   doc.addThread({}, { id: 'c', author: REVIEWER, body: 'Hi' });
   assert.deepStrictEqual(JSON.parse(doc.toString()).checks, checks);
 });
+
+test('a check can name the lcov file it writes, inside the checkout', () => {
+  const check = (coverage: unknown) => ({ name: String(coverage), command: `test ${String(coverage)}`, result: 'passed', coverage });
+  const data = parseReview(JSON.stringify({ base: 'main', checks: ['coverage/lcov.info', './out/../lcov.info', '/tmp/lcov.info', '../lcov.info', ' ', 3].map(check) }));
+  assert.deepStrictEqual(
+    data.checks?.map((c) => c.coverage),
+    ['coverage/lcov.info', 'lcov.info', undefined, undefined, undefined, undefined],
+  );
+  assert.strictEqual(data.unreadableChecks, undefined);
+  assert.ok(!('coverage' in data.checks![2]));
+});
