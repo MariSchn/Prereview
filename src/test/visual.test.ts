@@ -2,7 +2,7 @@ import * as assert from 'assert';
 import { test } from 'node:test';
 import { ChangedFile, Hunk } from '../git';
 import { CodeRef, Flow, Step } from '../model';
-import { changeMap, codeState, flowLayers } from '../visual';
+import { changeMap, codeState, flowLayers, lineAfter, removedState } from '../visual';
 import { hunkKey, stopKeys } from '../walkthrough';
 
 const file = (path: string, status: ChangedFile['status'] = 'M', generated?: boolean): ChangedFile => ({ path, oldPath: path, status, generated });
@@ -34,6 +34,51 @@ test('code a picture points at is new, changed or unchanged by the lines the cha
   );
   // Without the hunks, code in a changed file counts as changed
   assert.strictEqual(codeState({ file: 'a.ts', startLine: 20 }, files, undefined, new Set()), 'changed');
+});
+
+test('lines before the change are found after it, and those it removes at their hunk', () => {
+  // Adds 5 lines above line 10, puts 2 lines for line 25 and removes lines 45 to 47
+  const hunks = [hunk(10, 5), hunk(30, 2, 1), hunk(50, 0, 3)];
+  assert.deepStrictEqual(
+    [9, 10, 24, 25, 26, 44, 45, 47, 48].map((line) => lineAfter(line, hunks)),
+    [
+      { line: 9, removed: false },
+      { line: 15, removed: false },
+      { line: 29, removed: false },
+      { line: 30, removed: true },
+      { line: 32, removed: false },
+      { line: 50, removed: false },
+      { line: 50, removed: true },
+      { line: 50, removed: true },
+      { line: 51, removed: false },
+    ],
+  );
+  // Removing the first lines leaves no line above them
+  assert.deepStrictEqual([1, 3].map((line) => lineAfter(line, [hunk(0, 0, 2)])), [
+    { line: 1, removed: true },
+    { line: 1, removed: false },
+  ]);
+
+  const files = [file('a.ts'), file('new.ts', 'A'), file('gone.ts', 'D'), file('yarn.lock', 'M', true), { ...file('moved.ts', 'R'), oldPath: 'old.ts' }];
+  const byFile = new Map([
+    ['a.ts', hunks],
+    ['moved.ts', [hunk(1, 1, 1)]],
+  ]);
+  assert.deepStrictEqual(
+    [
+      { file: 'a.ts', startLine: 45, endLine: 47 },
+      { file: 'a.ts', startLine: 44, endLine: 46 },
+      { file: 'a.ts', startLine: 10, endLine: 20 },
+      { file: 'a.ts' },
+      { file: 'gone.ts' },
+      { file: 'new.ts', startLine: 3 },
+      { file: 'yarn.lock' },
+      { file: 'old.ts', startLine: 1 },
+      { file: 'README.md', startLine: 1 },
+      { file: 'nowhere.ts' },
+    ].map((ref) => removedState(ref, files, byFile, new Set(['README.md']))),
+    ['removed', 'changed', 'unchanged', 'changed', 'removed', 'not found', 'generated', 'removed', 'unchanged', 'not found'],
+  );
 });
 
 const flow = (ids: string[], edges: [string, string][]): Flow => ({ nodes: ids.map((id) => ({ id, label: id })), edges: edges.map(([from, to]) => ({ from, to })) });

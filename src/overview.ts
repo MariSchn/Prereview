@@ -29,7 +29,7 @@ import {
 } from './model';
 import { approvedStep, notBuiltRequest, planHash, stepText, textDiff } from './plan';
 import { Position, Review } from './review';
-import { changeMap, codeState, flowLayers } from './visual';
+import { changeMap, codeState, flowLayers, lineAfter, removedState } from './visual';
 import { Claim, changedFileOf, checkLabel, currentStop, entryFlag, filesInSteps, fixRequest, hunkSpan, moveLabel, notInWalkthrough, stepFiles, stopKeys, steps, threadInStep, walkthroughState } from './walkthrough';
 
 // How many of a step's changes that aren't its common edit the card shows
@@ -554,6 +554,18 @@ export class Overview implements vscode.Disposable {
         current: !!current && fileOf(current.file) === fileOf(ref.file) && overlaps(current.lines ? { startLine: current.lines.start, endLine: current.lines.end } : {}, ref),
       };
     };
+    // Code before the change that a box the change removes points at, opening the diff where it was
+    const removedAt = (ref: CodeRef) => {
+      const hunks = review.hunks?.get(fileOf(ref.file));
+      return {
+        key: '',
+        file: shownFile(ref.file),
+        line: ref.startLine !== undefined && hunks ? lineAfter(ref.startLine, hunks).line : ref.startLine,
+        lines: ref.startLine === undefined ? undefined : span({ start: ref.startLine, end: ref.endLine ?? ref.startLine }, '–'),
+        state: removedState(ref, files, review.hunks, present),
+        current: false,
+      };
+    };
     const w = review.data.walkthrough as Walkthrough;
     return {
       state,
@@ -651,7 +663,8 @@ export class Overview implements vscode.Disposable {
               layers: flowLayers(flow).map((layer) =>
                 layer.map((id) => {
                   const n = nodes.get(id)!;
-                  return { id, label: n.label, code: n.code && codeView(n.code) };
+                  // In a draft plan, a box the change will remove points at the code as it is
+                  return { id, label: n.label, code: n.code && (n.change === 'removed' && !draft ? removedAt(n.code) : codeView(n.code)), change: n.change };
                 }),
               ),
               edges: flow.edges,

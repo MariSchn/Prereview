@@ -177,6 +177,7 @@ test("a step's pictures count toward what it says, without their line numbers, a
   const moved = { ...step, flow: { ...flow, nodes: [{ ...flow.nodes[0], code: { file: 'src/cart.ts', startLine: 6, endLine: 11 } }] } };
   assert.strictEqual(stepHash(moved), stepHash(drawn));
   assert.notStrictEqual(stepHash({ ...step, flow: { ...flow, nodes: [{ ...flow.nodes[0], label: 'B' }] } }), stepHash(drawn));
+  assert.notStrictEqual(stepHash({ ...step, flow: { ...flow, nodes: [{ ...flow.nodes[0], change: 'removed' }] } }), stepHash(drawn));
   const cell = (line: number) => ({ text: `src/cart.ts:${line}`, code: { file: 'src/cart.ts', startLine: line, endLine: line } });
   const table: Table = { columns: ['Case'], rows: [{ cells: [cell(4)] }] };
   assert.strictEqual(stepHash({ ...step, table: { ...table, rows: [{ cells: [cell(8)] }] } }), stepHash({ ...step, table }));

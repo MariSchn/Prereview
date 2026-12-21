@@ -612,6 +612,38 @@ test('parseReview reads the flow and table a step draws, with the code of boxes 
   assert.deepStrictEqual(JSON.parse(doc.toString()).walkthrough.steps[0], { id: 'open', title: 'T', flow, table });
 });
 
+test('a flow marks the boxes and arrows only the code after or before the change has', () => {
+  const flow = {
+    nodes: [
+      { id: 'start', code: 'src/controller.ts:713-720' },
+      { id: 'pick', code: 'src/controller.ts:1063-1076', added: true },
+      { id: 'first', code: 'src/controller.ts:700-705', removed: true },
+      { id: 'list', added: 'yes' },
+    ],
+    edges: [
+      { from: 'start', to: 'pick', added: true },
+      { from: 'start', to: 'first', label: 'path', removed: true },
+      { from: 'pick', to: 'list', removed: 1 },
+    ],
+  };
+  const read = walkthroughOf([{ id: 'open', flow }]).steps[0].flow as Flow;
+  assert.deepStrictEqual(
+    read.nodes.map((n) => [n.id, n.change]),
+    [
+      ['start', undefined],
+      ['pick', 'added'],
+      ['first', 'removed'],
+      ['list', undefined],
+    ],
+  );
+  assert.deepStrictEqual(read.edges, [
+    { from: 'start', to: 'pick', change: 'added' },
+    { from: 'start', to: 'first', label: 'path', change: 'removed' },
+    { from: 'pick', to: 'list' },
+  ]);
+  assert.strictEqual(read.unreadable, undefined);
+});
+
 test('a flow or table in another form is unreadable, and the parts of one that cannot be read are counted', () => {
   const [a, b, c, d] = walkthroughOf([
     {

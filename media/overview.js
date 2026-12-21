@@ -26,7 +26,7 @@
     new: 'Code the change adds',
     changed: 'Code the change edits',
     unchanged: "Code the change doesn't touch",
-    removed: 'A file the change deletes',
+    removed: 'Code the change removes',
     generated: 'A lock file or generated file, which needs no step',
     'not found': 'There is no such file in the version under review',
     'new file': 'A file the plan adds',
@@ -69,6 +69,8 @@
   const followed = new Map();
   // The rows of a step's table whose notes are open, by step id
   const notesOpen = new Map();
+  // What a step's flow shows, by step id: the code before the change, after it, or by default both
+  const flowModes = new Map();
   // What the map of every change shows: the steps that claim each change, or what the tests ran of it
   let mapMode = 'steps';
   // A thread with new replies counts as read once most of it, or most of the panel for a long one, has been on screen
@@ -146,6 +148,7 @@
     drafts.clear();
     followed.clear();
     notesOpen.clear();
+    flowModes.clear();
     mapMode = 'steps';
     app.replaceChildren();
     window.scrollTo(0, 0);
@@ -1210,7 +1213,7 @@
       w.steps.map((s) =>
         part(
           `step:${s.id}`,
-          [s, s.id === open, state.files.length, state.plan?.phase, followed.get(`${s.id}:flow`), followed.get(`${s.id}:sequence`), [...(notesOpen.get(s.id) ?? [])]],
+          [s, s.id === open, state.files.length, state.plan?.phase, followed.get(`${s.id}:flow`), followed.get(`${s.id}:sequence`), [...(notesOpen.get(s.id) ?? [])], flowModes.get(s.id)],
           () => stepRow(s, s.id === open),
         ),
       ),
@@ -1706,6 +1709,14 @@
     if (f === 'unreadable') return unreadableRow("This step's flow can't be read.");
     const nodes = f.layers.flat();
     const labels = new Map(nodes.map((n) => [n.id, n.label]));
+    // Where the change adds or removes boxes or arrows, the flow shows the code before it, after it or both. Before it,
+    // what only the code after it has keeps its place, hidden, and the other way round, and so do the arrows of a box.
+    const changes = new Map(nodes.map((n) => [n.id, n.change]));
+    const mode = nodes.some((n) => n.change) || f.edges.some((e) => e.change) ? (flowModes.get(s.id) ?? 'diff') : undefined;
+    const hidden = { before: 'added', after: 'removed' }[mode];
+    const edges = f.edges
+      .filter((e) => !hidden || ![e.change, changes.get(e.from), changes.get(e.to)].includes(hidden))
+      .map((e) => ({ ...e, change: mode === 'diff' ? (e.change ?? changes.get(e.from) ?? changes.get(e.to)) : undefined }));
     const path = f.cases?.[followed.get(`${s.id}:flow`)];
     const order = new Map();
     path?.nodes.forEach((id, i) => order.set(id, [...(order.get(id) ?? []), i + 1]));
@@ -1717,6 +1728,7 @@
         { class: 'flow-row' },
         layer.map((n) => {
           const box = n.code ? codeBox(n, `flow:${s.id}:${n.id}`) : h('div', { class: 'flow-box outside' }, h('span', { class: 'flow-label' }, n.label));
+          if (n.change) box.classList.add(n.change === 'added' ? 'only-after' : 'only-before');
           if (order.has(n.id)) {
             box.classList.add('on');
             box.prepend(h('span', { class: 'case-order', 'aria-hidden': 'true' }, order.get(n.id).join(', ')));
@@ -1727,26 +1739,33 @@
       ),
     );
     const arrows = svg('svg', { class: 'flow-arrows', 'aria-hidden': 'true' });
-    const canvas = h('div', { class: `flow-canvas${path ? ' following' : ''}` }, rows, arrows);
+    const canvas = h('div', { class: `flow-canvas${path ? ' following' : ''}${mode ? ` ${mode}` : ''}` }, rows, arrows);
     const observer = new ResizeObserver(() => {
       if (!canvas.isConnected) return observer.disconnect();
-      drawArrows(canvas, arrows, boxes, f.edges, lit);
+      drawArrows(canvas, arrows, boxes, edges, lit);
     });
     observer.observe(canvas);
+    const caption = [
+      nodes.some((n) => n.code?.state) && 'Prereview marks each box with what the change does to its code.',
+      mode === 'diff' && 'Dashed boxes and arrows are gone after the change, and green arrows are new.',
+    ]
+      .filter(Boolean)
+      .join(' ');
     return h(
       'figure',
       { class: 'flow', 'aria-label': `Flow of step ${s.number}` },
+      mode ? flowModeButtons(s, mode) : null,
       f.cases ? caseButtons(s, 'flow', f.cases) : null,
       canvas,
-      f.edges.length || path
+      edges.length || path
         ? h(
             'ul',
             { class: 'visually-hidden' },
-            f.edges.map((e) => h('li', {}, `${labels.get(e.from)} to ${labels.get(e.to)}${e.label ? `: ${e.label}` : ''}`)),
+            edges.map((e) => h('li', {}, `${labels.get(e.from)} to ${labels.get(e.to)}${e.label ? `: ${e.label}` : ''}${e.change ? `, ${e.change} by the change` : ''}`)),
             path ? h('li', {}, `${path.label}: ${path.nodes.map((id) => labels.get(id)).join(', then ')}`) : null,
           )
         : null,
-      nodes.some((n) => n.code?.state) ? h('figcaption', { class: 'entry fact' }, icon('prereview', 'mark'), h('span', {}, 'Prereview marks each box with what the change does to its code.')) : null,
+      caption ? h('figcaption', { class: 'entry fact' }, icon('prereview', 'mark'), h('span', {}, caption)) : null,
       f.unreadable ? unreadableRow(`${plural(f.unreadable, 'part')} of this flow can't be read.`) : null,
     );
   }
@@ -1773,7 +1792,8 @@
   let flowArrows = 0;
 
   // Draws a flow's arrows where its boxes are: down to a box in a lower row, sideways to one in the same row, and around
-  // the right side to one it goes back up to or to the box itself. Those the case followed goes along are lit.
+  // the right side to one it goes back up to, to the box itself or past boxes in the way. Those the case followed goes
+  // along are lit, and in the diff, the others the change adds or removes are marked so.
   function drawArrows(canvas, arrows, boxes, edges, lit) {
     const origin = canvas.getBoundingClientRect();
     const rect = (el) => {
@@ -1789,26 +1809,44 @@
       return m;
     };
     const defs = svg('defs', {});
-    defs.append(marker(arrows.dataset.marker, 'flow-head'), marker(`${arrows.dataset.marker}-on`, 'flow-head on'));
+    defs.append(
+      marker(arrows.dataset.marker, 'flow-head'),
+      marker(`${arrows.dataset.marker}-on`, 'flow-head on'),
+      marker(`${arrows.dataset.marker}-added`, 'flow-head added'),
+      marker(`${arrows.dataset.marker}-removed`, 'flow-head removed'),
+    );
     const drawn = [defs];
     for (const e of edges) {
       const [a, b] = [rect(boxes.get(e.from)), rect(boxes.get(e.to))];
       const on = lit.has(`${e.from}\n${e.to}`);
       let p;
+      // A path past boxes in the way, and where its label goes, beside it
+      let d, beside;
       if (e.from === e.to) p = [[a.right, a.y - 6], [a.right + 28, a.y - 20], [a.right + 28, a.y + 20], [a.right, a.y + 6]];
       else if (b.top >= a.bottom - 1) {
         const middle = (a.bottom + b.top) / 2;
-        p = [[a.x, a.bottom], [a.x, middle], [b.x, middle], [b.x, b.top]];
+        // The boxes in the rows between the two, which an arrow with one in its way goes down the right side of
+        const between = [...boxes.values()]
+          .filter((el) => el.checkVisibility({ visibilityProperty: true }))
+          .map(rect)
+          .filter((r) => r.top < b.top && r.bottom > a.bottom);
+        if (between.some((r) => r.left < Math.max(a.x, b.x) && r.right > Math.min(a.x, b.x))) {
+          const side = Math.max(a.right, b.right, ...between.map((r) => r.right)) + 24;
+          const bend = Math.min(24, (b.y - a.y) / 2);
+          d = `M${a.right},${a.y} Q${side},${a.y} ${side},${a.y + bend} V${b.y - bend} Q${side},${b.y} ${b.right},${b.y}`;
+          beside = [side + 6, (a.y + b.y) / 2];
+        } else p = [[a.x, a.bottom], [a.x, middle], [b.x, middle], [b.x, b.top]];
       } else if (b.bottom <= a.top + 1) {
         const side = Math.max(a.right, b.right) + 24;
         p = [[a.right, a.y], [side, a.y], [side, b.y], [b.right, b.y]];
       } else if (b.left >= a.right) p = [[a.right, a.y], [(a.right + b.left) / 2, a.y], [(a.right + b.left) / 2, b.y], [b.left, b.y]];
       else p = [[a.left, a.y], [(a.left + b.right) / 2, a.y], [(a.left + b.right) / 2, b.y], [b.right, b.y]];
-      drawn.push(svg('path', { class: `flow-edge${on ? ' on' : ''}`, d: `M${p[0]} C${p[1]} ${p[2]} ${p[3]}`, 'marker-end': `url(#${arrows.dataset.marker}${on ? '-on' : ''})` }));
+      const look = on ? 'on' : e.change;
+      drawn.push(svg('path', { class: `flow-edge${e.change ? ` ${e.change}` : ''}${on ? ' on' : ''}`, d: d ?? `M${p[0]} C${p[1]} ${p[2]} ${p[3]}`, 'marker-end': `url(#${arrows.dataset.marker}${look ? `-${look}` : ''})` }));
       if (!e.label) continue;
       // The middle of the curve
-      const at = (i) => (p[0][i] + 3 * p[1][i] + 3 * p[2][i] + p[3][i]) / 8;
-      const text = svg('text', { class: `flow-edge-label${on ? ' on' : ''}`, x: at(0), y: at(1) });
+      const at = beside ?? [0, 1].map((i) => (p[0][i] + 3 * p[1][i] + 3 * p[2][i] + p[3][i]) / 8);
+      const text = svg('text', { class: `flow-edge-label${beside ? ' beside' : ''}${on ? ' on' : ''}`, x: at[0], y: at[1] });
       // In full in the list for screen readers
       text.textContent = e.label.length > 48 ? `${e.label.slice(0, 47)}…` : e.label;
       drawn.push(text);
@@ -1886,6 +1924,26 @@
         : null,
       q.unreadable ? unreadableRow(`${plural(q.unreadable, 'part')} of this sequence can't be read.`) : null,
     );
+  }
+
+  // Whether a step's flow shows the code before the change, after it or both
+  function flowModeButtons(s, mode) {
+    const choice = (id, text) =>
+      h(
+        'button',
+        {
+          class: 'case-button',
+          type: 'button',
+          'aria-pressed': mode === id ? 'true' : 'false',
+          'data-key': `flow-mode:${s.id}:${id}`,
+          onclick: () => {
+            flowModes.set(s.id, id);
+            render();
+          },
+        },
+        text,
+      );
+    return h('div', { class: 'picture-cases', role: 'group', 'aria-label': 'Show the code as it was, as it is, or both' }, choice('before', 'Before'), choice('after', 'After'), choice('diff', 'Diff'));
   }
 
   // The cases that go through a step's flow or sequence, to follow one

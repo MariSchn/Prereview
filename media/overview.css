@@ -1687,6 +1687,39 @@ body.vscode-high-contrast .flow-box.current {
   stroke-linejoin: round;
 }
 
+.flow-edge-label.beside {
+  text-anchor: start;
+}
+
+/* A flow as the code was before the change, where what only the code after it has keeps its place, hidden, as it is
+   after, the other way round, or both, where what the change removes is dashed and the arrows it adds green */
+.flow-canvas.before .only-after,
+.flow-canvas.after .only-before {
+  visibility: hidden;
+}
+
+.flow-canvas.diff .flow-box.only-before {
+  border-style: dashed;
+  border-color: var(--deleted);
+}
+
+.flow-edge.removed {
+  stroke: var(--deleted);
+  stroke-dasharray: 5 4;
+}
+
+.flow-edge.added {
+  stroke: var(--added);
+}
+
+.flow-head.removed {
+  fill: var(--deleted);
+}
+
+.flow-head.added {
+  fill: var(--added);
+}
+
 /* The cases that go through a flow or sequence, and the one followed: what it goes through is lit, the rest dimmed */
 .picture-cases {
   display: flex;

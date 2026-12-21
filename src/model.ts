@@ -104,11 +104,13 @@ export interface SequenceMessage {
   event?: boolean;
 }
 
-// A box of a flow, with the code it stands for unless it is something else, such as the user
+// A box of a flow, with the code it stands for unless it is something else, such as the user. A box the change removes
+// stands for code before it.
 export interface FlowNode {
   id: string;
   label: string;
   code?: CodeRef;
+  change?: FlowChange;
 }
 
 // An arrow from one box of a flow to another, by their ids
@@ -116,7 +118,11 @@ export interface FlowEdge {
   from: string;
   to: string;
   label?: string;
+  change?: FlowChange;
 }
+
+// A box or arrow of a flow only the code after the change has, or only the code before it
+export type FlowChange = 'added' | 'removed';
 
 // Cases side by side
 export interface Table {
@@ -269,7 +275,7 @@ export const WALKTHROUGH_INSTRUCTIONS =
   'Every changed line belongs in a step, except in lock files and files .gitattributes marks linguist-generated; put other regenerated files in a mechanical step. ' +
   'Give a step that only renames, moves, reformats or regenerates code "mechanical": true, and "renames": {"<old name>": "<new name>"} for the identifiers it renames. ' +
   'Add "attention" only for what needs a careful look or what you are unsure of. ' +
-  'Where a picture explains a step better than words, add one: "flow": {"nodes": [{"id", "label", "code": "<path>:<start>-<end>"}], "edges": [{"from": "<node id>", "to": "<node id>", "label"}]} to show how calls, data or events move through the code, in about 3 to 12 boxes, leaving out "code" for a box that is not code, such as the user; ' +
+  'Where a picture explains a step better than words, add one: "flow": {"nodes": [{"id", "label", "code": "<path>:<start>-<end>"}], "edges": [{"from": "<node id>", "to": "<node id>", "label"}]} to show how calls, data or events move through the code, in about 3 to 12 boxes, leaving out "code" for a box that is not code, such as the user, and where the change reshapes the flow, giving nodes and edges only the new code has "added": true and those only the old code had "removed": true, with the "code" of a removed node from the - side of the `@@` lines; ' +
   '"sequence": {"participants": [{"id", "label", "code"}], "messages": [{"from": "<participant id>", "to": "<participant id>", "label", "code": "<path>:<line>"}]} to show what happens in which order between a few parts, such as at startup, with "event": true on a message the receiver listens for rather than is called with; ' +
   'or "table": {"columns": [...], "rows": [[...]]} to compare cases side by side, such as what each did before and does after the change, where a cell that is only "<path>:<start>-<end>" links to that code. ' +
   'Where the change makes a case work better, the same or worse, write its row as {"cells": [...], "verdict": "better", "same" or "worse", "test": "<path>:<start>-<end>", "note"}, with the test that pins the case if one does, and a note on why. ' +
@@ -977,8 +983,9 @@ function codeRef(entry: unknown, roots?: string[]): CodeRef | undefined {
   return { file: repoFile, startLine, endLine, note: typeof note === 'string' && note ? note : undefined, ...(held.length ? { values: Object.fromEntries(held) } : {}) };
 }
 
-// A step's flow: boxes and arrows `from` one box `to` another, and the cases that go through it. An arrow in another
-// form or to a box that isn't there is skipped and counted.
+// A step's flow: boxes and arrows `from` one box `to` another, either marked `"added": true` or `"removed": true` when
+// only the code after or before the change has it, and the cases that go through it. An arrow in another form or to a
+// box that isn't there is skipped and counted.
 function readFlow(raw: unknown, roots?: string[]): Flow | 'unreadable' {
   const { nodes, edges, cases } = objectOf(raw) ?? {};
   if (!Array.isArray(nodes) || (edges !== undefined && !Array.isArray(edges))) return 'unreadable';
@@ -993,7 +1000,8 @@ function readFlow(raw: unknown, roots?: string[]): Flow | 'unreadable' {
       continue;
     }
     const label = nameOf(edge.label);
-    flow.edges.push({ from: from!, to: to!, ...(label !== undefined ? { label } : {}) });
+    const change = flowChange(edge);
+    flow.edges.push({ from: from!, to: to!, ...(label !== undefined ? { label } : {}), ...(change ? { change } : {}) });
   }
   const followed = readCases(cases, 'nodes', (value) => flow.nodes.find((n) => n.id === nameOf(value))?.id);
   unreadable += followed.unreadable;
@@ -1048,9 +1056,15 @@ function readBoxes(list: unknown[], roots?: string[]): { boxes: FlowNode[]; unre
     }
     const code = box.code === undefined ? undefined : codeRef(box.code, roots);
     if (box.code !== undefined && !code) unreadable++;
-    boxes.push({ id, label: nameOf(box.label) ?? id, ...(code ? { code } : {}) });
+    const change = flowChange(box);
+    boxes.push({ id, label: nameOf(box.label) ?? id, ...(code ? { code } : {}), ...(change ? { change } : {}) });
   }
   return { boxes, unreadable };
+}
+
+// A box or arrow marked "added": true or "removed": true
+function flowChange(raw: Record<string, unknown>): FlowChange | undefined {
+  return raw.added === true ? 'added' : raw.removed === true ? 'removed' : undefined;
 }
 
 // The cases that go through a flow or sequence: each a `label` and, under `key`, the boxes or messages it goes through

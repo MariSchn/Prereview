@@ -1279,10 +1279,10 @@ export function followedRecord(record: SavedRecord | undefined): StepRecord | un
 // meant before.
 export function stepHash(step: Step): string {
   const { title, untitled, body, attention, mechanical, renames, code, recorded, flow, table, sequence } = step;
-  const boxes = (list: FlowNode[]) => list.map((n) => [n.id, n.label, n.code?.file]);
+  const boxes = (list: FlowNode[]) => list.map((n) => [n.id, n.label, n.code?.file, n.change]);
   const extras = {
     ...(recorded ? { recorded: recorded.file } : {}),
-    ...(flow ? { flow: typeof flow === 'object' ? [boxes(flow.nodes), flow.edges.map((e) => [e.from, e.to, e.label]), flow.cases] : flow } : {}),
+    ...(flow ? { flow: typeof flow === 'object' ? [boxes(flow.nodes), flow.edges.map((e) => [e.from, e.to, e.label, e.change]), flow.cases] : flow } : {}),
     ...(table
       ? { table: typeof table === 'object' ? [table.columns, table.rows.map((r) => [r.cells.map((c) => c.code?.file ?? c.text), r.verdict, r.test?.file, r.note])] : table }
       : {}),

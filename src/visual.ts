@@ -26,6 +26,36 @@ export function codeState(ref: CodeRef, files: ChangedFile[], hunks: Map<string,
   return 'new';
 }
 
+// What the change does to the code before it that a box the change removes points at, as codeState does for code after
+// it: lines it removes all or some of, or leaves as they were
+export function removedState(ref: CodeRef, files: ChangedFile[], hunks: Map<string, Hunk[]> | undefined, present: Set<string>): CodeState {
+  const file = changedFileOf(ref.file, files);
+  if (!file) return present.has(ref.file) ? 'unchanged' : 'not found';
+  if (file.generated) return 'generated';
+  if (file.status === 'D') return 'removed';
+  if (file.status === 'A') return 'not found';
+  const list = hunks?.get(file.path);
+  if (!list || ref.startLine === undefined) return 'changed';
+  const start = ref.startLine;
+  const removed = Array.from({ length: (ref.endLine ?? start) - start + 1 }, (_, i) => lineAfter(start + i, list).removed);
+  return removed.every(Boolean) ? 'removed' : removed.some(Boolean) ? 'changed' : 'unchanged';
+}
+
+// Where a line of a file before the change is after it or, for a line the change removes, the line of its hunk. A hunk
+// header @@ -a,b +c,d @@ with no line added gives the line above the removed ones as c, and each hunk moves the lines
+// after it by what it adds less what it removes.
+export function lineAfter(line: number, hunks: Hunk[]): { line: number; removed: boolean } {
+  let shift = 0;
+  for (const h of hunks) {
+    // The first line it removes or, with none, the one after where it adds
+    const from = (h.added ? h.start : h.start + 1) - shift;
+    if (line < from) break;
+    if (line < from + h.deleted) return { line: Math.max(h.start, 1), removed: true };
+    shift += h.added - h.deleted;
+  }
+  return { line: line + shift, removed: false };
+}
+
 // The rows to draw a flow's boxes in, by id: each box in the row below the lowest box with an arrow into it, leaving
 // out arrows that close a loop, found depth-first in the order the agent wrote the boxes. In each row, boxes come in the
 // order of the boxes their arrows come from.
