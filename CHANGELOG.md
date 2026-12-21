@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.4
+
+- Walkthroughs can explain a step with a flow, a sequence or a table of cases. Prereview marks what the change does to the code each box, message or cell points at, and a flow the change adds to or removes from can be shown as the code was, as it is, or both. Follow one case through a flow or sequence. A table row can judge its case better, the same or worse, name the test that pins it and explain it, and a test run can show the values it held at each stop. Ask the agent about a step, and the step it adds to answer comes back into the tour. The walkthrough maps every change to its step, lists the unchanged code that calls what changed, and, from a check's coverage, which changed lines the tests ran. Decisions the agent leaves to you are listed under **Decide**, and choosing one sends that choice as a comment on the code.
+- The overview is split into **Conversation**, **Files**, **Walkthrough**, **Checks** and **Plan**. **Finish review** and **Send to agent terminal** are in the **⋯** menu. Closing a review tab puts focus back where it was.
+- A workspace with several Git repositories can review each of them. **New Review** asks which one, and each review stays listed under its own checkout.
+
 ## 0.1.3
 
 - A rewritten README, and a changelog that covers every release. The extension is the same as in 0.1.2.
