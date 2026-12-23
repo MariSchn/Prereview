@@ -8,10 +8,11 @@ import {
   ChangedFile,
   Hunk,
   Status,
+  blobIds,
   branches,
   catBlob,
   changedFiles,
-  changedHunks,
+  changedFilesAndPatch,
   checkDefinitions,
   commitOf,
   generatedPaths,
@@ -20,6 +21,7 @@ import {
   gitVersion,
   hasAttrSource,
   hashObjects,
+  hunksIn,
   manifestChanges,
   ignoredPaths,
   mergeBase,
@@ -392,6 +394,24 @@ test('hashObjects gives every file an id, even when some of them git cannot hash
   }
 });
 
+test('files and blobs asked for at once read the same as alone', async () => {
+  const files: Record<string, string> = { 'a.txt': 'a\n', 'with space.txt': 'ü\n\n', 'empty.txt': '', 'like git.txt': `${SHA} blob 3\nabc` };
+  const r = await tempRepo(files);
+  try {
+    // The last two are no files there, and git would read the line break as the end of the name
+    const names = [...Object.keys(files), 'missing.txt', 'a.txt\r'];
+    const read = (name: string) => show(r.root, 'HEAD', name).catch((e) => (e as Error).message);
+    const alone: string[] = [];
+    for (const name of names) alone.push(await read(name));
+    assert.deepStrictEqual(alone.slice(0, 4), Object.values(files));
+    assert.deepStrictEqual(await Promise.all(names.map(read)), alone);
+    const ids = (await blobIds(r.root, 'HEAD', Object.keys(files))).map((id) => id!);
+    assert.deepStrictEqual(await Promise.all(ids.map((id) => catBlob(r.root, id))), Object.values(files));
+  } finally {
+    r.cleanup();
+  }
+});
+
 test('git stops a call that runs past its timeout', async () => {
   // Outside a repository, so the sleep git started, which outlives it on Windows, holds no folder that is removed
   await assert.rejects(git(os.tmpdir(), ['-c', 'alias.wait=!sleep 2', 'wait'], undefined, { timeout: 300 }), /did not finish within 0.3 seconds/);
@@ -514,7 +534,7 @@ const NO_LINES = { start: 0, added: 0, deleted: 0 };
 // The hunks of each file, without the hash of their lines
 const placed = (hunks: Map<string, Hunk[]>) => Object.fromEntries([...hunks].map(([file, list]) => [file, list.map(({ id, ...h }) => h)]));
 
-test('changedHunks gives exact hunks whatever the configuration and environment say', async () => {
+test('hunksIn gives exact hunks whatever the configuration and environment say', async () => {
   const r = await tempRepo({ 'a.txt': 'a\nb\nc\nd\ne\nf\ng\n', '.gitattributes': '*.txt diff=upper\n' });
   const before = process.env.GIT_DIFF_OPTS;
   const external = `${r.root}-external.sh`;
@@ -549,13 +569,13 @@ test('changedHunks gives exact hunks whatever the configuration and environment 
     }
     process.env.GIT_DIFF_OPTS = '--unified=5';
     r.write('a.txt', 'a\nB\nc\nd\nE\nf\ng\n');
-    const files = await changedFiles(r.root, base, { dir: r.root });
-    const hunks = await changedHunks(r.root, base, { dir: r.root }, files);
+    const { files, patch } = await changedFilesAndPatch(r.root, base, { dir: r.root });
+    const hunks = hunksIn(patch, files);
     assert.deepStrictEqual(placed(hunks), { 'a.txt': [hunk(2, 1), hunk(5, 1)], sub: [hunk(1, 1)] });
     // And between commits
     const head = (await git(r.root, ['rev-parse', 'HEAD'])).trim();
-    const committed = await changedFiles(r.root, r.base, { ref: head });
-    assert.deepStrictEqual(placed(await changedHunks(r.root, r.base, { ref: head }, committed)), { sub: [hunk(1, 1, 0)] });
+    const committed = await changedFilesAndPatch(r.root, r.base, { ref: head });
+    assert.deepStrictEqual(placed(hunksIn(committed.patch, committed.files)), { sub: [hunk(1, 1, 0)] });
   } finally {
     fs.rmSync(external, { force: true });
     if (before === undefined) delete process.env.GIT_DIFF_OPTS;
@@ -564,7 +584,7 @@ test('changedHunks gives exact hunks whatever the configuration and environment 
   }
 });
 
-test("changedHunks runs neither the fsmonitor hook nor a clean filter the checkout's attributes pick", async (t) => {
+test("changedFilesAndPatch runs neither the fsmonitor hook nor a clean filter the checkout's attributes pick", async (t) => {
   if (!hasAttrSource(await gitVersion())) return t.skip('git before 2.41');
   const r = await tempRepo({ 'a.txt': 'a\n' });
   const ran = `${r.root}-ran`;
@@ -576,8 +596,8 @@ test("changedHunks runs neither the fsmonitor hook nor a clean filter the checko
     r.write('.gitattributes', '*.txt filter=evil\n');
     r.write('a.txt', 'b\n');
     const safe = [`--attr-source=${r.base}`];
-    const files = await changedFiles(r.root, r.base, { ref: undefined, dir: r.root }, safe);
-    assert.deepStrictEqual(placed(await changedHunks(r.root, r.base, { dir: r.root }, files, new Set(), safe)), { 'a.txt': [hunk(1, 1)], '.gitattributes': [hunk(1, 1, 0)] });
+    const { files, patch } = await changedFilesAndPatch(r.root, r.base, { ref: undefined, dir: r.root }, safe);
+    assert.deepStrictEqual(placed(hunksIn(patch, files)), { 'a.txt': [hunk(1, 1)], '.gitattributes': [hunk(1, 1, 0)] });
     assert.ok(!fs.existsSync(ran));
   } finally {
     fs.rmSync(ran, { force: true });
@@ -586,7 +606,7 @@ test("changedHunks runs neither the fsmonitor hook nor a clean filter the checko
   }
 });
 
-test('changedHunks reads renames, deletions and files without lines, and covers files the patch lacks in full', async () => {
+test('hunksIn reads renames, deletions and files without lines, and covers files the patch lacks in full', async () => {
   const lines = (n: number) => Array.from({ length: n }, (_, i) => `line ${i}\n`).join('');
   const r = await tempRepo({
     ...{ '.gitattributes': 'gen/** linguist-generated\n', 'old.ts': lines(20), 'moved.ts': lines(5), 'gone.ts': 'x\ny\n', 'run.sh': 'echo\n', 'tail.txt': 'a\nb' },
@@ -612,13 +632,13 @@ test('changedHunks reads renames, deletions and files without lines, and covers 
     r.write('untracked.ts', lines(3));
     await git(r.root, ['rm', '-q', '--cached', 'util.ts']);
     r.write('util.ts', 'one\ntwo\nthree\n');
-    const changed = await changedFiles(r.root, r.base, { dir: r.root });
+    const { files: changed, patch } = await changedFilesAndPatch(r.root, r.base, { dir: r.root });
     // A rename into a generated folder stays paired
     const generated = await generatedPaths(r.root, changed.map((f) => f.path));
     assert.deepStrictEqual([...generated], ['gen/moved.ts']);
     const files = changed.map((f) => ({ ...f, generated: generated.has(f.path) }));
     const ghost: ChangedFile = { path: 'ghost.ts', oldPath: 'ghost.ts', status: 'M', added: 2, deleted: 1 };
-    const hunks = await changedHunks(r.root, r.base, { dir: r.root }, [...files, ghost]);
+    const hunks = hunksIn(patch, [...files, ghost]);
     assert.deepStrictEqual(placed(hunks), {
       'new.ts': [hunk(11, 1)],
       'gen/moved.ts': [NO_LINES],
@@ -637,14 +657,14 @@ test('changedHunks reads renames, deletions and files without lines, and covers 
   }
 });
 
-test('changedHunks reads quoted paths, paths with spaces, and symlinks', { skip: process.platform === 'win32' }, async () => {
+test('hunksIn reads quoted paths, paths with spaces, and symlinks', { skip: process.platform === 'win32' }, async () => {
   const r = await tempRepo({ 'q"uote.txt': 'a\n', 'sp ace.txt': 'a\n', 'trail ': 'a\n', 'tab\there.txt': 'a\n', 'ünï.txt': 'a\n', 'b.txt': 'a\n' });
   try {
     for (const file of ['q"uote.txt', 'sp ace.txt', 'trail ', 'tab\there.txt', 'ünï.txt']) r.write(file, 'a\nb\n');
     fs.symlinkSync('b.txt', path.join(r.root, 'link'));
     await git(r.root, ['add', 'link']);
-    const files = await changedFiles(r.root, r.base, { dir: r.root });
-    const hunks = await changedHunks(r.root, r.base, { dir: r.root }, files);
+    const { files, patch } = await changedFilesAndPatch(r.root, r.base, { dir: r.root });
+    const hunks = hunksIn(patch, files);
     const added = hunk(2, 1, 0);
     assert.deepStrictEqual(placed(hunks), {
       'q"uote.txt': [added],
@@ -659,15 +679,18 @@ test('changedHunks reads quoted paths, paths with spaces, and symlinks', { skip:
   }
 });
 
-test('changedHunks keys a hunk by its lines, so one that only moves keeps its key, and marks whitespace-only hunks', async () => {
+test('hunksIn keys a hunk by its lines, so one that only moves keeps its key, and marks whitespace-only hunks', async () => {
   const r = await tempRepo({ 'a.py': 'one\ntwo\nif x:\n    y\n' });
   try {
     r.write('a.py', 'one\nTWO\nif x:\n  y\n');
-    const files = await changedFiles(r.root, r.base, { dir: r.root });
-    const [two, dedent] = (await changedHunks(r.root, r.base, { dir: r.root }, files)).get('a.py')!;
+    const hunksOf = async () => {
+      const { files, patch } = await changedFilesAndPatch(r.root, r.base, { dir: r.root });
+      return hunksIn(patch, files).get('a.py')!;
+    };
+    const [two, dedent] = await hunksOf();
     assert.deepStrictEqual([two.whitespace, dedent.whitespace], [undefined, true]);
     r.write('a.py', 'zero\none\nTWO\nif x:\n  y\n');
-    const moved = (await changedHunks(r.root, r.base, { dir: r.root }, files)).get('a.py')!;
+    const moved = await hunksOf();
     assert.deepStrictEqual(moved.map((h) => [h.start, h.id]), [[1, moved[0].id], [3, two.id], [5, dedent.id]]);
     assert.notStrictEqual(moved[0].id, two.id);
   } finally {
@@ -675,15 +698,15 @@ test('changedHunks keys a hunk by its lines, so one that only moves keeps its ke
   }
 });
 
-test('changedHunks keeps the lines of the files asked for, and marks the hunks of a file whose mode changed', async () => {
+test('hunksIn keeps the lines of the files asked for, and marks the hunks of a file whose mode changed', async () => {
   const r = await tempRepo({ 'a.ts': 'one\ntwo\n', 'b.ts': 'x\n' });
   try {
     r.write('a.ts', 'one\nTWO\n');
     r.write('b.ts', 'y\n');
     await git(r.root, ['update-index', '--chmod=+x', 'b.ts']);
     fs.chmodSync(path.join(r.root, 'b.ts'), 0o755);
-    const files = await changedFiles(r.root, r.base, { dir: r.root });
-    const hunks = await changedHunks(r.root, r.base, { dir: r.root }, files, new Set(['a.ts']));
+    const { files, patch } = await changedFilesAndPatch(r.root, r.base, { dir: r.root });
+    const hunks = hunksIn(patch, files, new Set(['a.ts']));
     assert.deepStrictEqual(hunks.get('a.ts')![0].lines, { removed: ['two'], added: ['TWO'], from: 2 });
     assert.strictEqual(hunks.get('a.ts')![0].mode, undefined);
     assert.strictEqual(hunks.get('b.ts')![0].lines, undefined);

@@ -70,7 +70,10 @@ export class Controller implements vscode.Disposable {
   private notesHidden: boolean;
   // Counts the updates of the tour's notes, so a slow one doesn't replace a later one
   private tourVersion = 0;
-  readonly restored: Promise<void>;
+  // Resolves once the review last open is open again, or can't be
+  readonly reopened: Promise<void>;
+  // Resolves once the repositories are listed as well
+  readonly restored: Promise<unknown>;
   // The context keys as last set, so VS Code is only told what changed
   private readonly contexts = new Map<string, string>();
 
@@ -115,7 +118,7 @@ export class Controller implements vscode.Disposable {
       vscode.window.registerFileDecorationProvider(this.files),
       vscode.window.registerWebviewPanelSerializer(VIEW_TYPE, {
         deserializeWebviewPanel: async (panel) => {
-          await this.restored;
+          await this.reopened;
           this.overview.restore(panel);
         },
       }),
@@ -149,7 +152,10 @@ export class Controller implements vscode.Disposable {
     void this.setContext('prereview.grouping', this.files.grouping);
     this.notesHidden = context.workspaceState.get<boolean>(NOTES_HIDDEN_KEY) ?? false;
     void this.setContext('prereview.notesHidden', this.notesHidden);
-    this.restored = this.restore();
+    // VS Code's Git extension can take seconds to find the repositories, which opening the review doesn't wait for
+    const listed = this.watchRepositories();
+    this.reopened = this.reopen(listed);
+    this.restored = Promise.all([listed, this.reopened]);
   }
 
   dispose(): void {
@@ -181,13 +187,14 @@ export class Controller implements vscode.Disposable {
     return next;
   }
 
-  private async restore(): Promise<void> {
-    await this.watchRepositories();
+  private async reopen(listed: Promise<void>): Promise<void> {
     const saved = this.context.workspaceState.get<ReviewLocation | string>(ACTIVE_KEY);
-    if (!saved || this.disposed) return;
+    if (!saved) return;
     try {
       if (typeof saved === 'string') {
-        // Older versions saved only the file path and used the first workspace folder's checkout.
+        // Older versions saved only the file path and used the first workspace folder's checkout, or the one the review
+        // is listed under.
+        await listed;
         const folder = vscode.workspace.workspaceFolders?.[0];
         const previous = folder && (await repoRoot(folder.uri.fsPath).catch(() => undefined));
         const root = previous && (await reviewRoot(previous, saved));
@@ -920,6 +927,7 @@ export class Controller implements vscode.Disposable {
         await this.checks.finish(filePath);
         if (filePath === this.review?.filePath) this.setReview(undefined);
         await deleteReview(filePath, this.context.workspaceState);
+        await this.restored;
         await this.reviews.refresh();
       }),
       submit('prereview.createThread', (reply) => comments.createThread(reply)),

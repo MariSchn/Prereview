@@ -55,6 +55,11 @@ export function checkApprovalsKey(filePath: string): string {
   return `prereview.checkApprovals:${filePath}`;
 }
 
+// The commands the reviewer pinned in a repository, which every review of it shows and Run checks runs
+export function checkPinsKey(root: string): string {
+  return `prereview.checkPins:${root}`;
+}
+
 // What Prereview keeps of the agent's plan
 export function planKey(filePath: string): string {
   return `prereview.plan:${filePath}`;

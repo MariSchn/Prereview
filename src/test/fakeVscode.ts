@@ -337,6 +337,12 @@ export class Terminal {
 }
 
 // A webview panel, whose page a test can open in jsdom with Page
+interface PanelSerializer {
+  deserializeWebviewPanel(panel: WebviewPanel): Promise<void>;
+}
+// What brings back the panels a window had before it was loaded again, the last registered at the end
+export const serializers: PanelSerializer[] = [];
+
 export class WebviewPanel {
   title = '';
   iconPath?: unknown;
@@ -372,7 +378,10 @@ export const window = {
   createTreeView: () => ({ dispose() {}, reveal: async () => {}, visible: false, selection: [], onDidChangeCheckboxState: never }),
   createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
   registerFileDecorationProvider: () => ({ dispose() {} }),
-  registerWebviewPanelSerializer: () => ({ dispose() {} }),
+  registerWebviewPanelSerializer: (_type: string, serializer: PanelSerializer) => {
+    serializers.push(serializer);
+    return { dispose() {} };
+  },
   onDidChangeActiveTextEditor: never,
   showInformationMessage: async () => undefined,
   showErrorMessage: (message: string) => {

@@ -56,6 +56,10 @@ export class Overview implements vscode.Disposable {
   private posted?: string;
   private rendered = new Map<string, string>();
   private stale = new Map<string, string>();
+  // The page's clicks, handled one after another, how many of them aren't done yet, and the number of the last one done
+  private clicks: Promise<void> = Promise.resolve();
+  private waiting = 0;
+  private clicked = 0;
   // The code outside the change that calls what it changed, by review, with the code it was found on. Language servers
   // can take a while, so Prereview looks it up in the background, for one review at a time.
   private callers = new Map<string, { key: string; found: { callers: Caller[]; more: number } }>();
@@ -142,9 +146,12 @@ ${SCRIPTS.map((name) => `<script nonce="${nonce}" src="${webview.asWebviewUri(vs
 
   async update(): Promise<void> {
     const version = ++this.version;
-    if (!this.panel || !this.review) return;
+    // The page shows its clicks by itself, so it gets one state once they are done, not one for each change they make
+    if (!this.panel || !this.review || this.waiting) return;
     const state = await this.state(this.review);
     if (version !== this.version || !this.panel) return;
+    this.stale = this.rendered;
+    this.rendered = new Map();
     this.panel.title = `Review: ${state.title}`;
     this.panel.iconPath = this.icon(state.counts.awaitingYou > 0);
     const posted = JSON.stringify(state);
@@ -155,6 +162,21 @@ ${SCRIPTS.map((name) => `<script nonce="${nonce}" src="${webview.asWebviewUri(vs
 
   dispose(): void {
     this.panel?.dispose();
+  }
+
+  // Handles a click of the page after the ones before it, so an undo takes back the last of them. The page then gets the
+  // state with its number, also when it failed, to stop showing it as done.
+  private async inTurn(run: () => Promise<void>, click?: number): Promise<void> {
+    this.waiting++;
+    const done = this.clicks.then(run);
+    this.clicks = done.catch(() => undefined);
+    try {
+      await done;
+    } finally {
+      this.waiting--;
+      if (click !== undefined) this.clicked = click;
+      void this.update();
+    }
   }
 
   private async handle(message: PageMessage & { reviewId?: string }): Promise<void> {
@@ -208,9 +230,9 @@ ${SCRIPTS.map((name) => `<script nonce="${nonce}" src="${webview.asWebviewUri(vs
         if (body) await review.reply(message.id, body, message.resolve === true);
         return;
       case 'resolve':
-        return review.setResolved(message.id, message.resolved === true);
+        return this.inTurn(() => review.setResolved(message.id, message.resolved === true), message.click);
       case 'undo':
-        return review.undo();
+        return this.inTurn(() => review.undo());
       case 'comment': {
         if (!body) return;
         const step = message.step === undefined ? undefined : steps(review.data).find((s) => s.id === message.step);
@@ -242,11 +264,11 @@ ${SCRIPTS.map((name) => `<script nonce="${nonce}" src="${webview.asWebviewUri(vs
         return;
       case 'continueWalkthrough':
         return vscode.commands.executeCommand('prereview.continueWalkthrough', { beside: true });
-      case 'stepReviewed': {
-        const step = steps(review.data).find((s) => s.id === message.id);
-        if (step) await review.progress.setStepReviewed(step, message.reviewed === true);
-        return;
-      }
+      case 'stepReviewed':
+        return this.inTurn(async () => {
+          const step = steps(review.data).find((s) => s.id === message.id);
+          if (step) await review.progress.setStepReviewed(step, message.reviewed === true);
+        }, message.click);
       case 'stepSinceReviewed':
         if (typeof message.id === 'string') await vscode.commands.executeCommand('prereview.showSinceReviewed', message.id);
         return;
@@ -295,19 +317,17 @@ ${SCRIPTS.map((name) => `<script nonce="${nonce}" src="${webview.asWebviewUri(vs
         if (file) await vscode.commands.executeCommand('prereview.openSinceViewed', file, { beside: true });
         return;
       }
-      case 'viewed': {
-        const file = review.files.find((f) => f.path === message.path);
-        if (file) await review.setViewed([file], message.viewed === true);
-        return;
-      }
+      case 'viewed':
+        return this.inTurn(async () => {
+          const file = review.files.find((f) => f.path === message.path);
+          if (file) await review.setViewed([file], message.viewed === true);
+        }, message.click);
     }
   }
 
   private async state(review: Review): Promise<State> {
     const counts = countStatuses(review.data.threads);
     const threads: ThreadView[] = [];
-    this.stale = this.rendered;
-    this.rendered = new Map();
     const stepList = steps(review.data);
     for (const t of review.data.threads) {
       const status = threadStatus(t);
@@ -397,6 +417,7 @@ ${SCRIPTS.map((name) => `<script nonce="${nonce}" src="${webview.asWebviewUri(vs
         }).length,
       },
       threads,
+      clicked: this.clicked,
     };
   }
 

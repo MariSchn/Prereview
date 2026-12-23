@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import * as path from 'path';
-import { ChangedFile, Hunk, changedFiles, changedHunks, commitOf, gitDirOptions, hasAttrSource, hashObjects, mergeBase, worktrees } from './git';
+import { ChangedFile, changedFiles, changedFilesAndPatch, commitOf, gitDirOptions, hasAttrSource, hashObjects, mergeBase, worktreeList } from './git';
 import { ReviewData } from './model';
 
 // Stands in for the blob id of a file that is gone
@@ -31,13 +31,12 @@ export interface CodeState extends CodePlace {
 
 // `git` is git's version, as gitVersion gives it
 export async function placeOf(root: string, { base, target }: Pair, git: number[]): Promise<CodePlace> {
-  const targetSha = target ? await commitOf(root, target) : undefined;
-  const found = target ? (await worktrees(root)).get(target) : root;
+  const [targetSha, trees] = target ? await Promise.all([commitOf(root, target), worktreeList(root)]) : [];
+  const found = target ? trees!.filter((w) => w.branch === target).pop()?.dir : root;
   // git may spell the path differently, such as a submodule's with forward slashes on Windows
   const checkedOutHere = !!target && found !== undefined && !path.relative(found, root);
   const dir = checkedOutHere ? undefined : found;
-  const baseSha = await mergeBase(root, base, targetSha ?? 'HEAD');
-  const gitDir = dir ? await gitDirOptions(root, dir) : [];
+  const [baseSha, gitDir] = await Promise.all([mergeBase(root, base, targetSha ?? 'HEAD'), dir ? gitDirOptions(root, dir, trees) : []]);
   return { baseSha, targetSha, dir, checkedOutHere, gitDir, global: [...(hasAttrSource(git) ? [`--attr-source=${baseSha}`] : []), ...gitDir] };
 }
 
@@ -45,8 +44,19 @@ export function filesAt(root: string, at: CodePlace): Promise<ChangedFile[]> {
   return changedFiles(root, at.baseSha, compared(at), at.global);
 }
 
-export function hunksAt(root: string, at: CodePlace, files: ChangedFile[], keep: Set<string>): Promise<Map<string, Hunk[]>> {
-  return changedHunks(root, at.baseSha, compared(at), files, keep, at.global);
+// The changed files with a patch of their lines, or why git can't give one, such as one too large
+export interface Changes {
+  files: ChangedFile[];
+  patch?: string;
+  error?: string;
+}
+
+export async function changesAt(root: string, at: CodePlace): Promise<Changes> {
+  try {
+    return await changedFilesAndPatch(root, at.baseSha, compared(at), at.global);
+  } catch (e) {
+    return { files: await filesAt(root, at), error: (e as Error).message };
+  }
 }
 
 function compared({ targetSha, dir }: CodePlace): { ref?: string; dir?: string } {

@@ -326,6 +326,8 @@ export class Progress {
       const now = stretch(before, after, span, map);
       return { span: now, changed: now.changed };
     };
+    const kept = steps(data).flatMap((step) => [followedRecord(review.handoff.record(step.id)), this.marks[step.id]]);
+    await review.fetch(kept.flatMap((k) => Object.entries(k?.blobs ?? {})));
     for (const step of steps(data)) {
       const record = followedRecord(review.handoff.record(step.id));
       const follows = record?.written === writtenEntries(step);

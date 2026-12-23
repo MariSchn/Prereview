@@ -1,9 +1,10 @@
+import { createHash } from 'crypto';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { CodePlace, DELETED, filesAt, hunksAt, idsAt, placeOf, versionOf } from './code';
+import { Changes, CodePlace, DELETED, changesAt, filesAt, idsAt, placeOf, versionOf } from './code';
 import { orderFiles } from './fileTree';
-import { ChangedFile, Hunk, REPOSITORY, catBlob, commitOf, generatedPaths, git, gitVersion, ignoredPaths, indexFile, revParse, show, worktreeList } from './git';
+import { ChangedFile, Hunk, REPOSITORY, catBlob, commitOf, generatedPaths, git, gitVersion, hunksIn, ignoredPaths, indexFile, revParse, show, worktreeList } from './git';
 import { Handoff } from './handoff';
 import {
   Comment,
@@ -35,7 +36,7 @@ import {
 import { Plan } from './plan';
 import { Progress } from './progress';
 import { listReviews } from './reviewsView';
-import { anchorsKey, clearState, commentedKey, lastReadKey, readKey, seenKey, viewedKey } from './state';
+import { anchorsKey, checkPinsKey, checkRunsKey, clearState, commentedKey, lastReadKey, readKey, seenKey, viewedKey } from './state';
 import { existingFiles, readingRank, steps } from './walkthrough';
 
 export const SCHEME = 'prereview';
@@ -197,7 +198,7 @@ export class Review implements vscode.Disposable {
   private retries = 0;
   private refsChanged = true;
   private refsChecked = 0;
-  private refsWatched?: boolean;
+  private refsWatched?: Promise<boolean>;
   private shown = new Map<string, string>();
   private sourcesVersion = 0;
   private editTimer?: NodeJS.Timeout;
@@ -876,51 +877,54 @@ export class Review implements vscode.Disposable {
     let { at } = this;
     // Branches only move with a write in .git, so edits to the code don't need git to look them up again. Where
     // git keeps its refs outside the folder watched, as in a linked worktree, they are looked up every time.
-    this.refsWatched ??= await this.gitWatched();
+    this.refsWatched ??= this.gitWatched();
     const pair = `${data.base}\n${data.target}`;
-    if (this.refsChanged || !this.refsWatched || pair !== this.pair || Date.now() - this.refsChecked > REFS_TTL) {
+    if (this.refsChanged || pair !== this.pair || Date.now() - this.refsChecked > REFS_TTL || !(await this.refsWatched)) {
       // Cleared first, so a write in .git while git is asked counts for the next refresh
       this.refsChanged = false;
       at = await placeOf(this.root, data, await gitVersion());
       this.pair = pair;
       this.refsChecked = Date.now();
     }
-    const files = (await filesAt(this.root, at)).sort((a, b) => a.path.localeCompare(b.path));
-    const paths = files.map((f) => f.path);
-    if (paths.join('\n') !== this.generatedFor) {
-      this.generated = await generatedPaths(at.dir ?? this.root, paths, at.gitDir).catch(() => new Set<string>());
-      this.generatedFor = paths.join('\n');
-    }
-    for (const f of files) if (this.generated.has(f.path)) f.generated = true;
-    // Ids are needed of all files after a hand-off and with a walkthrough or checks, and otherwise of viewed files, files
-    // with threads to compare, and repositories, which show theirs
-    const viewed = this.viewed();
-    const commented = new Set(Object.values(this.commented).map((c) => c.file));
-    const all = !!this.handoff.at || steps(data).length > 0 || !!data.checks?.length;
-    const blobs = await idsAt(at, all ? files : files.filter((f) => viewed[f.path] || commented.has(f.path) || f.mode === REPOSITORY), false);
-    const version = all ? versionOf(at, files, blobs) : undefined;
+    const changes: Changes = steps(data).length ? await changesAt(this.root, at) : { files: await filesAt(this.root, at) };
     // A review closed meanwhile asks git nothing more
     if (this.disposed) return;
-    const index = at.dir ? await indexFile(at.dir, at.global).then((file) => this.inGitDir(file), () => undefined) : null;
-    loaded.changes = { at, files, blobs, version, index, hunks: await this.loadHunks(data, files, blobs, at) };
+    const files = changes.files.sort((a, b) => a.path.localeCompare(b.path));
+    const paths = files.map((f) => f.path);
+    // Ids are needed of all files after a hand-off and with a walkthrough or checks, also ones only pinned or run, and
+    // otherwise of viewed files, files with threads to compare, and repositories, which show theirs
+    const viewed = this.viewed();
+    const commented = new Set(Object.values(this.commented).map((c) => c.file));
+    const { state } = this;
+    const checks = [data.checks, state.get<string[]>(checkPinsKey(this.root)), Object.keys(state.get<object>(checkRunsKey(this.filePath)) ?? {})];
+    const all = !!this.handoff.at || steps(data).length > 0 || checks.some((list) => list?.length);
+    const [blobs, generated, index] = await Promise.all([
+      idsAt(at, all ? files : files.filter((f) => viewed[f.path] || commented.has(f.path) || f.mode === REPOSITORY), false),
+      paths.join('\n') === this.generatedFor ? this.generated : generatedPaths(at.dir ?? this.root, paths, at.gitDir).catch(() => new Set<string>()),
+      at.dir ? indexFile(at.dir, at.global).then((file) => this.inGitDir(file), () => undefined) : null,
+    ]);
+    this.generated = generated;
+    this.generatedFor = paths.join('\n');
+    for (const f of files) if (generated.has(f.path)) f.generated = true;
+    const version = all ? versionOf(at, files, blobs) : undefined;
+    loaded.changes = { at, files, blobs, version, index, hunks: this.loadHunks(data, changes, blobs, at) };
   }
 
-  // Works out the hunks while the walkthrough has steps, unless no file, mode, version or merge-base changed. A failure
-  // leaves the rest of the review as it is.
-  private async loadHunks(data: ReviewData, files: ChangedFile[], blobs: Map<string, string>, at: CodePlace): Promise<HunksLoaded | undefined> {
+  // Works out the hunks while the walkthrough has steps, unless no file, mode, version, line or merge-base changed.
+  // Without a patch, the rest of the review shows as it is.
+  private loadHunks(data: ReviewData, { files, patch, error }: Changes, blobs: Map<string, string>, at: CodePlace): HunksLoaded | undefined {
+    // A file can change after git's diff and before it gets its id, so the diff counts as well
+    const lines = createHash('sha1').update(patch ?? '').digest('hex');
     const key = steps(data).length
-      ? JSON.stringify([at.baseSha, at.targetSha, at.dir, files.map((f) => [f.path, f.oldPath, f.status, f.mode, blobs.get(f.path) ?? f.blob])])
+      ? JSON.stringify([at.baseSha, at.targetSha, at.dir, lines, files.map((f) => [f.path, f.oldPath, f.status, f.mode, f.added, blobs.get(f.path) ?? f.blob])])
       : undefined;
-    // After an error, git is asked again
+    // After an error, they are worked out again
     if (key === this.hunksFor && !this.coverageError) return undefined;
     if (!key) return {};
-    try {
-      // The lines of every file but generated ones, to find same edits, moved code and what looks mechanical
-      const keep = new Set(files.filter((f) => !f.generated).map((f) => f.path));
-      return { key, hunks: await hunksAt(this.root, at, files, keep) };
-    } catch (e) {
-      return { key, error: (e as Error).message };
-    }
+    if (patch === undefined) return { key, error };
+    // The lines of every file but generated ones, to find same edits, moved code and what looks mechanical
+    const keep = new Set(files.filter((f) => !f.generated).map((f) => f.path));
+    return { key, hunks: hunksIn(patch, files, keep) };
   }
 
   // Steps read from a write to the review file alone get their hunks from a full refresh, which isn't awaited, as this
@@ -1234,15 +1238,32 @@ export class Review implements vscode.Disposable {
   // A version of a file next to the file as saved, whose lines `text` gives. Kept while its saved version is the same, so
   // typing elsewhere doesn't diff it again.
   compared(blob: string, file: string, text = (file: string) => this.savedLines(file)): Promise<Compared> {
-    const current = this.blobs.get(file);
-    const key = JSON.stringify([blob, file, current]);
-    const kept = this.comparisons.get(key);
-    if (kept) return kept;
-    const compared = this.compare(blob, file, text);
-    if (current === undefined) return compared;
-    if (this.comparisons.size >= 200) this.comparisons.clear();
-    this.comparisons.set(key, compared);
+    const key = this.comparison(blob, file);
+    const compared = this.comparisons.get(key) ?? this.compare(blob, file, text);
+    if (this.blobs.has(file)) this.cache(this.comparisons, key, compared);
     return compared;
+  }
+
+  private comparison(blob: string, file: string): string {
+    return JSON.stringify([blob, file, this.blobs.get(file)]);
+  }
+
+  // Reads versions that will be compared with their files as they are now, which git gives faster all at once than one
+  // after another
+  async fetch(versions: [file: string, blob: string][]): Promise<void> {
+    const wanted = versions.filter(([file, blob]) => BLOB.test(blob) && blob !== this.blobs.get(file) && !this.shown.has(blob) && !this.comparisons.has(this.comparison(blob, file)));
+    await Promise.all([...new Set(wanted.map(([, blob]) => blob))].map((blob) => this.blobLines(blob)));
+  }
+
+  // Keeps a value as the last one used, and drops those not used for longest. Each changed file can be compared with how
+  // it was at the hand-off, when its step was marked and when the plan was approved, so there is room for all of these.
+  private cache<T>(kept: Map<string, T>, key: string, value: T): void {
+    kept.delete(key);
+    kept.set(key, value);
+    for (const oldest of kept.keys()) {
+      if (kept.size <= Math.max(200, 3 * this.files.length)) return;
+      kept.delete(oldest);
+    }
   }
 
   private async compare(blob: string, file: string, text: (file: string) => Promise<string[] | undefined>): Promise<Compared> {
@@ -1253,13 +1274,9 @@ export class Review implements vscode.Disposable {
 
   // A blob's lines, which never change, so it is only asked from git once
   private async blobLines(id: string): Promise<string[] | undefined> {
-    let text = this.shown.get(id);
-    if (text === undefined) {
-      text = await catBlob(this.root, id).catch(() => undefined);
-      if (text === undefined) return undefined;
-      if (this.shown.size >= 200) this.shown.clear();
-      this.shown.set(id, text);
-    }
+    const text = this.shown.get(id) ?? (await catBlob(this.root, id).catch(() => undefined));
+    if (text === undefined) return undefined;
+    this.cache(this.shown, id, text);
     return text.split(/\r?\n/);
   }
 
@@ -1298,12 +1315,8 @@ export class Review implements vscode.Disposable {
   // A file at a commit never changes, so it is only asked from git once
   private async show(sha: string, file: string): Promise<string> {
     const key = `${sha}:${file}`;
-    let text = this.shown.get(key);
-    if (text === undefined) {
-      text = await show(this.root, sha, file);
-      if (this.shown.size >= 200) this.shown.clear();
-      this.shown.set(key, text);
-    }
+    const text = this.shown.get(key) ?? (await show(this.root, sha, file));
+    this.cache(this.shown, key, text);
     return text;
   }
 

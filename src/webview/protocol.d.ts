@@ -31,6 +31,8 @@ export interface State {
   // The files changed since you handed off, and the steps flagged for code in them
   handoff: { changed: number; steps: number };
   threads: ThreadView[];
+  // The number of the page's last click that was handled, whether that worked or not
+  clicked: number;
 }
 
 export interface FileView {
@@ -305,24 +307,29 @@ export type TextMessage =
   | { type: 'reply'; id: string; resolve: boolean }
   | { type: 'edit'; id: string; commentId: string };
 
-// From the page. The box is the key of the text box, which keeps its text until the extension says that it is saved.
+// A click whose result the page shows before the extension has handled it
+export type ClickMessage =
+  | { type: 'resolve'; id: string; resolved: boolean }
+  | { type: 'stepReviewed'; id: string; reviewed: boolean }
+  | { type: 'viewed'; path: string; viewed: boolean };
+
+// From the page. The box is the key of the text box, which keeps its text until the extension says that it is saved. A
+// click has a number, higher than those before it.
 export type PageMessage =
   | (TextMessage & { body: string; box: string })
+  | (ClickMessage & { click: number })
   | { type: 'ready' | 'undo' | 'continueWalkthrough' | 'openReviewFile' | 'sendToTerminal' | 'sendToReviewAgentTerminal' | 'reopenPlan' }
   | { type: 'copyPrompt' | 'copyReviewAgentPrompt' | 'copyWalkthroughPrompt' | 'copyPlanPrompt' }
   | { type: 'command'; name: Command }
   | { type: 'open' | 'sinceComment' | 'openStep' | 'stepSinceHandoff' | 'stepSinceReviewed'; id: string }
-  | { type: 'resolve'; id: string; resolved: boolean }
   | { type: 'delete' | 'applySuggestion'; id: string; commentId: string }
   | { type: 'seen'; ids: string[] }
   | { type: 'decide'; id: string; option: string }
-  | { type: 'stepReviewed'; id: string; reviewed: boolean }
   | { type: 'approvePlan'; hash: string }
   // A stop of the tour by its key, opened at the line `at` if given, or the file and line if it isn't one
   | { type: 'openStop'; key?: string; path: string; line?: number; at?: number }
   | { type: 'openPath'; path: string; line?: number }
   | { type: 'openFile' | 'sinceViewed'; path: string }
-  | { type: 'viewed'; path: string; viewed: boolean }
   // Without a key, the reviewer types the command
   | { type: 'pinCheck'; key?: string }
   | { type: 'unpinCheck' | 'runCheck' | 'showCheckOutput'; key: string };

@@ -1565,7 +1565,7 @@ test("a comment, a reply and a viewed tick don't wait for a refresh asking git, 
 
 test('while git works the hunks out again, the views keep the last ones and hear when the new ones arrive', async () => {
   const r = await repo({ 'a.ts': lines(...numbered(30)) });
-  const original = gitModule.changedHunks;
+  const original = gitModule.changedFilesAndPatch;
   try {
     r.write('a.ts', lines('new', ...numbered(30)));
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
@@ -1575,7 +1575,7 @@ test('while git works the hunks out again, the views keep the last ones and hear
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));
     let waiting = false;
-    (gitModule as any).changedHunks = async (...args: Parameters<typeof original>) => ((waiting = true), await gate, original(...args));
+    (gitModule as any).changedFilesAndPatch = async (...args: Parameters<typeof original>) => ((waiting = true), await gate, original(...args));
     const seen: unknown[] = [];
     review.onDidChange(() => seen.push(review.hunks));
     r.write('a.ts', lines('newer', 'new', ...numbered(30)));
@@ -1590,7 +1590,84 @@ test('while git works the hunks out again, the views keep the last ones and hear
     review.dispose();
     await review.idle();
   } finally {
-    (gitModule as any).changedHunks = original;
+    (gitModule as any).changedFilesAndPatch = original;
+    r.cleanup();
+  }
+});
+
+test('an edit made while a refresh asks git is in the hunks after the next one', async () => {
+  const r = await repo({ 'a.ts': lines(...numbered(30)) });
+  const original = gitModule.hashObjects;
+  try {
+    const edit = (line: number) => r.write('a.ts', lines(...numbered(30).map((l, i) => (i === line - 1 ? 'new' : l))));
+    const starts = () => review.hunks?.get('a.ts')?.map((h) => h.start);
+    edit(5);
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'all', title: 'All', code: ['a.ts'] }] }));
+    await until(() => !!review.hunks);
+    // After git's diff, and before the file gets its id
+    (gitModule as any).hashObjects = (...args: Parameters<typeof original>) => (edit(21), original(...args));
+    await review.refresh();
+    (gitModule as any).hashObjects = original;
+    assert.deepStrictEqual(starts(), [5]);
+    await review.refresh();
+    assert.deepStrictEqual(starts(), [21]);
+    review.dispose();
+    await review.idle();
+  } finally {
+    (gitModule as any).hashObjects = original;
+    r.cleanup();
+  }
+});
+
+test("when git can't give the patch, the files still show and the coverage says why", async () => {
+  const r = await repo({ 'a.ts': lines('one') });
+  const original = gitModule.changedFilesAndPatch;
+  try {
+    r.write('a.ts', lines('two'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    (gitModule as any).changedFilesAndPatch = () => Promise.reject(new Error('too large'));
+    agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'all', title: 'All', code: ['a.ts'] }] }));
+    await until(() => !!review.coverageError);
+    assert.deepStrictEqual([review.coverageError, review.changesError, review.files.map((f) => f.path)], ['too large', undefined, ['a.ts']]);
+    (gitModule as any).changedFilesAndPatch = original;
+    await review.refresh();
+    assert.deepStrictEqual([review.coverageError, review.progress.coverage()?.steps[0].claims], [undefined, [1]]);
+    review.dispose();
+    await review.idle();
+  } finally {
+    (gitModule as any).changedFilesAndPatch = original;
+    r.cleanup();
+  }
+});
+
+test('the versions of files at the hand-off are read together, and only once, however many files changed', async () => {
+  const files = Array.from({ length: 210 }, (_, i) => `f${i}.ts`);
+  const r = await repo(Object.fromEntries(files.map((file) => [file, lines(file)])));
+  const original = gitModule.catBlob;
+  try {
+    const change = (text: string) => files.forEach((file) => r.write(file, lines(file, text)));
+    change('one');
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'all', title: 'All', code: files }] }));
+    await until(() => !!review.progress.coverage());
+    await review.handoff.prepare('agent');
+    change('two');
+    let [asked, waiting, together] = [0, 0, 0];
+    (gitModule as any).catBlob = async (...args: Parameters<typeof original>) => {
+      asked++;
+      together = Math.max(together, ++waiting);
+      return original(...args).finally(() => waiting--);
+    };
+    await review.refresh();
+    assert.deepStrictEqual([asked, together, review.progress.stepChange(review.progress.placedSteps()[0])?.kind], [210, 210, 'stale']);
+    await review.addThread({}, 'Hm');
+    await review.refresh();
+    assert.strictEqual(asked, 210);
+    review.dispose();
+    await review.idle();
+  } finally {
+    (gitModule as any).catBlob = original;
     r.cleanup();
   }
 });

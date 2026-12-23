@@ -557,7 +557,7 @@ function approvePlan(): void {
 }
 
 function toggleReviewed(s: StepView): void {
-  post({ type: 'stepReviewed', id: s.id, reviewed: s.state !== 'reviewed' });
+  click({ type: 'stepReviewed', id: s.id, reviewed: s.state !== 'reviewed' });
 }
 
 // The choices the agent leaves to you: an option you choose goes to the agent as a comment on the decision's code

@@ -11,21 +11,30 @@ export class Page {
   readonly window: any;
   // What the page sent to the extension, the last one at the end
   readonly sent: any[] = [];
+  // The states the extension sent, the last one at the end
+  readonly states: any[] = [];
   private saved: unknown;
+  // While the connection is stalled, what the page sent waits here
+  private held?: unknown[];
 
-  constructor(panel: WebviewPanel) {
+  constructor(private readonly panel: WebviewPanel) {
     const dom = new JSDOM(panel.webview.html, { runScripts: 'outside-only', pretendToBeVisual: true });
     this.window = dom.window;
     this.fill();
     this.window.acquireVsCodeApi = () => ({
       postMessage: (message: unknown) => {
         this.sent.push(message);
-        panel.received.fire(structuredClone(message));
+        if (this.held) this.held.push(structuredClone(message));
+        else panel.received.fire(structuredClone(message));
       },
       getState: () => this.saved,
       setState: (state: unknown) => (this.saved = state),
     });
-    panel.posted.event((message) => this.window.dispatchEvent(new this.window.MessageEvent('message', { data: JSON.parse(JSON.stringify(message)) })));
+    panel.posted.event((message) => {
+      const data = JSON.parse(JSON.stringify(message));
+      if (data.type === 'state') this.states.push(data.state);
+      this.window.dispatchEvent(new this.window.MessageEvent('message', { data }));
+    });
     for (const script of this.document.querySelectorAll('script[src]')) {
       const file = script.getAttribute('src');
       new Script(fs.readFileSync(file, 'utf8'), { filename: pathToFileURL(file).href }).runInContext(dom.getInternalVMContext());
@@ -112,6 +121,22 @@ export class Page {
       if (Date.now() > end) throw new Error(`timed out waiting for ${condition}, with the page showing: ${this.find('body').textContent.slice(0, 2000)}`);
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
+  }
+
+  // Waits for the extension to have handled every click, which the page shows before
+  handled(): Promise<void> {
+    return this.until(() => !this.sent.some((message) => message.click > this.states.at(-1).clicked));
+  }
+
+  // Holds back what the page sends, as a stalled remote connection does, until `resume`
+  stall(): void {
+    this.held = [];
+  }
+
+  resume(): void {
+    const held = this.held!;
+    this.held = undefined;
+    for (const message of held) this.panel.received.fire(message);
   }
 
   close(): void {

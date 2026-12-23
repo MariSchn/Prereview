@@ -13,9 +13,11 @@ import { createReview } from '../review';
 import { Page } from './page';
 
 // VS Code renders comments; this stands in for its Markdown, with code blocks, inline code, and HTML as written
-fake.commands.registerCommand('markdown.api.render', (text: string) =>
-  text.startsWith('```') ? `<pre><code>${text.replace(/^```.*\n|```$/g, '')}</code></pre>` : `<p>${text.replace(/`([^`]+)`/g, '<code>$1</code>')}</p>`,
-);
+let rendered = 0;
+fake.commands.registerCommand('markdown.api.render', (text: string) => {
+  rendered++;
+  return text.startsWith('```') ? `<pre><code>${text.replace(/^```.*\n|```$/g, '')}</code></pre>` : `<p>${text.replace(/`([^`]+)`/g, '<code>$1</code>')}</p>`;
+});
 
 // The language features stand in too: each file is one function, and the one in a `main.ts` calls the one in `b.ts`
 const whole = new fake.Range(0, 0, 999, 0);
@@ -59,6 +61,7 @@ async function open(base: Record<string, string>, now: Record<string, string>, d
   return {
     root,
     write,
+    state,
     review,
     controller,
     page,
@@ -112,7 +115,8 @@ test('the overview groups threads by whose turn it is, and what you do there goe
     // The focus goes on to the next thread, and Cmd/Ctrl+Z takes the resolve back
     page.button('Resolve', '.thread[data-id="t1"]').focus();
     page.click('Resolve', '.thread[data-id="t1"]');
-    await page.until(() => page.texts('.group-head .count').join() === '1,1,2');
+    assert.strictEqual(page.texts('.group-head .count').join(), '1,1,2');
+    await page.handled();
     assert.strictEqual(o.onDisk().threads[0].resolved, true);
     assert.strictEqual(page.document.activeElement.dataset.key, 'resolve:t2');
     page.key('z', { ctrlKey: true, metaKey: true });
@@ -197,6 +201,111 @@ test("an agent's text can't put scripts, styles, forms or handlers on the page",
   }
 });
 
+test('over a stalled connection the page shows clicks at once, and the extension then handles them in order', async () => {
+  const comment = (author: string) => ({ id: 'c1', author, body: 'Why?' });
+  const o = await open({ 'a.ts': lines('one'), 'b.ts': lines('one') }, { 'a.ts': lines('two'), 'b.ts': lines('two') }, {
+    threads: [{ id: 't1', comments: [comment('agent')] }, { id: 't2', comments: [comment(REVIEWER)] }],
+    walkthrough: { steps: [{ id: 's1', title: 'One', code: ['a.ts'] }, { id: 's2', title: 'Two', code: ['b.ts'] }] },
+  });
+  try {
+    const { page, review } = o;
+    const shown = () => [page.texts('.group-head .count').join(), ...page.texts('.tab-summary').slice(0, 3)];
+    // The callers come last
+    await page.until(() => !!page.document.querySelector('.found'));
+    assert.deepStrictEqual(shown(), ['1,1', '0 of 2 resolved', '0 of 2 reviewed', '0 of 2 viewed']);
+    page.stall();
+    page.click('Resolve', '.thread[data-id="t1"]');
+    page.click('Resolve', '.thread[data-id="t2"]');
+    page.find('details.group').open = true;
+    page.click('Reopen', '.thread[data-id="t2"]');
+    page.openTab('Files');
+    page.click('Viewed: b.ts');
+    page.openTab('Walkthrough');
+    page.click('Mark reviewed');
+    // Ticking its only file reviews the second step too, which only the extension works out
+    assert.deepStrictEqual(shown(), ['1,1', '1 of 2 resolved', '1 of 2 reviewed', '1 of 2 viewed']);
+    // What the agent does meanwhile doesn't take the clicks back
+    const { threads, ...data } = o.onDisk();
+    fs.writeFileSync(review.filePath, JSON.stringify({ ...data, threads: [...threads, { id: 't3', comments: [comment('agent')] }] }));
+    await review.refresh();
+    await page.until(() => page.states.at(-1).threads.length === 3);
+    assert.deepStrictEqual([shown(), o.onDisk().threads.map((t: any) => !!t.resolved)], [['1,1,1', '1 of 3 resolved', '1 of 2 reviewed', '1 of 2 viewed'], [false, false, false]]);
+
+    const sent = page.states.length;
+    page.resume();
+    await page.handled();
+    assert.deepStrictEqual([shown(), o.onDisk().threads.map((t: any) => !!t.resolved)], [['1,1,1', '1 of 3 resolved', '2 of 2 reviewed', '2 of 2 viewed'], [true, false, false]]);
+    // The page got the result of all five clicks at once
+    assert.strictEqual(page.states.length, sent + 1);
+
+    // An undo right after a click takes back that click, also when they arrive together
+    page.openTab('Conversation');
+    page.stall();
+    page.click('Reopen', '.thread[data-id="t1"]');
+    page.key('z', { ctrlKey: true, metaKey: true });
+    page.key('z', { ctrlKey: true });
+    page.resume();
+    await page.handled();
+    await page.until(() => page.states.at(-1).counts.resolved === 1);
+    assert.deepStrictEqual([shown()[0], o.onDisk().threads[0].resolved], ['1,1,1', true]);
+
+    // A click that can't be saved is taken back
+    fake.warnings.length = 0;
+    const file = fs.readFileSync(review.filePath, 'utf8');
+    fs.writeFileSync(review.filePath, '{');
+    page.click('Resolve', '.thread[data-id="t3"]');
+    assert.strictEqual(shown()[0], '1,2');
+    await page.handled();
+    assert.deepStrictEqual([shown()[0], fake.warnings.length], ['1,1,1', 1]);
+    fs.writeFileSync(review.filePath, file);
+  } finally {
+    await o.close();
+  }
+});
+
+test('text that was rendered is not rendered again, also when updates overlap', async () => {
+  const comments = ['One', 'Two', 'Three'].map((body, i) => ({ id: `c${i}`, author: 'agent', body }));
+  const o = await open({ 'a.ts': lines('one') }, { 'a.ts': lines('two') }, { description: 'Four', threads: [{ id: 't1', comments }] });
+  try {
+    const { overview } = o.controller as any;
+    const before = rendered;
+    for (let i = 0; i < 2; i++) await Promise.all([overview.update(), overview.update(), overview.update()]);
+    assert.strictEqual(rendered, before);
+  } finally {
+    await o.close();
+  }
+});
+
+test('the review that was open and its overview come back while VS Code still looks for repositories', async () => {
+  const o = await open({ 'a.ts': lines('one') }, { 'a.ts': lines('two') }, { checks: [{ name: 'Tests', command: 'npm test', result: 'passed' }] });
+  const { getExtension } = fake.extensions;
+  let found!: () => void;
+  const looking = new Promise<void>((resolve) => (found = resolve));
+  let controller: Controller | undefined;
+  let page: Page | undefined;
+  try {
+    o.controller.dispose();
+    (fake.extensions as any).getExtension = (id: string) => ({ activate: () => looking.then(() => getExtension(id)!.activate()) });
+    controller = new Controller({ workspaceState: o.state, extensionUri: fake.Uri.file(path.join(__dirname, '..', '..')) } as any);
+    const panel = new fake.WebviewPanel();
+    await fake.serializers.at(-1)!.deserializeWebviewPanel(panel);
+    assert.strictEqual(controller.review?.filePath, o.review.filePath);
+    page = new Page(panel);
+    await page.until(() => page!.texts('.file-link').length === 1);
+    const { reviews } = controller as any;
+    assert.deepStrictEqual(reviews.entries, []);
+    found();
+    await controller.restored;
+    assert.deepStrictEqual(reviews.entries.map((e: any) => e.filePath), [o.review.filePath]);
+  } finally {
+    fake.extensions.getExtension = getExtension;
+    page?.close();
+    controller?.dispose();
+    await controller?.review?.idle();
+    await o.close();
+  }
+});
+
 test('a suggestion shows as a diff and is applied from the overview', async () => {
   const o = await open({ 'a.ts': lines('one', 'two') }, { 'a.ts': lines('one', 'too') }, {
     threads: [{ id: 't1', file: 'a.ts', startLine: 2, endLine: 2, snippet: 'too', comments: [{ id: 'c1', author: REVIEWER, body: 'Typo\n```suggestion\ntwo\n```' }] }],
@@ -224,8 +333,9 @@ test('the file list opens and ticks files, and is one Tab stop the arrow keys mo
     assert.strictEqual(page.document.activeElement.dataset.key, 'file:src/b.ts');
     page.key('ArrowLeft');
     page.document.activeElement.click();
-    await page.until(() => page.texts('.tab-summary')[2] === '1 of 3 viewed');
+    assert.strictEqual(page.texts('.tab-summary')[2], '1 of 3 viewed');
     assert.strictEqual(page.document.activeElement.dataset.key, 'viewed:src/b.ts');
+    await page.handled();
     page.key('End');
     page.key('ArrowRight');
     page.document.activeElement.click();
@@ -378,10 +488,14 @@ test('the walkthrough card opens steps, follows cases, shows notes and sends com
     page.key('Home');
     page.key('ArrowDown');
     page.key(' ');
-    await page.until(() => page.texts('.tab-summary')[1] === '1 of 3 reviewed');
-    assert.deepStrictEqual([o.review.progress.stepState(o.review.progress.placedSteps()[1]), page.texts('.tab-summary')[2]], ['reviewed', '1 of 3 viewed']);
+    assert.strictEqual(page.texts('.tab-summary')[1], '1 of 3 reviewed');
+    // The extension adds the files that ticks
+    await page.handled();
+    assert.deepStrictEqual([o.review.progress.stepState(o.review.progress.placedSteps()[1]), page.texts('.tab-summary').slice(1, 3)], ['reviewed', ['1 of 3 reviewed', '1 of 3 viewed']]);
     page.click('Mark not reviewed');
-    await page.until(() => page.texts('.tab-summary')[1] === '0 of 3 reviewed');
+    assert.strictEqual(page.texts('.tab-summary')[1], '0 of 3 reviewed');
+    await page.handled();
+    assert.deepStrictEqual(page.texts('.tab-summary').slice(1, 3), ['0 of 3 reviewed', '0 of 3 viewed']);
 
     page.type(`${step('rename')} .step-comment textarea`, 'Why bar?');
     page.click('Ask', step('rename'));

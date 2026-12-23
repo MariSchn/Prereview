@@ -229,7 +229,7 @@ function buildThread(t: ThreadView): HTMLElement {
             const done = () => (threadOf(t.id)?.status === 'resolved') !== resolved;
             if (resolved) focusNext(`resolve:${t.id}`, true, done);
             else focusAfter(t, done);
-            post({ type: 'resolve', id: t.id, resolved: !resolved });
+            click({ type: 'resolve', id: t.id, resolved: !resolved });
           },
           resolved ? 'reopen' : 'check',
           `resolve:${t.id}`,

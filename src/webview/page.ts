@@ -5,6 +5,7 @@ type State = import('./protocol').State;
 type ExtensionMessage = import('./protocol').ExtensionMessage;
 type PageMessage = import('./protocol').PageMessage;
 type TextMessage = import('./protocol').TextMessage;
+type ClickMessage = import('./protocol').ClickMessage;
 type Tab = 'conversation' | 'walkthrough' | 'files' | 'checks';
 // What a flow shows of the change: the code before it, after it, or both
 type FlowMode = 'before' | 'after' | 'diff';
@@ -15,10 +16,15 @@ const vscode = acquireVsCodeApi();
 const app = document.getElementById('app')!;
 
 const saved = vscode.getState() || { resolvedOpen: false };
-// Set from the first message on, before anything is shown
+// Set from the first message on, before anything is shown: the state the extension sent last, and that state with the
+// clicks it doesn't have yet, which is what the page shows, as an answer takes a while over a slow remote connection
+let posted: State;
 let state: State;
+// The last click's number, which stays higher than those before the page was loaded again
+let lastClick = Date.now();
 // Everything below belongs to the review on show and is reset when another one is opened in the panel
 let reviewId: string | undefined;
+let clicks: (ClickMessage & { click: number })[] = [];
 let activeTab: Tab | undefined;
 const scrollPositions = new Map<Tab, number>();
 let seen = new Set<string>();
@@ -86,8 +92,9 @@ window.addEventListener('message', ({ data: message }: MessageEvent<ExtensionMes
   if (message?.type === 'sent' || message?.type === 'failed') return message.reviewId === reviewId ? settle(message.box, message.type === 'sent') : undefined;
   if (message?.type !== 'state') return;
   if (message.state.reviewId !== reviewId) reset(message.state.reviewId);
-  state = message.state;
-  if (!composing) render();
+  posted = message.state;
+  clicks = clicks.filter((c) => c.click > posted.clicked);
+  showClicks();
 });
 // Outside a text box, Cmd/Ctrl+Z takes back the last resolve or viewed tick. In one, VS Code undoes the typing.
 window.addEventListener('keydown', (event) => {
@@ -107,6 +114,7 @@ setInterval(() => {
 // Another review in the same panel: nothing typed, seen or scrolled carries over
 function reset(id: string): void {
   reviewId = id;
+  clicks = [];
   activeTab = undefined;
   scrollPositions.clear();
   seen = new Set();
@@ -131,6 +139,39 @@ function reset(id: string): void {
 
 function post(message: PageMessage): void {
   vscode.postMessage({ ...message, reviewId });
+}
+
+// Sends a click and shows its result at once. If the extension can't do it, the state it sends next takes it back.
+function click(message: ClickMessage): void {
+  const numbered = { ...message, click: ++lastClick };
+  clicks.push(numbered);
+  post(numbered);
+  showClicks();
+}
+
+function showClicks(): void {
+  state = clicks.reduce(withClick, posted);
+  if (!composing) render();
+}
+
+// The state as the extension will send it after a click, but for what only the extension can work out, such as the
+// files a reviewed step ticks
+function withClick(s: State, c: ClickMessage): State {
+  if (c.type === 'viewed') return { ...s, files: s.files.map((f) => (f.path === c.path ? { ...f, viewed: c.viewed ? 'viewed' : 'unviewed' } : f)) };
+  if (c.type === 'resolve') {
+    const threads = s.threads.map((t): ThreadView => {
+      if (t.id !== c.id) return t;
+      const status = c.resolved ? 'resolved' : t.comments.at(-1)?.mine ? 'awaitingAgent' : 'awaitingYou';
+      return { ...t, status, unread: 0, comments: t.comments.map((x) => ({ ...x, isNew: false })) };
+    });
+    const count = (status: ThreadStatus) => threads.filter((t) => t.status === status).length;
+    return { ...s, threads, counts: { awaitingYou: count('awaitingYou'), awaitingAgent: count('awaitingAgent'), resolved: count('resolved') } };
+  }
+  const { walkthrough: w } = s;
+  if (w.state !== 'steps') return s;
+  const steps = w.steps.map((x): StepView => (x.id === c.id ? { ...x, state: c.reviewed ? 'reviewed' : 'unreviewed', since: false } : x));
+  const reviewed = (list: StepView[]) => list.filter((x) => x.counted && x.state === 'reviewed').length;
+  return { ...s, walkthrough: { ...w, steps, progress: { ...w.progress, reviewed: w.progress.reviewed + reviewed(steps) - reviewed(w.steps) } } };
 }
 
 // Sends what is typed in a text box, which keeps it, locked, until it is saved. Returns whether there was anything to send.

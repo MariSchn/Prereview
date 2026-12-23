@@ -859,6 +859,10 @@ test('pinned commands show in every review of the repository, run only with each
     await t.checks.pin(another);
     assert.deepStrictEqual(await rows(another), [['sh ci.sh', 'pending', 'Not reported by the agent', true]]);
     assert.deepStrictEqual((await t.checks.view(another)).edits, [{ file: 'ci.sh', label: 'ci.sh', detail: undefined }]);
+    // A refresh then works out the version, so the checks don't ask git for it again
+    assert.strictEqual(another.version, undefined);
+    await another.refresh();
+    assert.ok(another.version);
     another.dispose();
     await another.idle();
 

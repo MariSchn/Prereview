@@ -73,7 +73,7 @@ function fileRow(f: FileView): HTMLElement {
         'aria-label': label,
         'aria-pressed': f.viewed === 'viewed' ? 'true' : 'false',
         'data-key': `viewed:${f.path}`,
-        onclick: () => post({ type: 'viewed', path: f.path, viewed: f.viewed !== 'viewed' }),
+        onclick: () => click({ type: 'viewed', path: f.path, viewed: f.viewed !== 'viewed' }),
       },
       icon(iconName),
     ),

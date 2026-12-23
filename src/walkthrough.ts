@@ -600,12 +600,21 @@ export function completedFiles(
   hunks: Map<string, Hunk[]>,
   visited: (file: string, hunk: Hunk) => boolean,
 ): ChangedFile[] {
-  return files.filter((file) => {
-    if (file.generated) return false;
-    const refs = steps.flatMap((step) => step.code.filter((c) => changedFileOf(c.file, files) === file).map((ref) => ({ step, ref })));
-    if (!refs.every((r) => reviewed(r.step))) return false;
-    return (hunks.get(file.path) ?? []).every((h) => refs.some((r) => claims(r.ref, h)) || visited(file.path, h));
-  });
+  // Each entry's file is looked up once and each step asked about once, so a step naming thousands of files stays fast
+  const refs = new Map(files.map((file): [ChangedFile, CodeRef[]] => [file, []]));
+  const waiting = new Set<ChangedFile>();
+  for (const step of steps) {
+    let done: boolean | undefined;
+    for (const ref of step.code) {
+      const file = changedFileOf(ref.file, files);
+      if (!file) continue;
+      refs.get(file)!.push(ref);
+      if (!(done ??= reviewed(step))) waiting.add(file);
+    }
+  }
+  return files.filter(
+    (file) => !file.generated && !waiting.has(file) && (hunks.get(file.path) ?? []).every((h) => refs.get(file)!.some((ref) => claims(ref, h)) || visited(file.path, h)),
+  );
 }
 
 // One stop of the tour: an entry of a step, or a change no step claims
@@ -740,10 +749,10 @@ export interface Hint {
 // no step claims, except where the tour's `current` step shows its notes: a step's id, or null for the changes no step
 // claims. Hints on one line are joined.
 // `shown` holds the places, as hintPlace gives them, where the tour shows a note instead
-export function walkthroughHints(steps: Step[], files: ChangedFile[], hunks: Map<string, Hunk[]> | undefined, shown = new Set<string>()): Hint[] {
+export function walkthroughHints(steps: Step[], files: ChangedFile[], hunks: Map<string, Hunk[]> | undefined, shown = new Set<string>(), covered?: Coverage): Hint[] {
   if (!steps.length) return [];
   const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
-  const plan = tourSteps(steps, files, hunks, { present: new Set(), visited: new Set(), reviewed: () => false, since: () => undefined });
+  const plan = tourSteps(steps, files, hunks, { present: new Set(), visited: new Set(), reviewed: () => false, since: () => undefined, covered });
   const found = new Map<string, { file: string; line: number; texts: Set<string> }>();
   for (const t of plan) {
     for (const stop of t.stops) {

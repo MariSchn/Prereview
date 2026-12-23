@@ -202,7 +202,7 @@ export class CommentsController implements vscode.Disposable {
       }
     }
     this.decorateThreads();
-    this.stepHints = walkthroughHints(review.progress.placedSteps(), review.files, review.hunks, this.noted);
+    this.stepHints = walkthroughHints(review.progress.placedSteps(), review.files, review.hunks, this.noted, review.progress.coverage());
     this.decorateSteps();
   }
 

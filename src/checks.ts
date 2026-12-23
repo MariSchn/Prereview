@@ -7,7 +7,7 @@ import { ChangedFile, checkDefinitions, git as runGit, hasAttrSource, manifestCh
 import { Check, CheckResult, ReviewData, checkKey, codeSpan, isInside, tildify } from './model';
 import { Review } from './review';
 import { ReviewEntry } from './reviewsView';
-import { checkApprovalsKey, checkReportsKey, checkRunsKey } from './state';
+import { checkApprovalsKey, checkPinsKey, checkReportsKey, checkRunsKey } from './state';
 import { CheckRow, CheckTone, ChecksView } from './webview/protocol';
 
 // The stamp of a report that was already there when Prereview started, so it may be about code that changed since
@@ -439,11 +439,6 @@ interface Job {
   stopped?: boolean;
   before?: CodeState;
   run?: Run;
-}
-
-// The commands the reviewer pinned in a repository, which every review of it shows and Run checks runs
-function checkPinsKey(root: string): string {
-  return `prereview.checkPins:${root}`;
 }
 
 // The checks agents report in review files, each stamped with the code version Prereview first saw it on, the open
