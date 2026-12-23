@@ -356,6 +356,7 @@ async function running(checks: object[], base: Record<string, string> = { 'a.ts'
   await checker.read([], review);
   fs.writeFileSync(review.filePath, JSON.stringify({ ...JSON.parse(fs.readFileSync(review.filePath, 'utf8')), checks }));
   review.dispose();
+  await review.idle();
   review = await Review.load(review.filePath, state, r.root);
   await checker.update(review);
   fake.dialogs.length = 0;
@@ -900,6 +901,7 @@ test('a review without a checkout to run in says why, and Run is off', async () 
     assert.strictEqual((await checks.view(elsewhere)).hint, undefined);
     fs.writeFileSync(elsewhere.filePath, JSON.stringify({ ...JSON.parse(fs.readFileSync(elsewhere.filePath, 'utf8')), checks: [{ name: 'Tests', command: 'npm test', result: 'passed' }] }));
     elsewhere.dispose();
+    await elsewhere.idle();
     const loaded = await Review.load(elsewhere.filePath, state, r.root);
     assert.strictEqual((await checks.view(loaded)).hint, 'Check out agent in a worktree to run its checks');
     loaded.dispose();

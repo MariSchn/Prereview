@@ -31,7 +31,8 @@ fake.commands.registerCommand('vscode.provideIncomingCalls', ({ name, uri }: Ret
 // A working-tree review open in a controller, and the overview's page: `base` is committed, `now` is what the files
 // are changed to, and `data` goes into the review file
 async function open(base: Record<string, string>, now: Record<string, string>, data: object = {}) {
-  const root = tempDir();
+  // As VS Code gives it, with a small drive letter on Windows
+  const root = fake.Uri.file(tempDir()).fsPath;
   const write = (files: Record<string, string>) => {
     for (const [file, text] of Object.entries(files)) {
       fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });

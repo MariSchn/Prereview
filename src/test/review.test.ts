@@ -219,6 +219,7 @@ test('a review file that is not valid JSON keeps the review open on what was las
     const reopened = await Review.load(review.filePath, state);
     assert.deepStrictEqual([!!reopened.fileError, reopened.data.threads.map((t) => t.comments[0].body)], [true, ['general']]);
     reopened.dispose();
+    await reopened.idle();
     const [entry] = await listReviews(r.root);
     assert.deepStrictEqual([entry.data.base, entry.data.target, entry.error?.line], ['main', null, 1]);
     fs.writeFileSync(review.filePath, JSON.stringify({ base: 'main', target: null, threads: [] }));
@@ -454,6 +455,7 @@ test('steady file activity delays a refresh only for so long', async (t) => {
     await review.idle();
     assert.strictEqual(runs(), 1);
     review.dispose();
+    await review.idle();
   } finally {
     r.cleanup();
   }
@@ -738,6 +740,7 @@ test('a review opened from a linked worktree notices branches move, though their
     await sleep(800);
     assert.deepStrictEqual(review.files.map((f) => f.path), ['b.ts']);
     review.dispose();
+    await review.idle();
   } finally {
     await git(r.root, ['worktree', 'remove', '--force', linked]).catch(() => undefined);
     removeDir(linked);
@@ -828,6 +831,7 @@ test("a review of a worktree's branch is kept in that worktree, and found from t
     const review = await Review.load(filePath, new fake.Memento(), root);
     assert.deepStrictEqual([review.targetDir, review.files.map((f) => [f.path, f.added])], [worktree, [['a.ts', 1]]]);
     review.dispose();
+    await review.idle();
     // Starting the same review again opens this one, and one kept in the main checkout is found too
     assert.strictEqual(await createReview(root, 'main', 'agent', new fake.Memento()), filePath);
     const older = await createReview(root, 'main', null, new fake.Memento());
@@ -1022,6 +1026,7 @@ test("a submodule's changes are reviewed in the submodule, and its review is lis
     const review = await Review.load(filePath, new fake.Memento(), sub);
     assert.deepStrictEqual(review.files.map((f) => [f.path, f.added]), [['lib.ts', 1]]);
     review.dispose();
+    await review.idle();
     // A branch checked out in the submodule itself is reviewed there, not in its git dir
     await git(sub, ['checkout', '-q', '-b', 'feature']);
     fs.writeFileSync(path.join(sub, 'new.ts'), lines('new'));
@@ -1032,6 +1037,7 @@ test("a submodule's changes are reviewed in the submodule, and its review is lis
     const onBranch = await Review.load(branchReview, new fake.Memento(), sub);
     assert.deepStrictEqual(onBranch.files.map((f) => [f.path, f.added]), [['new.ts', 1]]);
     onBranch.dispose();
+    await onBranch.idle();
     // The repository's own reviews are still its own
     assert.strictEqual(await reviewRoot(root, await createReview(root, 'main', null, new fake.Memento())), root);
   } finally {
@@ -1057,6 +1063,7 @@ test('a review kept in another checkout reads the replies written there', async 
     await sleep(600);
     assert.strictEqual(review.data.threads[0].comments.length, 2);
     review.dispose();
+    await review.idle();
   } finally {
     await git(root, ['worktree', 'remove', '--force', worktree]).catch(() => undefined);
     removeDir(worktree);
@@ -1115,10 +1122,12 @@ test('agent replies are new until their thread is looked at, and replies already
     await review.refresh();
     assert.strictEqual(review.unread(review.data.threads[0]), 1);
     review.dispose();
+    await review.idle();
     // A review opened for the first time doesn't count replies that were already there as new
     const fresh = await Review.load(review.filePath, new fake.Memento(), r.root);
     assert.deepStrictEqual([fresh.unread(fresh.data.threads[0]), fresh.commentTime(fresh.data.threads[0], fresh.data.threads[0].comments[1])], [0, undefined]);
     fresh.dispose();
+    await fresh.idle();
   } finally {
     r.cleanup();
   }
@@ -1247,9 +1256,11 @@ test('asking for a walkthrough adds the empty one and its instructions, notes no
     assert.deepStrictEqual(onDisk(review).walkthrough, { steps: [{ id: 'a', title: 'A' }] });
     assert.throws(() => review.handoff.prompt('walkthrough'), /already has a walkthrough/);
     review.dispose();
+    await review.idle();
     const unsafe = await Review.open(r.root, 'main', 'x$(touch pwned)', new fake.Memento());
     assert.throws(() => unsafe.handoff.prompt('walkthrough'), /branch names/);
     unsafe.dispose();
+    await unsafe.idle();
   } finally {
     r.cleanup();
   }
@@ -1277,6 +1288,7 @@ test('asking for a plan makes the review a draft plan with its instructions, not
     const unsafe = await Review.open(r.root, 'main', 'x$(touch pwned)', new fake.Memento());
     assert.throws(() => unsafe.handoff.prompt('plan'), /branch names/);
     unsafe.dispose();
+    await unsafe.idle();
   } finally {
     r.cleanup();
   }
@@ -1552,6 +1564,7 @@ test("Finish, and a new review at the path of one that ended without it, clear w
     await review.refresh();
     fs.writeFileSync(review.filePath, text);
     review.dispose();
+    await review.idle();
     const kept = state.keys().filter((key) => key.endsWith(review.filePath));
     assert.ok(kept.length >= 8 && [`prereview.steps:${review.filePath}`, `prereview.tour:${review.filePath}`].every((key) => kept.includes(key)));
     await deleteReview(review.filePath, state);
@@ -1946,6 +1959,7 @@ test('an edit inside one step flags only that step in a shared file, across hand
     await review.handoff.prepare('agent');
     assert.deepStrictEqual(changes(review), [undefined, stale]);
     review.dispose();
+    await review.idle();
     const reopened = await Review.open(r.root, 'main', null, state);
     assert.deepStrictEqual(changes(reopened), [undefined, stale]);
     // Rewriting the step clears it, also after the next hand-off
@@ -1959,6 +1973,7 @@ test('an edit inside one step flags only that step in a shared file, across hand
     await until(() => steps(reopened.data).length === 1);
     assert.strictEqual(reopened.handoff.stepTitle('bottom'), 'Bottom');
     reopened.dispose();
+    await reopened.idle();
   } finally {
     r.cleanup();
   }
@@ -2188,6 +2203,7 @@ test('a hand-off record from before entries were followed places them as written
     await until(() => !!review.progress.coverage());
     await review.handoff.prepare('agent');
     review.dispose();
+    await review.idle();
     // A record as main kept it
     const key = `prereview.handoff:${review.filePath}`;
     const handoff = state.get<any>(key);
@@ -2205,6 +2221,7 @@ test('a hand-off record from before entries were followed places them as written
     await reopened.refresh();
     assert.deepStrictEqual(changes(), [10, undefined]);
     reopened.dispose();
+    await reopened.idle();
   } finally {
     r.cleanup();
   }
