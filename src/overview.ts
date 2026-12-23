@@ -40,6 +40,7 @@ const MINI_DIFF = 12;
 
 export const VIEW_TYPE = 'prereview.overview';
 const COMMANDS: Command[] = ['openAllChanges', 'openAllSinceViewed', 'openSinceHandoff', 'finishReview', 'refresh', 'sendWalkthroughPromptToTerminal', 'sendPlanPromptToTerminal', 'openSinceApproved', 'runChecks', 'stopChecks'];
+const AFTER_CLICKS = new Set<PageMessage['type']>(['approvePlan', 'command', 'copyPrompt', 'sendToTerminal', 'copyReviewAgentPrompt', 'sendToReviewAgentTerminal', 'copyWalkthroughPrompt', 'copyPlanPrompt']);
 // The page's scripts, which share one scope. The last one starts the page.
 const SCRIPTS = ['dom', 'header', 'conversation', 'files', 'checks', 'walkthrough', 'pictures', 'page'];
 const CONTEXT = 2;
@@ -184,6 +185,8 @@ ${SCRIPTS.map((name) => `<script nonce="${nonce}" src="${webview.asWebviewUri(vs
     if (!review || typeof message?.type !== 'string') return;
     // Sent from the page while it still showed another review
     if (message.type !== 'ready' && message.reviewId !== review.filePath) return;
+    // These read what the clicks before them change
+    if (AFTER_CLICKS.has(message.type)) await this.clicks;
     const body = 'body' in message && typeof message.body === 'string' ? message.body.trim() : '';
     switch (message.type) {
       case 'ready':
@@ -215,7 +218,7 @@ ${SCRIPTS.map((name) => `<script nonce="${nonce}" src="${webview.asWebviewUri(vs
       case 'reopenPlan':
         return vscode.commands.executeCommand('prereview.reopenPlan');
       case 'applySuggestion':
-        return review.applySuggestion(message.id, message.commentId);
+        return this.inTurn(() => review.applySuggestion(message.id, message.commentId));
       case 'openPath':
         if (typeof message.path !== 'string') return;
         await vscode.commands.executeCommand('prereview.openPath', message.path, typeof message.line === 'number' ? message.line : undefined);
@@ -227,8 +230,9 @@ ${SCRIPTS.map((name) => `<script nonce="${nonce}" src="${webview.asWebviewUri(vs
       case 'sinceComment':
         return vscode.commands.executeCommand('prereview.openSinceComment', message.id, { beside: true });
       case 'reply':
-        if (body) await review.reply(message.id, body, message.resolve === true);
-        return;
+        if (!body) return;
+        // Undo takes back the resolve
+        return message.resolve === true ? this.inTurn(() => review.reply(message.id, body, true)) : review.reply(message.id, body);
       case 'resolve':
         return this.inTurn(() => review.setResolved(message.id, message.resolved === true), message.click);
       case 'undo':

@@ -159,10 +159,10 @@ export class Plan {
   // it, in the thread the plan was asked for in while it is open
   async approve(shown?: string): Promise<void> {
     const { review } = this;
+    const read = shown ?? planHash(steps(review.data));
     await review.catchUp();
     if (review.fileError) throw new Error(`${path.basename(review.filePath)} ${describeFileError(review.fileError)}. Fix it before you approve the plan.`);
     if (!steps(review.data).length) throw new Error('The plan has no steps to approve yet.');
-    const read = shown ?? planHash(steps(review.data));
     const { files } = review;
     const viewed = files.filter((f) => review.viewState(f) === 'viewed').map((f) => f.path);
     const blobs = Object.fromEntries(await review.noteVersions(files));

@@ -9,3 +9,4 @@ tsconfig.json
 .gitignore
 .prereview/**
 SECURITY.md
+.claude/**

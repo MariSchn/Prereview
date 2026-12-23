@@ -187,6 +187,8 @@ export interface Check {
 export type PlanPhase = 'draft' | 'approved';
 
 export interface ReviewData {
+  // Tells this review from an earlier one at the same path; older files have none
+  id?: string;
   title: string;
   description: string;
   base: string;
@@ -722,6 +724,7 @@ export class ReviewDocument {
     this.data = {
       title: typeof raw.title === 'string' ? raw.title : '',
       description: typeof raw.description === 'string' ? raw.description : '',
+      ...(typeof raw.id === 'string' ? { id: raw.id } : {}),
       base: raw.base,
       target: typeof raw.target === 'string' ? raw.target : null,
       ...('plan' in raw ? { plan: raw.plan === 'approved' ? 'approved' : 'draft' } : {}),
@@ -820,13 +823,17 @@ export class ReviewDocument {
   }
 
   // Puts back the comments of the reviewer in `before` that the file lacks, as when an agent writes back a copy it read
-  // before they were there, and returns how many. A file that lacks one and differs in nothing else is left alone, as
-  // that is how another window deletes a comment, and so is the approval of a plan that is a draft again.
+  // before they were there, and returns how many. The ones the file says were deleted stay away, and so does the approval
+  // of a plan that is a draft again. A file that lacks one and differs in nothing else is left alone too, as that is how
+  // a window with Prereview 0.1.4 deletes a comment.
   restore(before: ReviewData): number {
+    // Another window started a new review in its place
+    if (this.data.id !== undefined && this.data.id !== before.id) return 0;
+    const deleted = new Set(Array.isArray(this.raw.deleted) ? this.raw.deleted : []);
     const known = new Set(before.threads.flatMap((t) => t.comments.map((c) => c.id)));
     const now = this.data.threads.flatMap((t) => t.comments);
     // An agent may have given a comment a new id
-    const gone = (c: Comment) => !now.some((n) => n.id === c.id || (n.body === c.body && !known.has(n.id))) && !(c.body === PLAN_APPROVED && this.data.plan !== 'approved');
+    const gone = (c: Comment) => !deleted.has(c.id) && !now.some((n) => n.id === c.id || (n.body === c.body && !known.has(n.id))) && !(c.body === PLAN_APPROVED && this.data.plan !== 'approved');
     const lost = new Set(before.threads.flatMap((t) => t.comments).filter((c) => c.author === REVIEWER && gone(c)));
     // The lines of threads move with the code, whoever writes the file
     const rest = ({ rewrite, threads, ...data }: ReviewData) =>
@@ -861,6 +868,8 @@ export class ReviewDocument {
     const t = this.thread(threadId);
     t.comments.splice(t.comments.indexOf(this.comment(threadId, commentId)), 1);
     this.comments.delete(commentKey(threadId, commentId));
+    // So another window doesn't take it for one an agent dropped
+    this.raw.deleted = [...(Array.isArray(this.raw.deleted) ? this.raw.deleted : []), commentId];
     if (t.comments.length) return;
     this.raw.threads.splice(this.raw.threads.indexOf(t), 1);
     this.threads.delete(threadId);
@@ -1262,7 +1271,7 @@ export function repoPath(file: string, roots: string[] = []): string | undefined
 }
 
 export function serializeReview(data: ReviewData): string {
-  const { title, description, base, target } = data;
+  const { id, title, description, base, target } = data;
   const threads = data.threads.map(({ id, file, side, startLine, endLine, snippet, resolved, comments }) => ({
     id,
     file,
@@ -1273,7 +1282,7 @@ export function serializeReview(data: ReviewData): string {
     resolved,
     comments: comments.map(({ id, author, body, createdAt }) => ({ id, author, body, createdAt })),
   }));
-  return JSON.stringify({ agentInstructions: AGENT_INSTRUCTIONS, title, description, base, target, threads }, null, 2) + '\n';
+  return JSON.stringify({ agentInstructions: AGENT_INSTRUCTIONS, title, description, base, target, threads, id }, null, 2) + '\n';
 }
 
 export function newId(): string {

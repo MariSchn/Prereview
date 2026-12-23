@@ -291,6 +291,15 @@ test('comments an agent drops by writing back an older copy are put back, but no
     await review.refresh();
     assert.deepStrictEqual(bodies(), [[true, ['first', 'answer']], [false, ['second']], [false, ['third']]]);
 
+    // Two at once, with an answer of the agent's
+    await other.deleteComment(first.id, first.comments[0].id);
+    await other.deleteComment(other.data.threads[1].id, other.data.threads[1].comments[0].id);
+    const now = onDisk(review);
+    now.threads.at(-1).comments.push({ author: 'agent', body: 'done' });
+    fs.writeFileSync(review.filePath, JSON.stringify(now));
+    await review.refresh();
+    assert.deepStrictEqual(bodies(), [[true, ['answer']], [false, ['third', 'done']]]);
+
     // Finished there, and started again
     await deleteReview(review.filePath, state);
     await review.refresh();
@@ -326,6 +335,12 @@ test('comments an agent drops while the review is closed are put back when it is
     assert.deepStrictEqual(await opened({ title: 'Titled since', threads }), ['look', 'first']);
     assert.deepStrictEqual(await opened({ title: 'Titled since', threads: [] }), ['first']);
     assert.deepStrictEqual(await opened({ title: 'Another', threads: [] }), []);
+    // One without a title is told apart by its id
+    assert.deepStrictEqual(await opened({ title: '', threads }), ['look']);
+    assert.deepStrictEqual(await opened({ id: 'new', title: '', threads: [] }), []);
+    const mine = [{ id: 'mine', comments: [{ id: 'm', author: REVIEWER, body: 'mine' }] }];
+    assert.deepStrictEqual(await opened({ id: 'new', title: '', threads: mine }), ['mine']);
+    assert.deepStrictEqual(await opened({ id: 'newer', title: '', threads: [] }), []);
   } finally {
     r.cleanup();
   }
@@ -896,6 +911,59 @@ test('a repository that keeps its git dir elsewhere, and a worktree moved by han
   }
 });
 
+test('a second edit to a changed .gitattributes groups the files it now marks', async () => {
+  const r = await repo({ 'a.snap': lines('one') });
+  try {
+    r.write('a.snap', lines('two'));
+    r.write('.gitattributes', lines('# none'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    const generated = () => review.files.filter((f) => f.generated).map((f) => f.path);
+    assert.deepStrictEqual(generated(), []);
+    r.write('.gitattributes', lines('*.snap linguist-generated'));
+    await review.refresh();
+    assert.deepStrictEqual(generated(), ['a.snap']);
+    review.dispose();
+    await review.idle();
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('the changes since a submodule was viewed go from one commit to the other, also in a review of commits', async () => {
+  const lib = await repo({});
+  const r = await repo({ 'a.ts': lines('one') });
+  try {
+    const sub = path.join(r.root, 'lib');
+    const move = async (message: string) => {
+      await git(sub, ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', message]);
+      await git(r.root, ['add', 'lib']);
+      await git(r.root, ['commit', '-qm', message]);
+      return (await git(sub, ['rev-parse', 'HEAD'])).trim();
+    };
+    await git(r.root, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', lib.root, 'lib']);
+    await git(r.root, ['commit', '-qm', 'lib']);
+    await git(r.root, ['checkout', '-q', '-b', 'feature']);
+    for (const checkedOut of [true, false]) {
+      const before = await move('before');
+      if (!checkedOut) await git(r.root, ['checkout', '-q', 'main']);
+      const review = await Review.open(r.root, 'main', 'feature', new fake.Memento());
+      await review.setViewed(review.files, true);
+      if (!checkedOut) await git(r.root, ['checkout', '-q', 'feature']);
+      const after = await move('after');
+      if (!checkedOut) await git(r.root, ['checkout', '-q', 'main']);
+      await review.refresh();
+      const file = review.files.find((f) => f.path === 'lib')!;
+      const texts = await Promise.all(review.sinceViewedUris(file)!.map((uri) => contentProvider.provideTextDocumentContent(uri as any)));
+      assert.deepStrictEqual(texts.map((text) => /at commit (\w+)/.exec(text)?.[1]), [before, after]);
+      review.dispose();
+      await review.idle();
+    }
+  } finally {
+    r.cleanup();
+    lib.cleanup();
+  }
+});
+
 test('a folder that is a git repository of its own is one added file showing its commit, unless it is a worktree', async () => {
   const r = await repo({ 'a.ts': lines('one') });
   const lib = await repo({});
@@ -1304,6 +1372,13 @@ test("an approval is of the plan in the file and happens once, reopening takes i
     await assert.rejects(review.plan.approve(shown), /changed the plan since/);
     assert.deepStrictEqual([onDisk(review).plan, review.plan.approval], ['draft', undefined]);
     fs.writeFileSync(review.filePath, JSON.stringify(before));
+    await review.refresh();
+    // Without what the page showed, it is the plan last read that counts, also when a refresh was due
+    fs.writeFileSync(review.filePath, JSON.stringify({ ...before, walkthrough: { steps: [{ id: 's', title: 'Version 2' }] } }));
+    void review.refresh();
+    await assert.rejects(review.plan.approve(), /changed the plan since/);
+    fs.writeFileSync(review.filePath, JSON.stringify(before));
+    await review.refresh();
     // A double click approves once
     await Promise.all([review.plan.approve(shown), review.plan.approve(shown)]);
     const approvals = () => onDisk(review).threads.flatMap((t: any) => t.comments).filter((c: any) => c.body === PLAN_APPROVED).length;

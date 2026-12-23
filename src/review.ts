@@ -119,7 +119,7 @@ export async function createReview(root: string, base: string, target: string | 
   } catch {
     // What is kept of an earlier review at this path, which ended without Finish, isn't about this one
     clearState(filePath, state);
-    await writeReview(filePath, { title: '', description: '', base, target, threads: [] });
+    await writeReview(filePath, { id: newId(), title: '', description: '', base, target, threads: [] });
   }
   return filePath;
 }
@@ -734,7 +734,8 @@ export class Review implements vscode.Disposable {
   // that left the diff is as it is in the base.
   sinceUris(file: string, id = ''): [vscode.Uri, vscode.Uri] {
     const changed = this.files.find((f) => f.path === file);
-    return [this.gitUri(file, BLOB.test(id) ? { blob: id } : {}), changed ? this.diffUris(changed)[1] : this.baseUri(file)];
+    const version = changed?.mode === REPOSITORY && id ? { commit: id.replace('submodule:', '') } : BLOB.test(id) ? { blob: id } : {};
+    return [this.gitUri(file, version), changed ? this.diffUris(changed)[1] : this.baseUri(file)];
   }
 
   // Every document a review diff can show for a file, as URI strings
@@ -900,7 +901,8 @@ export class Review implements vscode.Disposable {
     const all = !!this.handoff.at || steps(data).length > 0 || checks.some((list) => list?.length);
     const [blobs, generated, index] = await Promise.all([
       idsAt(at, all ? files : files.filter((f) => viewed[f.path] || commented.has(f.path) || f.mode === REPOSITORY), false),
-      paths.join('\n') === this.generatedFor ? this.generated : generatedPaths(at.dir ?? this.root, paths, at.gitDir).catch(() => new Set<string>()),
+      // An edit to a changed .gitattributes can mark other files
+      paths.join('\n') === this.generatedFor && !paths.some((p) => path.posix.basename(p) === '.gitattributes') ? this.generated : generatedPaths(at.dir ?? this.root, paths, at.gitDir).catch(() => new Set<string>()),
       at.dir ? indexFile(at.dir, at.global).then((file) => this.inGitDir(file), () => undefined) : null,
     ]);
     this.generated = generated;

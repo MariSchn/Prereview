@@ -258,6 +258,18 @@ test('over a stalled connection the page shows clicks at once, and the extension
     await page.handled();
     assert.deepStrictEqual([shown()[0], fake.warnings.length], ['1,1,1', 1]);
     fs.writeFileSync(review.filePath, file);
+
+    // An undo also takes back a resolve sent with a reply
+    page.stall();
+    page.click('Resolve', '.thread[data-id="t2"]');
+    page.type('.thread[data-id="t3"] textarea', 'Because');
+    page.click('Reply and resolve', '.thread[data-id="t3"]');
+    page.document.activeElement.blur();
+    page.key('z', { ctrlKey: true, metaKey: true });
+    page.resume();
+    await page.handled();
+    await page.until(() => page.states.at(-1).threads[2].comments.length === 2);
+    assert.deepStrictEqual(o.onDisk().threads.map((t: any) => !!t.resolved), [true, true, false]);
   } finally {
     await o.close();
   }
@@ -539,6 +551,25 @@ test('a plan is approved as it is on the page, and reopened after a question', a
     page.click('Reopen plan');
     await page.until(() => page.texts('.plan-phase').join() === 'Draft');
     assert.strictEqual(o.onDisk().plan, 'draft');
+  } finally {
+    await o.close();
+  }
+});
+
+test('approving a plan right after ticking files counts them all as viewed', async () => {
+  const files = ['a.ts', 'b.ts', 'c.ts'];
+  const all = (text: string) => Object.fromEntries(files.map((file) => [file, lines(text)]));
+  const o = await open(all('one'), all('two'), { plan: 'draft', walkthrough: { steps: [{ id: 'a', title: 'Go on', code: files }] } });
+  try {
+    const { page } = o;
+    page.stall();
+    page.openTab('Files');
+    for (const file of files) page.click(`Viewed: ${file}`);
+    page.openTab('Plan');
+    page.click('Approve plan');
+    page.resume();
+    await page.until(() => !!o.review.plan.approval);
+    assert.deepStrictEqual(o.review.plan.approval!.viewed, files);
   } finally {
     await o.close();
   }
