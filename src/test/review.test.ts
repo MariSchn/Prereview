@@ -1257,7 +1257,8 @@ test('asking for a walkthrough adds the empty one and its instructions, notes no
     assert.throws(() => review.handoff.prompt('walkthrough'), /already has a walkthrough/);
     review.dispose();
     await review.idle();
-    const unsafe = await Review.open(r.root, 'main', 'x$(touch pwned)', new fake.Memento());
+    await git(r.root, ['branch', 'x$(pwned)']);
+    const unsafe = await Review.open(r.root, 'main', 'x$(pwned)', new fake.Memento());
     assert.throws(() => unsafe.handoff.prompt('walkthrough'), /branch names/);
     unsafe.dispose();
     await unsafe.idle();
@@ -1285,7 +1286,8 @@ test('asking for a plan makes the review a draft plan with its instructions, not
     assert.throws(() => review.handoff.prompt('reviewAgent'), /still a draft/);
     review.dispose();
     await review.idle();
-    const unsafe = await Review.open(r.root, 'main', 'x$(touch pwned)', new fake.Memento());
+    await git(r.root, ['branch', 'x$(pwned)']);
+    const unsafe = await Review.open(r.root, 'main', 'x$(pwned)', new fake.Memento());
     assert.throws(() => unsafe.handoff.prompt('plan'), /branch names/);
     unsafe.dispose();
     await unsafe.idle();
