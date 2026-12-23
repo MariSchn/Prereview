@@ -1,12 +1,14 @@
-import { createHash } from 'crypto';
 import * as fs from 'fs/promises';
 import { existsSync } from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { ChangedFile, changedFiles, checkDefinitions, git as runGit, gitDirOptions, hasAttrSource, hashObjects, manifestChanges, mergeBase, revParse, show, worktrees } from './git';
-import { Check, CheckResult, ReviewData, checkKey, codeSpan, tildify } from './model';
-import { Review, checkApprovalsKey, checkReportsKey, checkRunsKey } from './review';
+import { CodeState, DELETED, Pair, codeState } from './code';
+import { ChangedFile, checkDefinitions, git as runGit, hasAttrSource, manifestChanges, revParse, show } from './git';
+import { Check, CheckResult, ReviewData, checkKey, codeSpan, isInside, tildify } from './model';
+import { Review } from './review';
 import { ReviewEntry } from './reviewsView';
+import { checkApprovalsKey, checkReportsKey, checkRunsKey } from './state';
+import { CheckRow, CheckTone, ChecksView } from './webview/protocol';
 
 // The stamp of a report that was already there when Prereview started, so it may be about code that changed since
 const BEFORE_START = 'before start';
@@ -19,75 +21,6 @@ const MAX_TEXT = 200;
 const DIALOG_BUDGET = 1200;
 const DIALOG_COMMANDS = 10;
 const DIALOG_CONFIG_FILES = 10;
-const DELETED = 'deleted';
-
-type Pair = Pick<ReviewData, 'base' | 'target'>;
-
-// The code a review's checks run on: the merge-base, and the path, mode and content of every changed file on disk,
-// with the base paths that are gone, as one version, and the checkout it is in, if any
-export interface CodeState {
-  version: string;
-  merged: string;
-  dir?: string;
-  files: ChangedFile[];
-  // The blob id of each changed file, or 'deleted'
-  ids: Map<string, string>;
-}
-
-// Taken without a `Review`, so reports in any review can be stamped. In a checkout, git reads attributes from the base
-// and its git dir from the repository's record, so whoever writes to the checkout can't make these calls run a program.
-export async function codeState(root: string, data: Pair, git: number[]): Promise<CodeState> {
-  const { base, target } = data;
-  const sha = target ? await revParse(root, target) : undefined;
-  const found = target ? (await worktrees(root)).get(target) : root;
-  // A branch checked out in the repository's own checkout is reviewed as its commits, as a `Review` does
-  const dir = target && found !== undefined && !path.relative(found, root) ? undefined : found;
-  const merged = await mergeBase(root, base, sha ?? 'HEAD');
-  const global = [...(hasAttrSource(git) ? [`--attr-source=${merged}`] : []), ...(dir ? await gitDirOptions(root, dir) : [])];
-  const files = await changedFiles(root, merged, { ref: dir ? undefined : sha, dir }, global);
-  const present = files.filter((f) => f.status !== 'D');
-  const hashed = dir ? await hashObjects(dir, present.map((f) => f.path), false, global) : present.map((f) => f.blob);
-  const ids = new Map(files.map((f): [string, string] => [f.path, DELETED]));
-  present.forEach((f, i) => ids.set(f.path, hashed[i] ?? ''));
-  // Not git's rename pairing, which changes when a file is staged
-  const gone = files.flatMap((f) => (f.status === 'D' ? [f.path] : f.status === 'R' ? [f.oldPath] : []));
-  const entries = present.map((f) => [f.path, f.mode ?? '', ids.get(f.path)!]).sort((a, b) => a[0].localeCompare(b[0]));
-  const version = createHash('sha1').update(JSON.stringify([merged, entries, gone.sort()])).digest('hex');
-  return { version, merged, dir, files, ids };
-}
-
-export async function codeVersion(root: string, data: Pair, git: number[]): Promise<string> {
-  return (await codeState(root, data, git)).version;
-}
-
-export type CheckTone = 'failing' | 'passed' | 'reported' | 'notRun' | 'outdated' | 'pending';
-
-export interface CheckRow {
-  key: string;
-  name: string;
-  command?: string;
-  // What the header counts the row as
-  tone: CheckTone;
-  status: string;
-  note?: string;
-  // How the row looks when that isn't its tone: a run going on or waiting, or one without a result
-  look?: 'running' | 'neutral';
-  // Run's label, on a row whose command can be run
-  run?: 'Run' | 'Run again';
-  // Why Prereview won't run the command
-  refusal?: string;
-  // Whether the reviewer pinned the command in the repository
-  pinned?: boolean;
-  // When the run going on started, in ms since the epoch
-  started?: number;
-  // Whether Stop stops it
-  stop?: boolean;
-  output?: boolean;
-  // The comment to send the agent about a run that failed
-  draft?: string;
-  // Files that changed during the run
-  changed?: { file: string; label: string }[];
-}
 
 // A reported check as the Checks card shows it, given the version of the code it was first seen on and the version now.
 // Only a run of Prereview's own counts as passed, so a reported pass counts as reported.
@@ -513,11 +446,6 @@ function checkPinsKey(root: string): string {
   return `prereview.checkPins:${root}`;
 }
 
-function isInside(file: string, dir: string): boolean {
-  const rel = path.relative(dir, file);
-  return !rel.startsWith('..') && !path.isAbsolute(rel);
-}
-
 // The checks agents report in review files, each stamped with the code version Prereview first saw it on, the open
 // review's version now, which tells which reports are about the code on screen, and the reviewer's runs of them, as
 // VS Code tasks queued one at a time per checkout. Runs outlive a switch to another review.
@@ -582,25 +510,26 @@ export class Checks implements vscode.Disposable {
         let stamp: string | undefined = BEFORE_START;
         if (!first) {
           if (entry.filePath === open?.filePath || !hasAttrSource(git)) continue;
-          stamp = await codeVersion(entry.root, entry.data, git).catch(() => undefined);
+          stamp = (await codeState(entry.root, entry.data, git).catch(() => undefined))?.version;
         }
         if (stamp) changed = (await this.stamp(entry.filePath, unstamped, stamp)) || changed;
       }
       // The file just read can be newer than the open review's own copy
-      if (open) changed = (await this.take(open, entries.find((e) => e.filePath === open.filePath)?.data.checks)) || changed;
+      const known = this.current?.filePath === open?.filePath ? this.current?.version : undefined;
+      if (open) changed = (await this.take(open, known, entries.find((e) => e.filePath === open.filePath)?.data.checks)) || changed;
       if (changed) this.changed.fire();
     });
   }
 
-  // Takes the open review's version again, after a refresh or when another review is opened
+  // Takes the open review's version from its last refresh, or when another review is opened
   update(review: Review | undefined): Promise<void> {
     if (review) this.pairs.set(review.filePath, review.data);
     return this.enqueue(async () => {
-      if (await this.take(review)) this.changed.fire();
+      if (await this.take(review, review?.version)) this.changed.fire();
     });
   }
 
-  async view(review: Review) {
+  async view(review: Review): Promise<ChecksView> {
     const current = this.current?.filePath === review.filePath ? this.current : undefined;
     const hint = this.hint(review);
     const pins = this.pins(review.root);
@@ -634,7 +563,7 @@ export class Checks implements vscode.Disposable {
     let version = this.current?.filePath === filePath ? this.current.version : undefined;
     const git = await this.git;
     if (this.current?.filePath !== filePath && root && (checks.length || this.unreported(filePath, root, checks).length) && hasAttrSource(git)) {
-      version = await codeVersion(root, data, git).catch(() => undefined);
+      version = (await codeState(root, data, git).catch(() => undefined))?.version;
     }
     const rows = this.rows(filePath, root, checks, version).map((r) => r.row);
     return { summary: checksSummary(rows.map((r) => r.tone), data.unreadableChecks ?? 0), rows };
@@ -854,7 +783,7 @@ export class Checks implements vscode.Disposable {
     const settings = await settingsPath(root, dir);
     const edits = await definitionEdits(state.files, all, settings, async (file, side) => {
       try {
-        return side === 'base' ? await show(root, state.merged, file.oldPath) : await fs.readFile(path.join(dir, file.path), 'utf8');
+        return side === 'base' ? await show(root, state.baseSha, file.oldPath) : await fs.readFile(path.join(dir, file.path), 'utf8');
       } catch {
         return undefined;
       }
@@ -1059,9 +988,10 @@ export class Checks implements vscode.Disposable {
     return definitionEdits(review.files, commands, await settingsPath(review.root, review.targetDir), (file, side) => review.text(file.path, side === 'base' ? 'base' : undefined));
   }
 
-  // Takes the open review's version and stamps its new reports with it, unless they may be from before Prereview
-  // started, which the first read decides. Returns whether anything the card shows changed.
-  private async take(review: Review | undefined, checks = review?.data.checks ?? []): Promise<boolean> {
+  // Takes the open review's version, `known` if it is, and stamps its new reports, which can be about code changed since
+  // then, with the one on disk now, unless they may be from before Prereview started, which the first read decides.
+  // Returns whether anything the card shows changed.
+  private async take(review: Review | undefined, known: string | undefined, checks = review?.data.checks ?? []): Promise<boolean> {
     const before = JSON.stringify(this.current);
     this.taken = review?.filePath;
     let stamped = false;
@@ -1069,10 +999,11 @@ export class Checks implements vscode.Disposable {
     // A check reported as not run needs a version once you run it
     if (!review || (!checks.some((c) => c.result !== 'not run' || c.command !== undefined) && !this.unreported(review.filePath, review.root, checks).length)) this.current = undefined;
     else {
+      const unstamped = this.started ? this.unstamped(review.filePath, checks) : [];
       try {
-        const version = await codeVersion(review.root, review.data, await this.git);
+        const version = (!unstamped.length && known) || (await codeState(review.root, review.data, await this.git)).version;
         this.current = { filePath: review.filePath, version };
-        if (this.started) stamped = await this.stamp(review.filePath, this.unstamped(review.filePath, checks), version);
+        stamped = await this.stamp(review.filePath, unstamped, version);
       } catch (e) {
         this.current = { filePath: review.filePath, error: (e as Error).message };
       }

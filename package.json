@@ -1116,8 +1116,9 @@
   },
   "scripts": {
     "vscode:prepublish": "npm run compile",
-    "compile": "tsc -p .",
+    "compile": "tsc -p . && tsc -p src/webview",
     "watch": "tsc -watch -p .",
+    "watch:webview": "tsc -watch -p src/webview",
     "test": "npm run compile && node --test \"out/test/**/*.test.js\"",
     "package": "vsce package",
     "test:integration": "npm run compile && node out/test/integration/runTests.js"
@@ -1127,6 +1128,7 @@
     "@types/vscode": "~1.99.0",
     "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^4.1.1",
+    "jsdom": "^31.3.0",
     "ovsx": "^1.4.0",
     "typescript": "^7.0.2"
   }

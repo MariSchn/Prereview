@@ -70,8 +70,9 @@ async function runCheck(
   }
 }
 
+// The latest one, as Windows soon gives the process id of one that ended to another
 async function terminalOf(pid: number): Promise<vscode.Terminal | undefined> {
-  for (const terminal of vscode.window.terminals) if ((await terminal.processId) === pid) return terminal;
+  for (const terminal of [...vscode.window.terminals].reverse()) if ((await terminal.processId) === pid) return terminal;
   return undefined;
 }
 
@@ -318,6 +319,9 @@ const tests: [string, () => Promise<void>][] = [
         assert.deepStrictEqual([(await runCheck(saved)).exitCode, doc.isDirty], [1, true]);
       } finally {
         await config.update('saveBeforeRun', undefined, vscode.ConfigurationTarget.Global);
+        // Left unsaved, a later run would save it, which changes the code
+        await vscode.window.showTextDocument(doc);
+        await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
       }
     },
   ],
@@ -363,7 +367,7 @@ const tests: [string, () => Promise<void>][] = [
       const walkthrough = { steps: [{ id: 'tour', title: 'Tour', body: 'Line six.', code: ['tour.ts:6', 'added.ts'] }] };
       fs.writeFileSync(review.filePath, JSON.stringify({ ...data, walkthrough }));
       await review.refresh();
-      await until(() => !!review.coverage()?.steps.length);
+      await until(() => !!review.progress.coverage()?.steps.length);
       const editor = (file: string) => (vscode.window.activeTextEditor?.document.uri.fsPath === path.join(root(), file) ? vscode.window.activeTextEditor : undefined);
       const boxes = () => vscode.window.visibleTextEditors.filter((e) => e.document.uri.scheme === 'comment').length;
       // Whether the + on a line, as Add Comment does it, opens a comment box

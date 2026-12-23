@@ -2,6 +2,7 @@ import { createHash } from 'crypto';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
+import { isDeepStrictEqual } from 'util';
 
 export const REVIEWER = 'reviewer';
 
@@ -211,113 +212,125 @@ export const STATUS_LABELS: Record<ThreadStatus, string> = {
   resolved: 'Resolved',
 };
 
-const ABOUT =
-  'This file is a local code review left with Prereview, the local equivalent of a GitHub pull request. ' +
-  '`base` is the branch the changes are compared against; `target` is the branch under review, or null for the uncommitted working tree. ' +
-  'If `title` or `description` is empty, fill it in like a pull request: a short title and a markdown description of what changed and why. ';
-const THREADS =
+// The instructions are lists of lines, as some agents' tools cut lines of a file off at 2,000 characters
+const ABOUT = [
+  'This file is a local code review left with Prereview, the local equivalent of a GitHub pull request.',
+  '`base` is the branch the changes are compared against; `target` is the branch under review, or null for the uncommitted working tree.',
+  'If `title` or `description` is empty, fill it in like a pull request: a short title and a markdown description of what changed and why.',
+];
+const THREADS = [
   'Each entry in `threads` is a conversation. A thread with `file` (relative to the repository root, with forward slashes) and `startLine`/`endLine` (1-based) is about those lines and `snippet` is the code it was left on; ' +
-  'without lines it is about the whole file, and without `file` it is about the change as a whole. `"side": "base"` means the lines are in the old version of the file. ';
-const REPLY =
+    'without lines it is about the whole file, and without `file` it is about the change as a whole.',
+  '`"side": "base"` means the lines are in the old version of the file.',
+];
+const REPLY = [
   'For every thread with `resolved: false` whose last comment is the reviewer\'s, address the feedback in the code (or decide not to), then append a reply to its `comments`: ' +
-  '{"author": "agent", "body": "<what you changed, or why not>"}. If something is unclear, ask in a reply instead. ';
-const RULES =
+    '{"author": "agent", "body": "<what you changed, or why not>"}.',
+  'If something is unclear, ask in a reply instead.',
+];
+const RULES = [
   'You may also open a thread to point the reviewer to something or ask a question by appending ' +
-  '{"id": "<unique id>", "file": "<path>", "startLine": <n>, "endLine": <n>, "resolved": false, "comments": [{"author": "agent", "body": "..."}]} to `threads` ' +
-  '(leave out the lines for a whole-file comment, or `file` for a general one). ' +
-  'Prereview gives every comment an `id`; you can leave it out of the comments you add. ' +
-  'A reviewer comment that starts with `nit:` is optional, one that starts with `question:` asks for an answer rather than a change, and one that starts with `blocking:` must be addressed. ' +
-  'A ```suggestion block in a reviewer comment is the exact replacement for the thread\'s lines: apply it as written, or say in your reply why not. ' +
-  'Do not resolve threads or edit or delete existing comments; the reviewer does that. ' +
-  'Make your changes where `target` is checked out, or commit them to it. ';
-const REVIEW_AGENT =
-  'If you were asked to review the changes instead, review what `target` (or the working tree, if it is null) changes since it branched off `base`, uncommitted changes included. ' +
-  'For each problem no thread mentions yet, open a thread as above with `"author": "review agent"`, starting a comment with `nit:`, `question:` or `blocking:` to say how much it matters, ';
-const END =
-  'The reviewer replies to the review agent\'s comments they want addressed; leave a thread whose last comment is the review agent\'s alone. ' +
+    '{"id": "<unique id>", "file": "<path>", "startLine": <n>, "endLine": <n>, "resolved": false, "comments": [{"author": "agent", "body": "..."}]} to `threads` ' +
+    '(leave out the lines for a whole-file comment, or `file` for a general one).',
+  'Prereview gives every comment an `id`; you can leave it out of the comments you add.',
+  'A reviewer comment that starts with `nit:` is optional, one that starts with `question:` asks for an answer rather than a change, and one that starts with `blocking:` must be addressed.',
+  'A ```suggestion block in a reviewer comment is the exact replacement for the thread\'s lines: apply it as written, or say in your reply why not.',
+  'Do not resolve threads or edit or delete existing comments; the reviewer does that.',
+  'Make your changes where `target` is checked out, or commit them to it.',
+];
+const REVIEW_AGENT = [
+  'If you were asked to review the changes instead, review what `target` (or the working tree, if it is null) changes since it branched off `base`, uncommitted changes included.',
+  'For each problem no thread mentions yet, open a thread as above with `"author": "review agent"`, starting a comment with `nit:`, `question:` or `blocking:` to say how much it matters.',
+];
+const END = [
+  'The reviewer replies to the review agent\'s comments they want addressed; leave a thread whose last comment is the review agent\'s alone.',
   'Read this file again right before you edit it, since the reviewer may have added comments in the meantime, and keep it valid JSON; ' +
-  'the reviewer\'s editor picks up changes automatically.';
+    'the reviewer\'s editor picks up changes automatically.',
+];
 
 // How to report the checks the agent ran and what it tried by hand, for every file
-export const CHECKS_INSTRUCTIONS =
+export const CHECKS_INSTRUCTIONS = [
   'Before you reply, if `checks` is empty or you changed the code, set `checks` to how you verified the change, replacing earlier entries: ' +
-  '[{"name": "<short name>", "command": "<the exact command, run from the repository root>", "result": "passed" | "failed" | "not run", "note": "<one line>", "ranAt": "<the current time, ISO 8601>"}]. ' +
-  'Give each command on one line as CI runs it (bash on macOS and Linux, cmd on Windows), with cd <folder> && for a subfolder and without pipes, ;, ||, a single &, redirection or ${...}, so its exit code is the result. ' +
-  'Unless the reviewer asked you not to, run in full each check that CI runs and that works on this machine, such as tests, type checks and linters (the CI configuration, contributing docs and package scripts list them), with commands that finish on their own. ' +
-  'Where a test command can also write line coverage as lcov with what is already installed (such as node --test with --experimental-test-coverage and the lcov reporter, jest with --coverage, vitest with --coverage --coverage.reporter=lcov or pytest with --cov --cov-report=lcov), add that to it, keeping its usual output and writing to a file git ignores, and give its check "coverage": "<that file, from the repository root>". ' +
-  'Run them where `target` is checked out (the working tree if it is null); if it is checked out nowhere, do not check it out, and report each check as "not run". ' +
-  'Do not run checks that deploy, publish or use credentials, remote services or shared data; add them as "not run". ' +
-  'Add each check you could not run as "not run", with what it needs (credentials, a service, another platform) in `note`. ' +
-  'Without `command`, add what you verified by hand and what still needs trying by hand, such as using the feature in a browser. ' +
-  'In `note`, say what failed, and whether it also fails without your change if you know; do not stash or switch branches to find out. ' +
-  'Never skip, exclude or weaken a test or check to make it pass; if you think one is wrong, say so in a thread. ' +
-  'The reviewer may run these commands to confirm your results.';
+    '[{"name": "<short name>", "command": "<the exact command, run from the repository root>", "result": "passed" | "failed" | "not run", "note": "<one line>", "ranAt": "<the current time, ISO 8601>"}].',
+  'Give each command on one line as CI runs it (bash on macOS and Linux, cmd on Windows), with cd <folder> && for a subfolder and without pipes, ;, ||, a single &, redirection or ${...}, so its exit code is the result.',
+  'Unless the reviewer asked you not to, run in full each check that CI runs and that works on this machine, such as tests, type checks and linters (the CI configuration, contributing docs and package scripts list them), with commands that finish on their own.',
+  'Where a test command can also write line coverage as lcov with what is already installed (such as node --test with --experimental-test-coverage and the lcov reporter, jest with --coverage, vitest with --coverage --coverage.reporter=lcov or pytest with --cov --cov-report=lcov), add that to it, keeping its usual output and writing to a file git ignores, and give its check "coverage": "<that file, from the repository root>".',
+  'Run them where `target` is checked out (the working tree if it is null); if it is checked out nowhere, do not check it out, and report each check as "not run".',
+  'Do not run checks that deploy, publish or use credentials, remote services or shared data; add them as "not run".',
+  'Add each check you could not run as "not run", with what it needs (credentials, a service, another platform) in `note`.',
+  'Without `command`, add what you verified by hand and what still needs trying by hand, such as using the feature in a browser.',
+  'In `note`, say what failed, and whether it also fails without your change if you know; do not stash or switch branches to find out.',
+  'Never skip, exclude or weaken a test or check to make it pass; if you think one is wrong, say so in a thread.',
+  'The reviewer may run these commands to confirm your results.',
+];
 
-export const AGENT_INSTRUCTIONS =
-  ABOUT +
-  THREADS +
-  'Prereview keeps `startLine`/`endLine` up to date as the code moves. ' +
-  REPLY +
-  RULES +
-  CHECKS_INSTRUCTIONS +
-  ' ' +
-  REVIEW_AGENT +
-  'and change nothing else: not the code, `title`, `description`, `checks` or other threads. ' +
-  END;
+export const AGENT_INSTRUCTIONS = [
+  ...ABOUT,
+  ...THREADS,
+  'Prereview keeps `startLine`/`endLine` up to date as the code moves.',
+  ...REPLY,
+  ...RULES,
+  ...CHECKS_INSTRUCTIONS,
+  ...REVIEW_AGENT,
+  'As a review agent, change nothing else: not the code, `title`, `description`, `checks` or other threads.',
+  ...END,
+];
 
 // How to write a walkthrough, for files that have one or were asked for one
-export const WALKTHROUGH_INSTRUCTIONS =
+export const WALKTHROUGH_INSTRUCTIONS = [
   'If `walkthrough.steps` is empty, write it: the steps to read the change in, one per part of it (grouped by purpose, each building on the ones before, with its tests, at most about 400 changed lines): ' +
-  '{"id": "<short slug, such as cart-total>", "title", "body": "<markdown on how and why, not the description again>", "code": ["<path>:<start>-<end>", or "<path>" for all its changes, or {"file", "startLine", "endLine", "note": "<one line>"}]}. ' +
+    '{"id": "<short slug, such as cart-total>", "title", "body": "<markdown on how and why, not the description again>", "code": ["<path>:<start>-<end>", or "<path>" for all its changes, or {"file", "startLine", "endLine", "note": "<one line>"}]}.',
   'Take the line numbers from the + side of the `@@` lines, under the `diff --git` line naming each file, of `git --no-pager diff -U0 --inter-hunk-context=0 --no-color --no-ext-diff --no-textconv <commit>`, ' +
-  'with `<commit>` from `git merge-base <base> HEAD`, both run where `target` is checked out (in the working tree if it is null; if it is checked out nowhere, use `<target>` for HEAD and append it, and neither check it out nor run checks). ' +
-  'For lines you only removed, give the line above or below them; name deleted, binary, empty, untracked, mode-only and only renamed files by path. ' +
-  'Every changed line belongs in a step, except in lock files and files .gitattributes marks linguist-generated; put other regenerated files in a mechanical step. ' +
-  'Give a step that only renames, moves, reformats or regenerates code "mechanical": true, and "renames": {"<old name>": "<new name>"} for the identifiers it renames. ' +
-  'Add "attention" only for what needs a careful look or what you are unsure of. ' +
-  'Where a picture explains a step better than words, add one: "flow": {"nodes": [{"id", "label", "code": "<path>:<start>-<end>"}], "edges": [{"from": "<node id>", "to": "<node id>", "label"}]} to show how calls, data or events move through the code, in about 3 to 12 boxes, leaving out "code" for a box that is not code, such as the user, and where the change reshapes the flow, giving nodes and edges only the new code has "added": true and those only the old code had "removed": true, with the "code" of a removed node from the - side of the `@@` lines; ' +
-  '"sequence": {"participants": [{"id", "label", "code"}], "messages": [{"from": "<participant id>", "to": "<participant id>", "label", "code": "<path>:<line>"}]} to show what happens in which order between a few parts, such as at startup, with "event": true on a message the receiver listens for rather than is called with; ' +
-  'or "table": {"columns": [...], "rows": [[...]]} to compare cases side by side, such as what each did before and does after the change, where a cell that is only "<path>:<start>-<end>" links to that code. ' +
-  'Where the change makes a case work better, the same or worse, write its row as {"cells": [...], "verdict": "better", "same" or "worse", "test": "<path>:<start>-<end>", "note"}, with the test that pins the case if one does, and a note on why. ' +
-  'Where real data makes a step easier to follow, run a test that goes through its code, give its entries "values": {"<name>": "<value>"} with what that run held there, such as arguments and results, and give the step "recorded": "<test path>:<line>"; write only values you saw in the run, never ones you worked out, and remove any logging you added to see them. ' +
-  'Give a flow "cases": [{"label", "nodes": ["<node id>", ...]}], or a sequence "cases": [{"label", "messages": [<message number from 1>, ...]}], for the path each case takes through it. Prereview lays the pictures out and marks which code changed. ' +
-  'A thread with `step` is about that step. ' +
-  'Put choices you leave to the reviewer, such as a trade-off you could not settle, in "decisions" next to "steps": [{"id", "title": "<the question>", "body": "<markdown on what each option means>", "code": "<path>:<start>-<end>", "options": ["<what you built>", "<the alternative>"]}]. ' +
-  'A thread with "decision": "<id>" holds the option the reviewer chose: carry it out, or say why not, and reply. ' +
-  'A thread with "explain": true asks you to explain something in the walkthrough: answer it with a new step where it fits in the reading order, or by extending a step, give that step "answers": "<thread id>" and a picture where one helps, and reply in the thread saying which step answers it.';
+    'with `<commit>` from `git merge-base <base> HEAD`, both run where `target` is checked out (in the working tree if it is null; if it is checked out nowhere, use `<target>` for HEAD and append it, and neither check it out nor run checks).',
+  'For lines you only removed, give the line above or below them; name deleted, binary, empty, untracked, mode-only and only renamed files by path.',
+  'Every changed line belongs in a step, except in lock files and files .gitattributes marks linguist-generated; put other regenerated files in a mechanical step.',
+  'Give a step that only renames, moves, reformats or regenerates code "mechanical": true, and "renames": {"<old name>": "<new name>"} for the identifiers it renames.',
+  'Add "attention" only for what needs a careful look or what you are unsure of.',
+  'Where a picture explains a step better than words, add one: "flow": {"nodes": [{"id", "label", "code": "<path>:<start>-<end>"}], "edges": [{"from": "<node id>", "to": "<node id>", "label"}]} to show how calls, data or events move through the code, in about 3 to 12 boxes, leaving out "code" for a box that is not code, such as the user, and where the change reshapes the flow, giving nodes and edges only the new code has "added": true and those only the old code had "removed": true, with the "code" of a removed node from the - side of the `@@` lines;',
+  '"sequence": {"participants": [{"id", "label", "code"}], "messages": [{"from": "<participant id>", "to": "<participant id>", "label", "code": "<path>:<line>"}]} to show what happens in which order between a few parts, such as at startup, with "event": true on a message the receiver listens for rather than is called with;',
+  'or "table": {"columns": [...], "rows": [[...]]} to compare cases side by side, such as what each did before and does after the change, where a cell that is only "<path>:<start>-<end>" links to that code.',
+  'Where the change makes a case work better, the same or worse, write its row as {"cells": [...], "verdict": "better", "same" or "worse", "test": "<path>:<start>-<end>", "note"}, with the test that pins the case if one does, and a note on why.',
+  'Where real data makes a step easier to follow, run a test that goes through its code, give its entries "values": {"<name>": "<value>"} with what that run held there, such as arguments and results, and give the step "recorded": "<test path>:<line>"; write only values you saw in the run, never ones you worked out, and remove any logging you added to see them.',
+  'Give a flow "cases": [{"label", "nodes": ["<node id>", ...]}], or a sequence "cases": [{"label", "messages": [<message number from 1>, ...]}], for the path each case takes through it. Prereview lays the pictures out and marks which code changed.',
+  'A thread with `step` is about that step.',
+  'Put choices you leave to the reviewer, such as a trade-off you could not settle, in "decisions" next to "steps": [{"id", "title": "<the question>", "body": "<markdown on what each option means>", "code": "<path>:<start>-<end>", "options": ["<what you built>", "<the alternative>"]}].',
+  'A thread with "decision": "<id>" holds the option the reviewer chose: carry it out, or say why not, and reply.',
+  'A thread with "explain": true asks you to explain something in the walkthrough: answer it with a new step where it fits in the reading order, or by extending a step, give that step "answers": "<thread id>" and a picture where one helps, and reply in the thread saying which step answers it.',
+];
 
 // The instructions of a file with a walkthrough after ABOUT, which those of a file with a plan share
-const WALKTHROUGH_REST =
-  WALKTHROUGH_INSTRUCTIONS +
-  ' ' +
-  THREADS +
-  'Prereview keeps the `startLine`/`endLine` of threads up to date as the code moves. ' +
-  REPLY +
-  'Whenever you change the code, update the walkthrough steps the change affects and put new changes in a step, before you reply, their line numbers included (Prereview updates them only when the review is handed to you), and keep their ids. ' +
-  RULES +
-  CHECKS_INSTRUCTIONS +
-  ' ' +
-  REVIEW_AGENT +
-  'and change nothing else: not the code, `title`, `description`, `walkthrough`, `checks` or other threads. ' +
-  'As a review agent, do not edit `walkthrough`; use it to find your way, but review every change, also in mechanical steps and in code no step covers, and where a step misdescribes the code, open a thread as above with "step": "<id>". ' +
-  END;
+const WALKTHROUGH_REST = [
+  ...WALKTHROUGH_INSTRUCTIONS,
+  ...THREADS,
+  'Prereview keeps the `startLine`/`endLine` of threads up to date as the code moves.',
+  ...REPLY,
+  'Whenever you change the code, update the walkthrough steps the change affects and put new changes in a step, before you reply, their line numbers included (Prereview updates them only when the review is handed to you), and keep their ids.',
+  ...RULES,
+  ...CHECKS_INSTRUCTIONS,
+  ...REVIEW_AGENT,
+  'As a review agent, change nothing else: not the code, `title`, `description`, `walkthrough`, `checks` or other threads.',
+  'As a review agent, do not edit `walkthrough`; use it to find your way, but review every change, also in mechanical steps and in code no step covers, and where a step misdescribes the code, open a thread as above with "step": "<id>".',
+  ...END,
+];
 
-export const WALKTHROUGH_AGENT_INSTRUCTIONS = ABOUT + WALKTHROUGH_REST;
+export const WALKTHROUGH_AGENT_INSTRUCTIONS = [...ABOUT, ...WALKTHROUGH_REST];
 
 // What to do with a review that starts from the agent's plan, in a draft and once the reviewer approved it, ahead of
 // how to write and keep the walkthrough, which the plan is. In a draft it comes before what follows it, which is
 // about code.
-export const PLAN_INSTRUCTIONS =
-  '`plan` says this review starts from your plan; only the reviewer changes it. ' +
-  'While it is "draft", this paragraph comes before the rest of these instructions: change no code apart from what the reviewer asks you to write first, such as tests, and leave `checks` as it is; ' +
-  'write `walkthrough.steps` as your plan for the change the reviewer asked for (in your conversation or in a general comment), one step per part of the change, in the order to read it, ' +
-  'each with what you will change and why in `body`, in `code` the lines you will change as they are now ("<path>:<start>-<end>") and the files you will add ("<path>"), ' +
-  'and in `attention` what you want the reviewer to weigh in on; address each thread in your plan rather than in the code, and reply to it. ' +
+export const PLAN_INSTRUCTIONS = [
+  '`plan` says this review starts from your plan; only the reviewer changes it.',
+  'While it is "draft", this line overrides the rest of these instructions: change no code apart from what the reviewer asks you to write first, such as tests, and leave `checks` as it is; ' +
+    'write `walkthrough.steps` as your plan for the change the reviewer asked for (in your conversation or in a general comment), one step per part of the change, in the order to read it, ' +
+    'each with what you will change and why in `body`, in `code` the lines you will change as they are now ("<path>:<start>-<end>") and the files you will add ("<path>"), ' +
+    'and in `attention` what you want the reviewer to weigh in on; address each thread in your plan rather than in the code, and reply to it.',
   'Once `plan` is "approved", build the plan, following the rest of these instructions: keep each step\'s `id`, keep the `title` and `body` of each step you build as planned, and point its `code` at your changes; ' +
-  'where you build a step differently, change the step and say why in it; put work the plan did not have in new steps; ' +
-  'and keep each step you did not build, saying why in its `body`. The reviewer sees how each step changed since they approved it.';
+    'where you build a step differently, change the step and say why in it; put work the plan did not have in new steps; ' +
+    'and keep each step you did not build, saying why in its `body`.',
+  'The reviewer sees how each step changed since they approved it.',
+];
 
-export const PLAN_AGENT_INSTRUCTIONS = ABOUT + PLAN_INSTRUCTIONS + ' ' + WALKTHROUGH_REST;
+export const PLAN_AGENT_INSTRUCTIONS = [...ABOUT, ...PLAN_INSTRUCTIONS, ...WALKTHROUGH_REST];
 
 export type CommentKind = 'nit' | 'question' | 'blocking';
 
@@ -415,8 +428,8 @@ export function reviewMarkdown(
     const where = t.file ? `\`${t.file}${at ?? ''}\`${t.side === 'base' ? ' (old version)' : ''}` : 'General comment';
     out.push(`## ${where} · ${STATUS_LABELS[threadStatus(t)]}`, '');
     if (t.snippet !== undefined && t.file) {
-      const fence = '`'.repeat(Math.max(3, ...(t.snippet.match(/`+/g) ?? []).map((run) => run.length + 1)));
-      out.push(`${fence}${path.posix.extname(t.file).slice(1)}`, t.snippet, fence, '');
+      const ticks = fence(t.snippet);
+      out.push(`${ticks}${path.posix.extname(t.file).slice(1)}`, t.snippet, ticks, '');
     }
     for (const c of t.comments) out.push(`**${authorName(c.author)}:**`, '', c.body, '');
   }
@@ -454,8 +467,8 @@ function walkthroughMarkdown(written: ReviewData['walkthrough'], placed?: Placed
   list.forEach((step, i) => {
     out.push(`### ${i + 1}${step.untitled || !has(step.title) ? '' : ` · ${inline(step.title)}`}${step.mechanical ? ' · Mechanical' : ''}${flags(step.id)}`, '');
     if (has(step.body)) {
-      const fence = '`'.repeat(Math.max(3, ...(step.body.match(/`+/g) ?? []).map((run) => run.length + 1)));
-      out.push(`${fence}markdown`, step.body, fence, '');
+      const ticks = fence(step.body);
+      out.push(`${ticks}markdown`, step.body, ticks, '');
     }
     if (has(step.attention)) out.push(`Look closely: ${inline(step.attention)}`, '');
     for (const c of step.code) {
@@ -479,11 +492,16 @@ function walkthroughMarkdown(written: ReviewData['walkthrough'], placed?: Placed
   return out;
 }
 
-// Text in an inline code span, fenced with more backticks than it holds in a row, like a thread's snippet
+// More backticks than a text holds in a row, so it can't end the code block they put it in
+export function fence(text: string, shortest = 3): string {
+  return '`'.repeat(Math.max(shortest, ...(text.match(/`+/g) ?? []).map((run) => run.length + 1)));
+}
+
+// Text in an inline code span
 export function codeSpan(text: string): string {
-  const fence = '`'.repeat(Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length)) + 1);
+  const ticks = fence(text, 1);
   const pad = text.startsWith('`') || text.endsWith('`') ? ' ' : '';
-  return `${fence}${pad}${text}${pad}${fence}`;
+  return `${ticks}${pad}${text}${pad}${ticks}`;
 }
 
 // Whether text has a character a terminal can act on, such as a carriage return, which presses Enter
@@ -700,7 +718,7 @@ export class ReviewDocument {
     }
     const walkthrough = 'walkthrough' in raw ? this.readWalkthrough(raw.walkthrough, options.roots) : undefined;
     const checks = raw.checks === undefined ? undefined : readChecks(raw.checks);
-    const rewrite = this.filledIds || raw.agentInstructions !== instructionsFor(raw);
+    const rewrite = this.filledIds || !isDeepStrictEqual(raw.agentInstructions, instructionsFor(raw));
     this.data = {
       title: typeof raw.title === 'string' ? raw.title : '',
       description: typeof raw.description === 'string' ? raw.description : '',
@@ -799,6 +817,34 @@ export class ReviewDocument {
     const t = this.thread(threadId);
     if (!Array.isArray(t.comments)) t.comments = [];
     t.comments.push(comment);
+  }
+
+  // Puts back the comments of the reviewer in `before` that the file lacks, as when an agent writes back a copy it read
+  // before they were there, and returns how many. A file that lacks one and differs in nothing else is left alone, as
+  // that is how another window deletes a comment, and so is the approval of a plan that is a draft again.
+  restore(before: ReviewData): number {
+    const known = new Set(before.threads.flatMap((t) => t.comments.map((c) => c.id)));
+    const now = this.data.threads.flatMap((t) => t.comments);
+    // An agent may have given a comment a new id
+    const gone = (c: Comment) => !now.some((n) => n.id === c.id || (n.body === c.body && !known.has(n.id))) && !(c.body === PLAN_APPROVED && this.data.plan !== 'approved');
+    const lost = new Set(before.threads.flatMap((t) => t.comments).filter((c) => c.author === REVIEWER && gone(c)));
+    // The lines of threads move with the code, whoever writes the file
+    const rest = ({ rewrite, threads, ...data }: ReviewData) =>
+      JSON.stringify([
+        data,
+        threads
+          .map(({ startLine, endLine, snippet, ...t }) => ({ ...t, comments: t.comments.filter((c) => !lost.has(c)) }))
+          .filter((t) => t.comments.length),
+      ]);
+    if (!lost.size || (lost.size === 1 && rest(before) === rest(this.data))) return 0;
+    if (!Array.isArray(this.raw.threads)) this.raw.threads = [];
+    for (const { unreadable, ...t } of before.threads) {
+      const comments = t.comments.filter((c) => lost.has(c));
+      if (!comments.length) continue;
+      if (this.threads.has(t.id)) for (const c of comments) this.addComment(t.id, c);
+      else this.raw.threads.push({ ...t, comments: t.comments.filter(gone) });
+    }
+    return lost.size;
   }
 
   setResolved(threadId: string, resolved: boolean): void {
@@ -900,13 +946,18 @@ export class ReviewDocument {
   }
 }
 
-function commentKey(threadId: string, commentId: string): string {
+// Whether a file last read as `before` still holds that review, and not a new one another window started in its place
+export function isSameReview(before: ReviewData, now: ReviewData): boolean {
+  return !before.title || before.title === now.title || before.threads.some((t) => now.threads.some((n) => n.id === t.id));
+}
+
+export function commentKey(threadId: string, commentId: string): string {
   return `${threadId}\n${commentId}`;
 }
 
 // The instructions Prereview writes into a file: with a `walkthrough` key, also how to write and keep it, and with a
 // `plan` key, also how to plan the change in it
-function instructionsFor(raw: any): string {
+function instructionsFor(raw: any): string[] {
   if ('plan' in raw) return PLAN_AGENT_INSTRUCTIONS;
   return 'walkthrough' in raw ? WALKTHROUGH_AGENT_INSTRUCTIONS : AGENT_INSTRUCTIONS;
 }
@@ -1191,6 +1242,12 @@ function lineNumber(value: unknown): number | undefined {
   return Number.isInteger(n) && n > 0 ? n : undefined;
 }
 
+// Whether a path is this folder or in it
+export function isInside(file: string, dir: string): boolean {
+  const rel = path.relative(dir, file);
+  return !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
 export function repoPath(file: string, roots: string[] = []): string | undefined {
   if (path.isAbsolute(file) || path.posix.isAbsolute(file) || path.win32.isAbsolute(file)) {
     for (const root of roots) {
@@ -1221,6 +1278,11 @@ export function serializeReview(data: ReviewData): string {
 
 export function newId(): string {
   return hashId(`${Date.now()}:${Math.random()}`);
+}
+
+// A comment of the reviewer's, written now
+export function newComment(body: string) {
+  return { id: newId(), author: REVIEWER, body, createdAt: new Date().toISOString() };
 }
 
 function hashId(text: string): string {

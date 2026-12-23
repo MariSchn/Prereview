@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { CodeRef, Comment, KIND_LABELS, REVIEWER, STATUS_LABELS, Thread, authorName, codeSpan, commentKind, suggestions, threadStatus } from './model';
+import { CodeRef, Comment, KIND_LABELS, REVIEWER, STATUS_LABELS, Thread, authorName, codeSpan, commentKey, commentKind, suggestions, threadStatus } from './model';
 
 // A fenced code block, left alone, or a file mention in inline code such as `src/a.ts:12`
 const MENTION = /(^(`{3,})[^\n]*\n[\s\S]*?^\2[^\S\n]*$)|`([^`\s:]+)(?::(\d+)(?:-\d+)?)?`/gm;
@@ -176,7 +176,7 @@ export class CommentsController implements vscode.Disposable {
         thread = this.controller.createCommentThread(uri, range as vscode.Range, []);
         this.threads.set(t.id, thread);
       }
-      const editing = t.comments.filter((c) => this.editing.has(editKey(t.id, c.id))).map((c) => c.id);
+      const editing = t.comments.filter((c) => this.editing.has(commentKey(t.id, c.id))).map((c) => c.id);
       const texts = t.comments.map((c) => this.text(t, c));
       const unread = review.unread(t);
       const shown = JSON.stringify([pos, t.resolved, status, t.comments, texts, unread, editing]);
@@ -202,7 +202,7 @@ export class CommentsController implements vscode.Disposable {
       }
     }
     this.decorateThreads();
-    this.stepHints = walkthroughHints(review.placedSteps(), review.files, review.hunks, this.noted);
+    this.stepHints = walkthroughHints(review.progress.placedSteps(), review.files, review.hunks, this.noted);
     this.decorateSteps();
   }
 
@@ -219,7 +219,7 @@ export class CommentsController implements vscode.Disposable {
     this.comments.set(threadId, known);
     const last = known.get(c.id);
     const same = last && last.text === text && last.source.author === c.author && last.source.createdAt === c.createdAt;
-    if (last && (same || this.editing.has(editKey(threadId, c.id)))) return last;
+    if (last && (same || this.editing.has(commentKey(threadId, c.id)))) return last;
     const comment = new ReviewComment(c, threadId, this.icons, text);
     known.set(c.id, comment);
     return comment;
@@ -305,10 +305,7 @@ export class CommentsController implements vscode.Disposable {
   async createThread(reply: vscode.CommentReply): Promise<void> {
     const draft = reply.thread;
     const location = this.review?.commentLocation(draft.uri);
-    if (!this.review || !location) {
-      draft.dispose();
-      return;
-    }
+    if (!this.review || !location) throw new Error("This file isn't in the review any more, so the comment can't be saved here.");
     if (!reply.text.trim()) {
       draft.dispose();
       return;
@@ -328,7 +325,8 @@ export class CommentsController implements vscode.Disposable {
 
   async reply(reply: vscode.CommentReply, resolve = false): Promise<void> {
     const id = this.idOf(reply.thread);
-    if (id && reply.text.trim()) await this.review?.reply(id, reply.text, resolve);
+    if (!this.review || !id) throw new Error("This thread isn't in the review any more.");
+    if (reply.text.trim()) await this.review.reply(id, reply.text, resolve);
   }
 
   async setResolved(thread: vscode.CommentThread, resolved: boolean): Promise<void> {
@@ -339,7 +337,7 @@ export class CommentsController implements vscode.Disposable {
   editComment(comment: ReviewComment): void {
     const thread = this.threads.get(comment.threadId);
     if (!thread) return;
-    this.editing.add(editKey(comment.threadId, comment.commentId));
+    this.editing.add(commentKey(comment.threadId, comment.commentId));
     this.shown.delete(comment.threadId);
     // VS Code fills the edit box from the body shown, which has links added to it
     comment.body = new vscode.MarkdownString(comment.source.body);
@@ -350,20 +348,27 @@ export class CommentsController implements vscode.Disposable {
   // A comment stays in edit mode, with what was typed, until it is saved
   async saveComment(comment: ReviewComment): Promise<void> {
     const body = typeof comment.body === 'string' ? comment.body : comment.body.value;
-    if (!body.trim()) {
-      vscode.window.showWarningMessage("A comment can't be empty. Delete it instead.");
-      return;
+    try {
+      await this.review?.editComment(comment.threadId, comment.commentId, body);
+    } catch (e) {
+      // VS Code closed the edit box as it was sent, and only opens another for a comment object it hasn't seen
+      const again = new ReviewComment(comment.source, comment.threadId, this.icons, comment.text);
+      again.body = new vscode.MarkdownString(body);
+      again.mode = vscode.CommentMode.Editing;
+      this.comments.get(comment.threadId)?.set(comment.commentId, again);
+      this.shown.delete(comment.threadId);
+      this.render();
+      throw e;
     }
-    await this.review?.editComment(comment.threadId, comment.commentId, body);
     // Saved unchanged, nothing new is rendered, so the edited comment is dropped to leave edit mode
-    this.editing.delete(editKey(comment.threadId, comment.commentId));
+    this.editing.delete(commentKey(comment.threadId, comment.commentId));
     this.comments.get(comment.threadId)?.delete(comment.commentId);
     this.shown.delete(comment.threadId);
     this.render();
   }
 
   cancelEdit(comment: ReviewComment): void {
-    this.editing.delete(editKey(comment.threadId, comment.commentId));
+    this.editing.delete(commentKey(comment.threadId, comment.commentId));
     this.comments.get(comment.threadId)?.delete(comment.commentId);
     this.render();
   }
@@ -385,10 +390,6 @@ export class CommentsController implements vscode.Disposable {
   }
 }
 
-function editKey(threadId: string, commentId: string): string {
-  return `${threadId}\n${commentId}`;
-}
-
 // The walkthrough's notes at the code of the tour's current step, one per stop, with the current stop's open. They
 // have no reply box: the reviewer comments in review threads.
 export class WalkthroughNotes implements vscode.Disposable {
@@ -403,7 +404,7 @@ export class WalkthroughNotes implements vscode.Disposable {
   show(review: Review, step: TourStep, steps: number, current: string): void {
     const icons = authorIcons(this.media);
     const files = new Set(review.files.map((f) => f.path));
-    const change = step.step && review.stepChange(step.step);
+    const change = step.step && review.progress.stepChange(step.step);
     const notes = step.stops.map((stop, i) => {
       const file = review.files.find((f) => f.path === stop.file);
       const uri = !file ? review.headUri(stop.file) : file.status === 'D' ? review.baseUri(file.path) : review.diffUris(file)[1];

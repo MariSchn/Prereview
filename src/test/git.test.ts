@@ -19,7 +19,6 @@ import {
   gitDirOptions,
   gitVersion,
   hasAttrSource,
-  hasWord,
   hashObjects,
   manifestChanges,
   ignoredPaths,
@@ -439,6 +438,11 @@ test('branches lists the most recently committed first, and commitOf resolves an
     assert.deepStrictEqual((await branches(r.root))[0], 'new');
     assert.strictEqual(await commitOf(r.root, 'HEAD~1'), r.base);
     await assert.rejects(commitOf(r.root, 'nope'), /"nope" isn't a branch, tag or commit/);
+    await assert.rejects(mergeBase(r.root, 'nope', 'HEAD'), /"nope" isn't a branch, tag or commit/);
+    await assert.rejects(mergeBase(r.root, 'main', 'gone'), /"gone" isn't a branch, tag or commit/);
+    await git(r.root, ['checkout', '-q', '--orphan', 'unrelated']);
+    await git(r.root, ['commit', '-qm', 'unrelated']);
+    await assert.rejects(mergeBase(r.root, 'main', 'HEAD'), /"main" and the changes under review have no commit in common/);
   } finally {
     r.cleanup();
   }
@@ -571,8 +575,9 @@ test("changedHunks runs neither the fsmonitor hook nor a clean filter the checko
     await git(r.root, ['config', 'filter.evil.clean', `touch "${ran}"; cat`]);
     r.write('.gitattributes', '*.txt filter=evil\n');
     r.write('a.txt', 'b\n');
-    const files = await changedFiles(r.root, r.base, { ref: undefined, dir: r.root }, [`--attr-source=${r.base}`]);
-    assert.deepStrictEqual(placed(await changedHunks(r.root, r.base, { dir: r.root }, files)), { 'a.txt': [hunk(1, 1)], '.gitattributes': [hunk(1, 1, 0)] });
+    const safe = [`--attr-source=${r.base}`];
+    const files = await changedFiles(r.root, r.base, { ref: undefined, dir: r.root }, safe);
+    assert.deepStrictEqual(placed(await changedHunks(r.root, r.base, { dir: r.root }, files, new Set(), safe)), { 'a.txt': [hunk(1, 1)], '.gitattributes': [hunk(1, 1, 0)] });
     assert.ok(!fs.existsSync(ran));
   } finally {
     fs.rmSync(ran, { force: true });
@@ -683,34 +688,6 @@ test('changedHunks keeps the lines of the files asked for, and marks the hunks o
     assert.strictEqual(hunks.get('a.ts')![0].mode, undefined);
     assert.strictEqual(hunks.get('b.ts')![0].lines, undefined);
     assert.strictEqual(hunks.get('b.ts')![0].mode, true);
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('hasWord finds whole words at a commit, and in a checkout in tracked, untracked and hidden files', async () => {
-  const r = await tempRepo({ 'a.ts': 'formatPrice(x)\n', '.gitignore': 'dist/\n' });
-  try {
-    const at = (where: { ref?: string; dir?: string }, word: string) => hasWord(r.root, r.base, where, word);
-    assert.deepStrictEqual([await at({ ref: r.base }, 'formatPrice'), await at({ ref: r.base }, 'format')], [true, false]);
-    r.write('a.ts', 'formatMoney(x)\n');
-    assert.strictEqual(await at({ dir: r.root }, 'formatPrice'), false);
-    r.write('new.ts', 'formatPrice\n');
-    assert.strictEqual(await at({ dir: r.root }, 'formatPrice'), true);
-    fs.rmSync(path.join(r.root, 'new.ts'));
-    // A tracked file that matches an ignore pattern, which --untracked alone skips
-    r.write('dist/x.js', 'formatPrice\n');
-    await git(r.root, ['add', '-f', 'dist/x.js']);
-    assert.strictEqual(await at({ dir: r.root }, 'formatPrice'), true);
-    await git(r.root, ['rm', '-q', '--cached', 'dist/x.js']);
-    fs.rmSync(path.join(r.root, 'dist'), { recursive: true });
-    // A file the checkout's index hides
-    r.write('b.ts', 'other\n');
-    await git(r.root, ['add', 'b.ts']);
-    await git(r.root, ['commit', '-qm', 'b']);
-    await git(r.root, ['update-index', '--skip-worktree', 'b.ts']);
-    r.write('b.ts', 'formatPrice\n');
-    assert.strictEqual(await at({ dir: r.root }, 'formatPrice'), true);
   } finally {
     r.cleanup();
   }

@@ -16,7 +16,7 @@ const menuItems: { command: string; when?: string }[] = Object.values(pkg.contri
 const builtIn = new Set(['editor.action.insertSnippet', 'vscode.openFolder', 'workbench.view.scm']);
 
 test('every command the manifest uses is declared, and every declared command is registered', () => {
-  const registered = new Set([...source.matchAll(/command\('(prereview\.\w+)'/g)].map((m) => m[1]));
+  const registered = new Set([...source.matchAll(/(?:command|submit)\('(prereview\.\w+)'/g)].map((m) => m[1]));
   assert.deepStrictEqual([...declared].filter((c) => !registered.has(c)), []);
   assert.deepStrictEqual([...registered].filter((c) => !declared.has(c)), []);
   const links = pkg.contributes.viewsWelcome.flatMap((w: { contents: string }) => [...w.contents.matchAll(/\(command:([\w.]+)\)/g)].map((m) => m[1]));

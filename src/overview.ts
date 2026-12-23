@@ -3,25 +3,24 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { Caller, unchangedCallers } from './callers';
-import { CheckRow, Checks } from './checks';
+import { Checks } from './checks';
 import { Hits, changeTests, countsIn, readLcov } from './coverage';
+import { Prompt } from './handoff';
 import {
   CodeRef,
-  CommentKind,
   Flow,
   REVIEWER,
   Sequence,
   Step,
   Table,
   Thread,
-  ThreadStatus,
   Walkthrough,
   authorName,
   checkKey,
   commentKind,
-  checkPastable,
   countStatuses,
   describeFileError,
+  fence,
   suggestions,
   threadStatus,
   unlinked,
@@ -31,6 +30,7 @@ import { approvedStep, notBuiltRequest, planHash, stepText, textDiff } from './p
 import { Position, Review } from './review';
 import { changeMap, codeState, flowLayers, lineAfter, removedState } from './visual';
 import { Claim, changedFileOf, checkLabel, currentStop, entryFlag, filesInSteps, fixRequest, hunkSpan, moveLabel, notInWalkthrough, stepFiles, stopKeys, steps, threadInStep, walkthroughState } from './walkthrough';
+import { CheckRow, CodeView, Command, ExtensionMessage, PageMessage, State, ThreadView } from './webview/protocol';
 
 // How many of a step's changes that aren't its common edit the card shows
 const SHOWN_DIFFERENT = 10;
@@ -38,39 +38,10 @@ const SHOWN_DIFFERENT = 10;
 // Lines of each side a change shows in a step's card
 const MINI_DIFF = 12;
 
-interface CommentView {
-  id: string;
-  author: string;
-  mine: boolean;
-  time?: string;
-  isNew: boolean;
-  kind?: CommentKind;
-  html: string;
-  body?: string;
-  // A suggested change: the lines it replaces and the lines it puts there
-  suggestion?: { removed: string[]; added: string[] };
-}
-
-interface ThreadView {
-  id: string;
-  status: ThreadStatus;
-  file?: string;
-  where: string;
-  outdated: boolean;
-  base: boolean;
-  snippet?: { start: number; focus: [number, number]; lines: string[] };
-  comments: CommentView[];
-  unreadable?: number;
-  kind?: CommentKind;
-  unread: number;
-  canApply: boolean;
-  sinceComment: boolean;
-  // The step a thread without a file is about, with no id once the step is gone
-  step?: { id?: string; label: string };
-}
-
 export const VIEW_TYPE = 'prereview.overview';
-const COMMANDS = ['openAllChanges', 'openAllSinceViewed', 'openSinceHandoff', 'openUnviewedChanges', 'finishReview', 'refresh', 'sendWalkthroughPromptToTerminal', 'sendPlanPromptToTerminal', 'openSinceApproved', 'runChecks', 'stopChecks'];
+const COMMANDS: Command[] = ['openAllChanges', 'openAllSinceViewed', 'openSinceHandoff', 'finishReview', 'refresh', 'sendWalkthroughPromptToTerminal', 'sendPlanPromptToTerminal', 'openSinceApproved', 'runChecks', 'stopChecks'];
+// The page's scripts, which share one scope. The last one starts the page.
+const SCRIPTS = ['dom', 'header', 'conversation', 'files', 'checks', 'walkthrough', 'pictures', 'page'];
 const CONTEXT = 2;
 
 export async function confirmDelete(): Promise<boolean> {
@@ -94,8 +65,8 @@ export class Overview implements vscode.Disposable {
     private readonly extensionUri: vscode.Uri,
     private readonly openThread: (thread: Thread) => Thenable<unknown>,
     private readonly checks: Checks,
-    // Stops the review's checks before it goes to the agent that made the change
-    private readonly stopChecks: (filePath: string) => Promise<void>,
+    // Gets the review ready for the agent a prompt is for, and gives the prompt
+    private readonly handOver: (review: Review, prompt: Prompt) => Promise<string>,
     // Opens a stop of the walkthrough tour by its key, at the line `at` if given, or the file and line if it isn't one
     private readonly openStop: (key: string, file: string, line?: number, at?: number) => Promise<void>,
   ) {}
@@ -113,12 +84,10 @@ export class Overview implements vscode.Disposable {
   show(): void {
     if (!this.review) return;
     if (this.panel) return this.panel.reveal();
-    const media = vscode.Uri.joinPath(this.extensionUri, 'media');
     this.adopt(
       vscode.window.createWebviewPanel(VIEW_TYPE, 'Review', vscode.ViewColumn.Active, {
         enableScripts: true,
         retainContextWhenHidden: true,
-        localResourceRoots: [media],
       }),
     );
   }
@@ -131,31 +100,39 @@ export class Overview implements vscode.Disposable {
 
   private adopt(panel: vscode.WebviewPanel): void {
     const media = vscode.Uri.joinPath(this.extensionUri, 'media');
+    const scripts = vscode.Uri.joinPath(this.extensionUri, 'out', 'webview');
     this.panel = panel;
     panel.iconPath = this.icon(false);
     const webview = panel.webview;
-    webview.options = { enableScripts: true, localResourceRoots: [media] };
+    webview.options = { enableScripts: true, localResourceRoots: [media, scripts] };
     const nonce = randomBytes(16).toString('hex');
-    const asset = (name: string) => webview.asWebviewUri(vscode.Uri.joinPath(media, name));
     webview.html = `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${webview.cspSource} data:; style-src ${webview.cspSource}; script-src 'nonce-${nonce}';">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<link rel="stylesheet" href="${asset('overview.css')}">
+<link rel="stylesheet" href="${webview.asWebviewUri(vscode.Uri.joinPath(media, 'overview.css'))}">
 <title>Review</title>
 </head>
 <body>
 <main id="app"></main>
-<script nonce="${nonce}" src="${asset('overview.js')}"></script>
+${SCRIPTS.map((name) => `<script nonce="${nonce}" src="${webview.asWebviewUri(vscode.Uri.joinPath(scripts, `${name}.js`))}"></script>`).join('\n')}
 </body>
 </html>`;
-    webview.onDidReceiveMessage((message) =>
-      this.handle(message).catch((e) => vscode.window.showErrorMessage(`Prereview: ${unlinked((e as Error).message)}`)),
-    );
+    webview.onDidReceiveMessage(async (message) => {
+      // A text box keeps what was typed in it until this says that it is saved
+      const answer = (type: 'sent' | 'failed') => message?.box && webview.postMessage({ type, box: message.box, reviewId: message.reviewId } satisfies ExtensionMessage);
+      try {
+        await this.handle(message);
+        void answer('sent');
+      } catch (e) {
+        void answer('failed');
+        void vscode.window.showErrorMessage(`Prereview: ${unlinked((e as Error).message)}`);
+      }
+    });
     panel.onDidChangeViewState(() => {
-      if (panel.visible) void webview.postMessage({ type: 'shown' });
+      if (panel.visible) void webview.postMessage({ type: 'shown' } satisfies ExtensionMessage);
     });
     this.panel.onDidDispose(() => {
       this.panel = undefined;
@@ -173,19 +150,19 @@ export class Overview implements vscode.Disposable {
     const posted = JSON.stringify(state);
     if (posted === this.posted) return;
     this.posted = posted;
-    await this.panel.webview.postMessage({ type: 'state', state });
+    await this.panel.webview.postMessage({ type: 'state', state } satisfies ExtensionMessage);
   }
 
   dispose(): void {
     this.panel?.dispose();
   }
 
-  private async handle(message: any): Promise<void> {
+  private async handle(message: PageMessage & { reviewId?: string }): Promise<void> {
     const review = this.review;
     if (!review || typeof message?.type !== 'string') return;
     // Sent from the page while it still showed another review
     if (message.type !== 'ready' && message.reviewId !== review.filePath) return;
-    const body = typeof message.body === 'string' ? message.body.trim() : '';
+    const body = 'body' in message && typeof message.body === 'string' ? message.body.trim() : '';
     switch (message.type) {
       case 'ready':
         this.posted = undefined;
@@ -197,36 +174,21 @@ export class Overview implements vscode.Disposable {
         review.markRead([thread.id]);
         return;
       }
-      case 'copyPrompt': {
-        const text = review.prompt();
-        await this.stopChecks(review.filePath);
-        await review.handOff();
-        return vscode.env.clipboard.writeText(text);
-      }
+      case 'copyPrompt':
+        return vscode.env.clipboard.writeText(await this.handOver(review, 'agent'));
       case 'sendToTerminal':
         return vscode.commands.executeCommand('prereview.sendToTerminal');
-      case 'copyReviewAgentPrompt': {
-        const text = review.reviewAgentPrompt();
-        await review.handOffToReviewAgent();
-        return vscode.env.clipboard.writeText(text);
-      }
+      case 'copyReviewAgentPrompt':
+        return vscode.env.clipboard.writeText(await this.handOver(review, 'reviewAgent'));
       case 'sendToReviewAgentTerminal':
         return vscode.commands.executeCommand('prereview.sendToReviewAgentTerminal');
-      case 'copyWalkthroughPrompt': {
-        const text = review.walkthroughPrompt();
-        await this.stopChecks(review.filePath);
-        await review.handOffForWalkthrough();
-        return vscode.env.clipboard.writeText(text);
-      }
-      case 'copyPlanPrompt': {
-        const text = review.planPrompt();
-        await this.stopChecks(review.filePath);
-        await review.handOffForPlan();
-        return vscode.env.clipboard.writeText(text);
-      }
+      case 'copyWalkthroughPrompt':
+        return vscode.env.clipboard.writeText(await this.handOver(review, 'walkthrough'));
+      case 'copyPlanPrompt':
+        return vscode.env.clipboard.writeText(await this.handOver(review, 'plan'));
       // With what the page showed of the plan, so a plan the agent changed meanwhile isn't approved unread
       case 'approvePlan':
-        if (typeof message.hash === 'string') await review.approvePlan(message.hash);
+        if (typeof message.hash === 'string') await review.plan.approve(message.hash);
         return;
       case 'reopenPlan':
         return vscode.commands.executeCommand('prereview.reopenPlan');
@@ -282,7 +244,7 @@ export class Overview implements vscode.Disposable {
         return vscode.commands.executeCommand('prereview.continueWalkthrough', { beside: true });
       case 'stepReviewed': {
         const step = steps(review.data).find((s) => s.id === message.id);
-        if (step) await review.setStepReviewed(step, message.reviewed === true);
+        if (step) await review.progress.setStepReviewed(step, message.reviewed === true);
         return;
       }
       case 'stepSinceReviewed':
@@ -290,10 +252,10 @@ export class Overview implements vscode.Disposable {
         return;
       case 'stepSinceHandoff': {
         const step = steps(review.data).find((s) => s.id === message.id);
-        const change = step && review.stepChange(step);
+        const change = step && review.progress.stepChange(step);
         if (!step || change?.kind !== 'stale') return;
         const resources = change.files.map((file) => {
-          const uris = review.sinceDescribedUris(step, file);
+          const uris = review.handoff.describedUris(step, file);
           return [uris[1], ...uris];
         });
         await vscode.commands.executeCommand('vscode.changes', `Since described: ${step.title}`, resources);
@@ -308,11 +270,6 @@ export class Overview implements vscode.Disposable {
       case 'command':
         if (COMMANDS.includes(message.name)) await vscode.commands.executeCommand(`prereview.${message.name}`);
         return;
-      case 'copyPath':
-        checkPastable(review.filePath);
-        await this.stopChecks(review.filePath);
-        await review.handOff();
-        return vscode.env.clipboard.writeText(review.filePath);
       // The key only finds the row; what runs is the command of the row in the extension's own state
       case 'runCheck':
         if (typeof message.key === 'string') await this.checks.run(review, [message.key]);
@@ -346,7 +303,7 @@ export class Overview implements vscode.Disposable {
     }
   }
 
-  private async state(review: Review) {
+  private async state(review: Review): Promise<State> {
     const counts = countStatuses(review.data.threads);
     const threads: ThreadView[] = [];
     this.stale = this.rendered;
@@ -387,7 +344,6 @@ export class Overview implements vscode.Disposable {
               mine: c.author === REVIEWER,
               time: review.commentTime(t, c),
               isNew: review.isNew(t, c),
-              kind: commentKind(c.body),
               html: await this.markdown(suggested === undefined ? c.body : withoutSuggestion(c.body)),
               body: c.author === REVIEWER ? c.body : undefined,
               suggestion: suggested === undefined ? undefined : { removed: replaced(review, t, pos), added: suggested.split('\n') },
@@ -404,7 +360,7 @@ export class Overview implements vscode.Disposable {
     }
     const { data } = review;
     const inSteps = filesInSteps(stepList, review.files);
-    const changedSinceHandoff = review.changedSinceHandoff();
+    const changedSinceHandoff = review.handoff.changedFiles();
     const checks = await this.checks.view(review);
     return {
       reviewId: review.filePath,
@@ -433,12 +389,10 @@ export class Overview implements vscode.Disposable {
       plan: plan(review),
       walkthrough: await this.walkthrough(review, checks.rows),
       checks,
-      handoff: review.handedOff && {
-        at: review.handedOff,
+      handoff: {
         changed: changedSinceHandoff.length,
-        // Steps flagged for code in a file that changed since then
         steps: stepList.filter((s) => {
-          const change = review.stepChange(s);
+          const change = review.progress.stepChange(s);
           return change?.kind === 'stale' && change.files.some((file) => changedSinceHandoff.some((f) => f.path === file));
         }).length,
       },
@@ -495,16 +449,16 @@ export class Overview implements vscode.Disposable {
     return known?.found;
   }
 
-  private async walkthrough(review: Review, rows: CheckRow[]) {
+  private async walkthrough(review: Review, rows: CheckRow[]): Promise<State['walkthrough']> {
     const state = walkthroughState(review.data);
-    const list = review.placedSteps();
+    const list = review.progress.placedSteps();
     if (state !== 'steps') return { state, asked: !!review.data.walkthrough };
     const { files } = review;
     const w = review.data.walkthrough as Walkthrough;
     // The code the walkthrough points at, of which the files the change leaves alone are looked up
     const named = [...list.flatMap((s) => [...s.code, ...pictureCode(s), ...(s.recorded ? [s.recorded] : [])]), ...(w.decisions ?? []).flatMap((d) => d.code ?? [])];
     const present = await review.filesAt(named.map((c) => c.file).filter((file) => !files.some((f) => f.path === file)));
-    const covered = review.coverage();
+    const covered = review.progress.coverage();
     const unnamed = new Set(notInWalkthrough(list, files).map((f) => f.path));
     const span = (s: { start: number; end: number }, dash: string) => (s.start === s.end ? `${s.start}` : `${s.start}${dash}${s.end}`);
     // A renamed file named by its old path shows and opens at its new one
@@ -523,24 +477,24 @@ export class Overview implements vscode.Disposable {
         mentions: spans.length ? spans.map((s) => `${file.path}:${span(s, '-')}`) : [file.path],
       };
     });
-    const changes = list.map((s) => review.stepChange(s));
+    const changes = list.map((s) => review.progress.stepChange(s));
     // How the steps hold to the plan approved in this window
-    const facts = await review.planFacts();
+    const facts = await review.plan.facts();
     const against = facts?.changes;
     const notBuilt = facts?.notBuilt ?? [];
-    const approvedFiles = review.approvedChangedSince();
-    const states = list.map((s) => review.stepState(s));
+    const approvedFiles = review.plan.changedFiles();
+    const states = list.map((s) => review.progress.stepState(s));
     // A step without changed files doesn't count toward progress
     const counted = list.map((s) => stepFiles(s, files).length > 0);
     const stale = list.filter((_, i) => changes[i]?.kind === 'stale').map((s) => s.id);
-    const tour = await review.tourSteps(present);
-    const found = currentStop(tour, review.tour);
+    const tour = await review.progress.tourSteps(present);
+    const found = currentStop(tour, review.progress.tour);
     const current = found?.step.stops[found.index];
     const at = found?.step;
     const next = at && !at.reviewed ? at : tour.find((t) => !t.reviewed && t.stops.length);
     const rest = tour.find((t) => !t.step);
     // In a draft plan, entries point at code as it is before the change, and at files it will add
-    const draft = review.planPhase === 'draft';
+    const draft = review.plan.phase === 'draft';
     const map = review.hunks && !draft ? changeMap(list, files, review.hunks) : undefined;
     // What the tests ran of each change on the map
     const tests = map && (await this.testRuns(review, rows));
@@ -557,7 +511,7 @@ export class Overview implements vscode.Disposable {
     const stepsAt = (file: string, line: number) => map?.find((f) => f.path === file)?.changes.find((c) => c.lines && line >= c.lines.start && line <= c.lines.end)?.steps ?? [];
     // Code a picture or a decision points at, with what the change does to it, opening as the step's entry on it if it
     // has one
-    const codeAt = (ref: CodeRef, step?: Step, keys: string[] = []) => {
+    const codeAt = (ref: CodeRef, step?: Step, keys: string[] = []): CodeView => {
       const state = codeState(ref, files, review.hunks, present);
       const entry = step ? step.code.findIndex((c) => fileOf(c.file) === fileOf(ref.file) && overlaps(c, ref)) : -1;
       return {
@@ -570,7 +524,7 @@ export class Overview implements vscode.Disposable {
       };
     };
     // Code before the change that a box the change removes points at, opening the diff where it was
-    const removedAt = (ref: CodeRef) => {
+    const removedAt = (ref: CodeRef): CodeView => {
       const hunks = review.hunks?.get(fileOf(ref.file));
       return {
         key: '',
@@ -608,7 +562,7 @@ export class Overview implements vscode.Disposable {
         : covered
           ? `Read ${covered.read} line${covered.read === 1 ? '' : 's'}${covered.generated ? ` · ${covered.generated} generated` : ''}`
           : review.coverageError && `Prereview can't work out which changes the steps cover: ${review.coverageError}`,
-      progress: review.progress(),
+      progress: review.progress.counts(),
       // Every change, with the steps that claim it and the stop it opens at
       map: map?.map((f, i) => ({
         path: f.path,
@@ -619,8 +573,6 @@ export class Overview implements vscode.Disposable {
             key: c.keys[0],
             line: c.lines?.start,
             lines: c.lines && span(c.lines, '–'),
-            added: c.added,
-            deleted: c.deleted,
             current: !!current && c.keys.includes(current.key),
             tests: t && { tested: t.tested, ran: t.ran, measured: t.measured, untested: t.untested.map((s) => span(s, '–')).join(', ') },
           };
@@ -643,7 +595,7 @@ export class Overview implements vscode.Disposable {
         // The step the tour is on, null for the changes no step claims
         step: at ? (at.step?.id ?? null) : undefined,
         next: next && (next.step ? `${next.number} ${next.step.title}` : 'Not in the walkthrough'),
-        started: !!review.tour.stop || review.tour.visited.length > 0,
+        started: !!review.progress.tour.stop || review.progress.tour.visited.length > 0,
         // Notes don't show while comments are turned off; the card then follows the tour
         notesOff: vscode.workspace.getConfiguration('comments').get<boolean>('visible') === false,
       },
@@ -761,7 +713,7 @@ export class Overview implements vscode.Disposable {
             recorded: s.recorded && codeView(s.recorded),
             state: states[i],
             // Whether files changed since the step was reviewed, not only its text
-            since: review.sinceReviewed(s).length > 0,
+            since: review.progress.sinceReviewed(s).length > 0,
             counted: counted[i],
             added: sizes?.added,
             deleted: sizes?.deleted,
@@ -831,8 +783,8 @@ export class Overview implements vscode.Disposable {
 
   private async highlight(file: string, snippet: string): Promise<string[]> {
     const ext = path.posix.extname(file).slice(1) || path.posix.basename(file);
-    const fence = '`'.repeat(Math.max(3, ...(snippet.match(/`+/g) ?? []).map((run) => run.length + 1)));
-    const html = await this.markdown(`${fence}${ext.toLowerCase()}\n${snippet}\n${fence}`);
+    const ticks = fence(snippet);
+    const html = await this.markdown(`${ticks}${ext.toLowerCase()}\n${snippet}\n${ticks}`);
     const code = /<code[^>]*>([\s\S]*?)<\/code>/.exec(html)?.[1];
     return code === undefined ? snippet.split('\n').map(escapeHtml) : splitLines(code.replace(/\n$/, ''));
   }
@@ -876,16 +828,16 @@ function stepLabel(review: Review, list: Step[], thread: Thread): ThreadView['st
   // While the walkthrough can't be read, its steps aren't known to be gone
   if (thread.file || thread.step === undefined || review.data.walkthrough === 'unreadable') return undefined;
   const i = list.findIndex((s) => s.id === thread.step);
-  if (i < 0) return { label: `About a removed step: ${review.handedOffTitle(thread.step) ?? thread.step}` };
+  if (i < 0) return { label: `About a removed step: ${review.handoff.stepTitle(thread.step) ?? thread.step}` };
   return { id: list[i].id, label: `Step ${i + 1} · ${list[i].title}` };
 }
 
 // Whether the review starts from the agent's plan, and where the plan stands: when the reviewer approved it in this
 // window, if so, and what its steps say, for an approval to be of the plan on screen
-function plan(review: Review) {
-  const phase = review.planPhase;
+function plan(review: Review): State['plan'] {
+  const phase = review.plan.phase;
   if (!phase) return undefined;
-  return { phase, approvedAt: review.approval?.at, hash: planHash(steps(review.data)) };
+  return { phase, approvedAt: review.plan.approval?.at, hash: planHash(steps(review.data)) };
 }
 
 // The code a step's pictures point at

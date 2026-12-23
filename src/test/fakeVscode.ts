@@ -336,8 +336,39 @@ export class Terminal {
   }
 }
 
+// A webview panel, whose page a test can open in jsdom with Page
+export class WebviewPanel {
+  title = '';
+  iconPath?: unknown;
+  visible = true;
+  readonly received = new EventEmitter<any>();
+  readonly posted = new EventEmitter<any>();
+  private readonly disposed = new EventEmitter<void>();
+  readonly onDidDispose = this.disposed.event;
+  readonly onDidChangeViewState = never;
+  readonly webview = {
+    html: '',
+    options: {},
+    cspSource: 'https://webview.test',
+    asWebviewUri: (uri: Uri) => uri.fsPath,
+    onDidReceiveMessage: this.received.event,
+    postMessage: async (message: unknown) => this.posted.fire(message),
+  };
+  reveal(): void {}
+  dispose(): void {
+    this.disposed.fire();
+  }
+}
+
 export const window = {
   terminals: [] as Terminal[],
+  // Every webview panel opened, the last one at the end
+  panels: [] as WebviewPanel[],
+  createWebviewPanel: () => {
+    const panel = new WebviewPanel();
+    window.panels.push(panel);
+    return panel;
+  },
   createTreeView: () => ({ dispose() {}, reveal: async () => {}, visible: false, selection: [], onDidChangeCheckboxState: never }),
   createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
   registerFileDecorationProvider: () => ({ dispose() {} }),

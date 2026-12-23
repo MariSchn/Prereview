@@ -56,6 +56,23 @@ test('a review change redraws only the threads it changed, and an edit survives 
     controller.editComment(unchanged);
     await controller.saveComment(unchanged);
     assert.strictEqual(one.comments[0].mode, fake.CommentMode.Preview);
+    // One that can't be saved is edited again with what was typed, as a comment VS Code opens another edit box for
+    const failing: ReviewComment = one.comments[0];
+    controller.editComment(failing);
+    failing.body = new fake.MarkdownString('typed') as any;
+    const file = fs.readFileSync(review.filePath, 'utf8');
+    fs.writeFileSync(review.filePath, '{');
+    await assert.rejects(controller.saveComment(failing), /so the change was not saved/);
+    const again: ReviewComment = one.comments[0];
+    assert.notStrictEqual(again, failing);
+    assert.deepStrictEqual([again.mode, (again.body as { value: string }).value], [fake.CommentMode.Editing, 'typed']);
+    fs.writeFileSync(review.filePath, file);
+    await controller.saveComment(again);
+    assert.deepStrictEqual([one.comments[0].mode, review.data.threads[0].comments[0].body], [fake.CommentMode.Preview, 'typed']);
+    // A comment that can't be saved fails, as VS Code then keeps the box and what is typed in it
+    const draft = (uri: unknown) => ({ thread: { uri, range: undefined, dispose: () => assert.fail('the box was closed') }, text: 'lost?' }) as any;
+    await assert.rejects(controller.createThread(draft(fake.Uri.file(path.join(root, 'gone.ts')))), /isn't in the review any more/);
+    await assert.rejects(controller.reply(draft(fake.Uri.file(path.join(root, 'a.ts')))), /isn't in the review any more/);
     controller.dispose();
     review.dispose();
     await review.idle();
@@ -131,7 +148,7 @@ test("the tour's notes sit above their code without a reply box, link mentions t
       JSON.stringify({ ...data, walkthrough: { steps: [{ id: 'c', title: 'Count', body: 'Counts to three.', attention: 'Off by one?', recorded: 'a.ts:3', code }] } }),
     );
     await review.refresh();
-    const [step] = await review.tourSteps();
+    const [step] = await review.progress.tourSteps();
     const notes = new WalkthroughNotes(fake.Uri.file('/media') as any);
     const before = fake.commentThreads.length;
     notes.show(review, step, 1, step.stops[0].key);
@@ -176,7 +193,7 @@ test("hints in a review diff name each entry's step, and the changes no step cla
     const data = JSON.parse(fs.readFileSync(review.filePath, 'utf8'));
     fs.writeFileSync(review.filePath, JSON.stringify({ ...data, walkthrough: { steps: [{ id: 'one', title: 'One', code: [{ file: 'a.ts', startLine: 3, endLine: 3, note: 'Shouts' }] }] } }));
     await review.refresh();
-    for (let i = 0; i < 100 && !review.coverage(); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+    for (let i = 0; i < 100 && !review.progress.coverage(); i++) await new Promise((resolve) => setTimeout(resolve, 50));
     const controller = new CommentsController(fake.Uri.file('/media') as any);
     controller.setReview(review);
     // The file on disk shows hints only while its review diff is on show
@@ -271,7 +288,7 @@ test('grouped by step, the tour selects its file under the current step, also wh
     let controller = new Controller({ workspaceState: state, extensionUri: fake.Uri.file(root) } as any);
     await controller.restored;
     const review = (await controller.open(filePath))!;
-    for (let i = 0; i < 100 && !review.coverage(); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+    for (let i = 0; i < 100 && !review.progress.coverage(); i++) await new Promise((resolve) => setTimeout(resolve, 50));
     const { tree, files } = controller as any;
     const revealed: string[] = [];
     tree.visible = true;
@@ -333,7 +350,7 @@ test('V on a stop walks the tour: a step is reviewed once each of its stops was 
     const controller = new Controller({ workspaceState: state, extensionUri: fake.Uri.file(root) } as any);
     await controller.restored;
     const review = (await controller.open(filePath))!;
-    for (let i = 0; i < 100 && !review.coverage(); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+    for (let i = 0; i < 100 && !review.progress.coverage(); i++) await new Promise((resolve) => setTimeout(resolve, 50));
     const step = (id: string) => steps(review.data).find((s) => s.id === id)!;
     const viewed = () => review.files.filter((f) => review.viewState(f) === 'viewed').map((f) => f.path);
     const run = (command: string) => fake.commands.executeCommand(`prereview.${command}`);
@@ -354,18 +371,18 @@ test('V on a stop walks the tour: a step is reviewed once each of its stops was 
     assert.strictEqual(fake.commentThreads.filter((t) => !t.disposed && t.label === 'Step 1 of 2 · One').length, 2);
     await run('nextStop');
     assert.deepStrictEqual(opened.slice(1), ['b.ts:3', 'a.ts:3']);
-    assert.strictEqual(review.stepState(step('one')), 'unreviewed');
+    assert.strictEqual(review.progress.stepState(step('one')), 'unreviewed');
     await run('nextStop');
     await run('nextStop');
     // Visited throughout, step one is reviewed and ticks b.ts, which no other step has changes in, and step two is next
-    assert.deepStrictEqual([review.stepState(step('one')), viewed(), opened.slice(3)], ['reviewed', ['b.ts'], ['b.ts:3', 'a.ts:15']]);
+    assert.deepStrictEqual([review.progress.stepState(step('one')), viewed(), opened.slice(3)], ['reviewed', ['b.ts'], ['b.ts:3', 'a.ts:15']]);
     await run('nextStop');
     assert.deepStrictEqual([viewed(), opened.at(-1)], [['a.ts', 'b.ts'], 'promo.ts:3']);
     await run('nextStop');
     assert.deepStrictEqual(viewed(), ['a.ts', 'b.ts', 'promo.ts']);
     // Undo takes back finishing the changes no step claims at once: its visits and the ticks
     await review.undo();
-    assert.deepStrictEqual([viewed(), (await review.tourSteps()).find((t) => !t.step)?.reviewed], [['a.ts', 'b.ts'], false]);
+    assert.deepStrictEqual([viewed(), (await review.progress.tourSteps()).find((t) => !t.step)?.reviewed], [['a.ts', 'b.ts'], false]);
     // Opening a file from Changed Files leaves the tour
     await run('openDiff');
     await settled();
