@@ -1,7 +1,7 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { FileNode, FolderNode, TreeNode, buildTree, flatten } from './fileTree';
-import { ChangedFile, Status } from './git';
+import { ChangedFile, REPOSITORY, Status } from './git';
 import { Review } from './review';
 import { FileInSteps, filesInSteps, stepFiles, uncoveredChanges } from './walkthrough';
 
@@ -57,8 +57,8 @@ export class FilesView implements vscode.TreeDataProvider<TreeNode<ChangedFile>>
     const review = this.review;
     const files = review ? review.files.filter((f) => !this.hideViewed || review.viewState(f) !== 'viewed') : [];
     const generated = files.filter((f) => f.generated);
-    const covered = review?.coverage();
-    const list = review?.placedSteps() ?? [];
+    const covered = review?.progress.coverage();
+    const list = review?.progress.placedSteps() ?? [];
     const inSteps = review ? filesInSteps(list, review.files, covered) : new Map<string, FileInSteps>();
     const groups = new Map<TreeNode<ChangedFile>, Group>();
     const group = (name: string, children: TreeNode<ChangedFile>[], info: Group): FolderNode<ChangedFile> => {
@@ -170,7 +170,8 @@ export class FilesView implements vscode.TreeDataProvider<TreeNode<ChangedFile>>
     const file = node.file;
     const state = review.viewState(file);
     const open = review.data.threads.filter((t) => t.file === file.path && !t.resolved).length;
-    const stats = file.added === undefined ? 'binary' : [file.added && `+${file.added}`, file.deleted && `−${file.deleted}`].filter(Boolean).join(' ');
+    const uncounted = file.mode === REPOSITORY ? 'git repository' : 'binary';
+    const stats = file.added === undefined ? uncounted : [file.added && `+${file.added}`, file.deleted && `−${file.deleted}`].filter(Boolean).join(' ');
     const item = new vscode.TreeItem(path.posix.basename(file.path));
     item.id = this.ids.get(node);
     item.resourceUri = vscode.Uri.from({ scheme: DECORATION_SCHEME, path: '/' + file.path, query: file.status });

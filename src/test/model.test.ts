@@ -13,6 +13,7 @@ import {
   ReviewDocument,
   Table,
   WALKTHROUGH_AGENT_INSTRUCTIONS,
+  WALKTHROUGH_INSTRUCTIONS,
   Walkthrough,
   agentPrompt,
   commentKind,
@@ -869,7 +870,7 @@ test('ReviewDocument writes the walkthrough after threads, with ids filled in, a
   const doc = new ReviewDocument(JSON.stringify({ checks: [], walkthrough: { steps, kept: true }, base: 'main', threads: [] }));
   const written = JSON.parse(doc.toString());
   assert.deepStrictEqual(Object.keys(written), ['agentInstructions', 'title', 'description', 'base', 'target', 'threads', 'walkthrough', 'checks']);
-  assert.strictEqual(written.agentInstructions, WALKTHROUGH_AGENT_INSTRUCTIONS);
+  assert.deepStrictEqual(written.agentInstructions, WALKTHROUGH_AGENT_INSTRUCTIONS);
   assert.deepStrictEqual(written.walkthrough, { steps: [{ id: (doc.data.walkthrough as Walkthrough).steps[0].id, title: 'One', code: ['a.ts'], extra: 1 }, steps[1]], kept: true });
   assert.strictEqual(new ReviewDocument(JSON.stringify({ base: 'main', threads: [] })).toString().includes('walkthrough'), false);
 });
@@ -895,8 +896,8 @@ test('ReviewDocument writes an entry on new lines in the form the agent gave, pa
     { file: 'a.ts', startLine: 20, note: 'n' },
     { file: 'a.ts', startLine: 22, endLine: 22 },
   ]);
-  // The instructions say when Prereview updates them, in words that fit the single-quoted segments they are built from
-  assert.ok(WALKTHROUGH_AGENT_INSTRUCTIONS.includes('their line numbers included (Prereview updates them only when the review is handed to you)'));
+  // The instructions say when Prereview updates them
+  assert.match(WALKTHROUGH_AGENT_INSTRUCTIONS.join('\n'), /their line numbers included \(Prereview updates them only when the review is handed to you\)/);
 });
 
 test('the empty walkthrough is added only on request, and only to a file without one', () => {
@@ -926,8 +927,15 @@ test('a plan is a draft unless the file says it is approved, and is written afte
   empty.addPlan();
   assert.deepStrictEqual(JSON.parse(empty.toString()).walkthrough, { steps: [] });
   // The plan's instructions come before the walkthrough's, which they build on
-  assert.ok(PLAN_AGENT_INSTRUCTIONS.includes(PLAN_INSTRUCTIONS + ' If `walkthrough.steps` is empty'));
-  assert.ok(PLAN_AGENT_INSTRUCTIONS.endsWith(WALKTHROUGH_AGENT_INSTRUCTIONS.slice(WALKTHROUGH_AGENT_INSTRUCTIONS.indexOf('If `walkthrough.steps` is empty'))));
+  const from = (instructions: string[], first: string) => instructions.slice(instructions.indexOf(first));
+  assert.deepStrictEqual(from(PLAN_AGENT_INSTRUCTIONS, PLAN_INSTRUCTIONS[0]), [...PLAN_INSTRUCTIONS, ...from(WALKTHROUGH_AGENT_INSTRUCTIONS, WALKTHROUGH_INSTRUCTIONS[0])]);
+});
+
+test("the instructions are written in lines that agents' tools read whole", () => {
+  for (const file of [{}, { walkthrough: { steps: [] } }, { plan: 'draft', walkthrough: { steps: [] } }]) {
+    const text = new ReviewDocument(JSON.stringify({ base: 'main', threads: [], ...file })).toString();
+    assert.ok(text.length > 4000 && Math.max(...text.split('\n').map((l) => l.length)) < 1500);
+  }
 });
 
 test('reviewMarkdown shows a plan with its phase, and how its steps hold to the plan approved in the window', () => {
@@ -950,7 +958,7 @@ test('a file needs writing again when its instructions are not the ones for it, 
     [
       rewrite({ agentInstructions: AGENT_INSTRUCTIONS }),
       rewrite({ agentInstructions: 'old' }),
-      rewrite({ agentInstructions: AGENT_INSTRUCTIONS.replace(CHECKS_INSTRUCTIONS + ' ', '') }),
+      rewrite({ agentInstructions: AGENT_INSTRUCTIONS.filter((l) => !CHECKS_INSTRUCTIONS.includes(l)) }),
       rewrite({ agentInstructions: AGENT_INSTRUCTIONS, walkthrough: { steps: [] } }),
       rewrite({ agentInstructions: WALKTHROUGH_AGENT_INSTRUCTIONS, walkthrough: { steps: [{ id: 'a' }, { id: 3 }] } }),
       rewrite({ agentInstructions: WALKTHROUGH_AGENT_INSTRUCTIONS, walkthrough: { steps: [{ title: 'No id' }] } }),

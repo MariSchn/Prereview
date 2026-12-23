@@ -7,16 +7,13 @@ import * as path from 'path';
 import { test } from 'node:test';
 import * as fake from './fakeVscode';
 import {
-  CheckRow,
   Checks,
-  CheckTone,
   Run,
   agentText,
   approvalDialog,
   checkRow,
   checkShell,
   checksSummary,
-  codeVersion,
   exitOutcome,
   failureDraft,
   pathRefusal,
@@ -25,11 +22,14 @@ import {
   unreportedRow,
   withRun,
 } from '../checks';
+import { codeState } from '../code';
 import { Controller } from '../controller';
 import { git, gitVersion, hasAttrSource } from '../git';
 import { Check, tildify } from '../model';
-import { Review, checkApprovalsKey, checkReportsKey, createReview, deleteReview } from '../review';
+import { Review, createReview, deleteReview } from '../review';
 import { allReviews } from '../reviewsView';
+import { checkApprovalsKey, checkReportsKey } from '../state';
+import { CheckRow, CheckTone } from '../webview/protocol';
 
 const GIT = [2, 54];
 
@@ -54,7 +54,7 @@ test('the code version changes with the code and its modes, but not when it is s
   const r = await repo({ 'old.txt': 'same\n', 'run.sh': 'echo\n' });
   try {
     await git(r.root, ['checkout', '-qb', 'feat']);
-    const version = () => codeVersion(r.root, { base: 'main', target: null }, GIT);
+    const version = async () => (await codeState(r.root, { base: 'main', target: null }, GIT)).version;
     const start = await version();
     r.write('a.txt', 'a\n');
     assert.notStrictEqual(await version(), start);
@@ -170,6 +170,10 @@ test("the open review's reports are stamped from the file just read, and its row
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepStrictEqual(await tones(), ['reported']);
     await taking;
+    // The version is the one its refresh took, so git isn't asked for it a second time
+    await git(r.root, ['branch', '-m', 'main', 'gone']);
+    await checks.update(open);
+    assert.deepStrictEqual([await tones(), (await checks.view(open)).error], [['reported'], undefined]);
     open.dispose();
     await open.idle();
   } finally {
@@ -352,6 +356,7 @@ async function running(checks: object[], base: Record<string, string> = { 'a.ts'
   await checker.read([], review);
   fs.writeFileSync(review.filePath, JSON.stringify({ ...JSON.parse(fs.readFileSync(review.filePath, 'utf8')), checks }));
   review.dispose();
+  await review.idle();
   review = await Review.load(review.filePath, state, r.root);
   await checker.update(review);
   fake.dialogs.length = 0;
@@ -784,6 +789,7 @@ test('the check before the first run catches an edit made while the dialog was o
     fake.endTask(first, 0);
     await until(() => !t.checks['jobs'].length);
     await git(t.root, ['branch', '-m', 'gone', 'main']);
+    await t.review.refresh();
     await t.checks.update(t.review);
     assert.deepStrictEqual((await t.rows())[0].slice(2), ['neutral', "No result · Prereview couldn't read the code after the run"]);
   } finally {
@@ -854,6 +860,10 @@ test('pinned commands show in every review of the repository, run only with each
     await t.checks.pin(another);
     assert.deepStrictEqual(await rows(another), [['sh ci.sh', 'pending', 'Not reported by the agent', true]]);
     assert.deepStrictEqual((await t.checks.view(another)).edits, [{ file: 'ci.sh', label: 'ci.sh', detail: undefined }]);
+    // A refresh then works out the version, so the checks don't ask git for it again
+    assert.strictEqual(another.version, undefined);
+    await another.refresh();
+    assert.ok(another.version);
     another.dispose();
     await another.idle();
 
@@ -891,6 +901,7 @@ test('a review without a checkout to run in says why, and Run is off', async () 
     assert.strictEqual((await checks.view(elsewhere)).hint, undefined);
     fs.writeFileSync(elsewhere.filePath, JSON.stringify({ ...JSON.parse(fs.readFileSync(elsewhere.filePath, 'utf8')), checks: [{ name: 'Tests', command: 'npm test', result: 'passed' }] }));
     elsewhere.dispose();
+    await elsewhere.idle();
     const loaded = await Review.load(elsewhere.filePath, state, r.root);
     assert.strictEqual((await checks.view(loaded)).hint, 'Check out agent in a worktree to run its checks');
     loaded.dispose();

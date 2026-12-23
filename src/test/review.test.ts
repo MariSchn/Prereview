@@ -219,6 +219,7 @@ test('a review file that is not valid JSON keeps the review open on what was las
     const reopened = await Review.load(review.filePath, state);
     assert.deepStrictEqual([!!reopened.fileError, reopened.data.threads.map((t) => t.comments[0].body)], [true, ['general']]);
     reopened.dispose();
+    await reopened.idle();
     const [entry] = await listReviews(r.root);
     assert.deepStrictEqual([entry.data.base, entry.data.target, entry.error?.line], ['main', null, 1]);
     fs.writeFileSync(review.filePath, JSON.stringify({ base: 'main', target: null, threads: [] }));
@@ -226,6 +227,121 @@ test('a review file that is not valid JSON keeps the review open on what was las
     assert.strictEqual(review.fileError, undefined);
     review.dispose();
     await review.idle();
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('a change waits a moment for an agent writing the review file, and replaces the file in one step', async () => {
+  const r = await repo({ 'a.ts': lines('one') });
+  try {
+    r.write('a.ts', lines('two'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    await review.addThread({}, 'general');
+    const whole = fs.readFileSync(review.filePath, 'utf8');
+    fs.writeFileSync(review.filePath, whole.slice(0, whole.length / 2));
+    setTimeout(() => fs.writeFileSync(review.filePath, whole), 300);
+    await review.reply(review.data.threads[0].id, 'more');
+    assert.deepStrictEqual([review.fileError, onDisk(review).threads[0].comments.length], [undefined, 2]);
+
+    // Another name of the file as it is now keeps that text only if the file isn't written into
+    const before = path.join(r.root, 'before.json');
+    fs.linkSync(review.filePath, before);
+    const text = fs.readFileSync(before, 'utf8');
+    await review.reply(review.data.threads[0].id, 'and more');
+    assert.strictEqual(fs.readFileSync(before, 'utf8'), text);
+    assert.deepStrictEqual(fs.readdirSync(path.dirname(review.filePath)).sort(), ['.gitignore', path.basename(review.filePath)]);
+    review.dispose();
+    await review.idle();
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('comments an agent drops by writing back an older copy are put back, but not ones deleted in another window or of a review that ended', async () => {
+  const r = await repo({ 'a.ts': lines('one') });
+  try {
+    r.write('a.ts', lines('two'));
+    const state = new fake.Memento();
+    const review = await Review.open(r.root, 'main', null, state);
+    await review.addThread({ file: 'a.ts', startLine: 1, endLine: 1 }, 'first');
+    const [first] = review.data.threads;
+    const read = onDisk(review);
+    await review.reply(first.id, 'more');
+    await review.addThread({}, 'second');
+    const bodies = () => onDisk(review).threads.map((t: any) => [t.id === first.id, t.comments.map((c: any) => c.body)]);
+    const answered = () => {
+      const copy = structuredClone(read);
+      copy.threads[0].comments.push({ author: 'agent', body: 'answer' });
+      fs.writeFileSync(review.filePath, JSON.stringify(copy));
+    };
+    fake.warnings.length = 0;
+    answered();
+    await review.refresh();
+    const back = [[true, ['first', 'answer', 'more']], [false, ['second']]];
+    assert.deepStrictEqual([bodies(), review.data.threads.map((t) => t.comments.length)], [back, [3, 1]]);
+    assert.match(fake.warnings.join('\n'), /without 2 of your comments, .* put them back\./);
+    // Also when the reviewer's next comment is what finds the older copy
+    answered();
+    await review.addThread({}, 'third');
+    assert.deepStrictEqual(bodies(), [...back, [false, ['third']]]);
+
+    // Another window deletes a comment and leaves the rest as it is
+    const other = await Review.load(review.filePath, state);
+    await other.deleteComment(first.id, other.data.threads[0].comments[2].id);
+    await review.refresh();
+    assert.deepStrictEqual(bodies(), [[true, ['first', 'answer']], [false, ['second']], [false, ['third']]]);
+
+    // Two at once, with an answer of the agent's
+    await other.deleteComment(first.id, first.comments[0].id);
+    await other.deleteComment(other.data.threads[1].id, other.data.threads[1].comments[0].id);
+    const now = onDisk(review);
+    now.threads.at(-1).comments.push({ author: 'agent', body: 'done' });
+    fs.writeFileSync(review.filePath, JSON.stringify(now));
+    await review.refresh();
+    assert.deepStrictEqual(bodies(), [[true, ['answer']], [false, ['third', 'done']]]);
+
+    // Finished there, and started again
+    await deleteReview(review.filePath, state);
+    await review.refresh();
+    fs.writeFileSync(review.filePath, JSON.stringify({ title: 'New', base: 'main', target: null, threads: [] }));
+    await review.refresh();
+    assert.deepStrictEqual([review.data.title, bodies()], ['New', []]);
+    for (const each of [review, other]) {
+      each.dispose();
+      await each.idle();
+    }
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('comments an agent drops while the review is closed are put back when it is opened, unless a new review took its place', async () => {
+  const r = await repo({ 'a.ts': lines('one') });
+  try {
+    const state = new fake.Memento();
+    const review = await Review.open(r.root, 'main', null, state);
+    const read = onDisk(review);
+    await review.addThread({}, 'first');
+    review.dispose();
+    await review.idle();
+    const opened = async (written: object) => {
+      fs.writeFileSync(review.filePath, JSON.stringify({ ...read, ...written }));
+      const again = await Review.load(review.filePath, state, r.root);
+      again.dispose();
+      await again.idle();
+      return onDisk(again).threads.flatMap((t: any) => t.comments.map((c: any) => c.body));
+    };
+    const threads = [{ id: 'theirs', resolved: false, comments: [{ author: 'agent', body: 'look' }] }];
+    assert.deepStrictEqual(await opened({ title: 'Titled since', threads }), ['look', 'first']);
+    assert.deepStrictEqual(await opened({ title: 'Titled since', threads: [] }), ['first']);
+    assert.deepStrictEqual(await opened({ title: 'Another', threads: [] }), []);
+    // One without a title is told apart by its id
+    assert.deepStrictEqual(await opened({ title: '', threads }), ['look']);
+    assert.deepStrictEqual(await opened({ id: 'new', title: '', threads: [] }), []);
+    const mine = [{ id: 'mine', comments: [{ id: 'm', author: REVIEWER, body: 'mine' }] }];
+    assert.deepStrictEqual(await opened({ id: 'new', title: '', threads: mine }), ['mine']);
+    assert.deepStrictEqual(await opened({ id: 'newer', title: '', threads: [] }), []);
   } finally {
     r.cleanup();
   }
@@ -316,17 +432,28 @@ function refreshes(review: Review, delay = 0): () => number {
   return () => runs;
 }
 
-test('steady file activity delays a refresh only for so long', async () => {
+test('steady file activity delays a refresh only for so long', async (t) => {
   const r = await repo({ 'a.ts': lines('one') });
   try {
-    r.write('a.ts', lines('two'));
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
     const runs = refreshes(review);
-    for (const end = Date.now() + 2000; Date.now() < end; await sleep(100)) {
-      r.write('a.ts', lines('two', `${Date.now()}`));
-      fake.touch(path.join(r.root, 'a.ts'));
-    }
-    assert.ok(runs() >= 1, `refreshed ${runs()} times`);
+    // It waits longer after a slow refresh
+    (review as any).cost = 0;
+    const flush = t.mock.method(review as any, 'flush');
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+    const touch = (times: number) => {
+      for (let i = 0; i < times; i++) {
+        r.write('a.ts', lines('two', `${i}`));
+        fake.touch(path.join(r.root, 'a.ts'));
+        t.mock.timers.tick(100);
+      }
+      return flush.mock.callCount();
+    };
+    assert.deepStrictEqual([touch(14), touch(1)], [0, 1]);
+    t.mock.timers.reset();
+    await (review as any).flushed;
+    await review.idle();
+    assert.strictEqual(runs(), 1);
     review.dispose();
     await review.idle();
   } finally {
@@ -369,6 +496,96 @@ test('ignored files never refresh, and code changed in the background waits for 
   }
 });
 
+test('a version of a file that git no longer has says so instead of showing as empty', async () => {
+  const r = await repo({ 'a.ts': lines('one') });
+  try {
+    const text = (uri: unknown) => contentProvider.provideTextDocumentContent(uri as any);
+    r.write('a.ts', lines('one', 'two'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    await review.setViewed(review.files, true);
+    r.write('a.ts', lines('one', 'two', 'three'));
+    await review.refresh();
+    const [snapshot] = review.sinceViewedUris(review.files[0])!;
+    await git(r.root, ['prune', '--expire=now']);
+    assert.match(await text(snapshot), /^Prereview can't show this version of the file\./);
+    review.dispose();
+    await review.idle();
+
+    await git(r.root, ['checkout', '-qb', 'feature']);
+    await git(r.root, ['commit', '-qam', 'feature']);
+    await git(r.root, ['checkout', '-q', 'main']);
+    const branch = await Review.open(r.root, 'main', 'feature', new fake.Memento());
+    assert.deepStrictEqual([await text(branch.headUri('a.ts')), await text(branch.headUri('nope.ts'))], [lines('one', 'two', 'three'), '']);
+    await git(r.root, ['branch', '-qD', 'feature']);
+    assert.match(await text(branch.headUri('a.ts')), /"feature" isn't a branch, tag or commit/);
+    branch.dispose();
+    await branch.idle();
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('when git fails, the review stays on the changes it last loaded and asks again, and a hand-off meanwhile flags nothing', async () => {
+  const r = await repo({ 'a.ts': lines('one') });
+  const original = gitModule.changedFiles;
+  let failing = false;
+  try {
+    (gitModule as any).changedFiles = (...args: Parameters<typeof original>) => (failing ? Promise.reject(new Error('git is stuck')) : original(...args));
+    r.write('a.ts', lines('two'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    const paths = () => review.files.map((f) => f.path);
+    failing = true;
+    await review.refresh();
+    assert.deepStrictEqual([review.changesError, paths()], ['git is stuck', ['a.ts']]);
+    r.write('b.ts', lines('new'));
+    failing = false;
+    await until(() => review.changesError === undefined);
+    assert.deepStrictEqual(paths(), ['a.ts', 'b.ts']);
+
+    failing = true;
+    await review.refresh();
+    await review.handoff.prepare('agent');
+    failing = false;
+    await review.refresh();
+    assert.deepStrictEqual([!!review.handoff.at, review.handoff.changedFiles()], [true, []]);
+    review.dispose();
+    await review.idle();
+
+    // Not even once loaded, so there is nothing to compare with later
+    failing = true;
+    const unloaded = await Review.load(review.filePath, new fake.Memento());
+    await unloaded.handoff.prepare('agent');
+    assert.deepStrictEqual([unloaded.changesError, unloaded.handoff.at], ['git is stuck', undefined]);
+    unloaded.dispose();
+    await unloaded.idle();
+  } finally {
+    (gitModule as any).changedFiles = original;
+    r.cleanup();
+  }
+});
+
+test('a hand-off takes in what changed just before it, also while the window is in the background', async () => {
+  const r = await repo({ 'a.ts': lines('one') });
+  try {
+    r.write('a.ts', lines('two'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    for (const [file, focused] of [['b.ts', true], ['c.ts', false]] as const) {
+      fake.setFocused(focused);
+      r.write(file, lines('new'));
+      fake.touch(path.join(r.root, file));
+      await review.handoff.prepare('agent');
+      assert.ok(review.files.some((f) => f.path === file), `${file} is in the review`);
+      await review.refresh();
+      assert.deepStrictEqual(review.handoff.changedFiles(), []);
+    }
+    review.dispose();
+    await review.idle();
+  } finally {
+    fake.setFocused(true);
+    r.cleanup();
+  }
+});
+
 test("the extension's own write does not redraw the views a second time", async () => {
   const r = await repo({ 'a.ts': lines('one') });
   try {
@@ -401,7 +618,7 @@ test('a reply waits for at most the refresh that is running, however busy the fi
     let busy = true;
     const stream = (async () => {
       while (busy) {
-        r.write('a.ts', lines('two', `${Date.now()}`));
+        // Not written, which fails on Windows while git reads the file
         fake.touch(path.join(r.root, 'a.ts'));
         await sleep(400);
       }
@@ -523,6 +740,7 @@ test('a review opened from a linked worktree notices branches move, though their
     await sleep(800);
     assert.deepStrictEqual(review.files.map((f) => f.path), ['b.ts']);
     review.dispose();
+    await review.idle();
   } finally {
     await git(r.root, ['worktree', 'remove', '--force', linked]).catch(() => undefined);
     removeDir(linked);
@@ -613,6 +831,7 @@ test("a review of a worktree's branch is kept in that worktree, and found from t
     const review = await Review.load(filePath, new fake.Memento(), root);
     assert.deepStrictEqual([review.targetDir, review.files.map((f) => [f.path, f.added])], [worktree, [['a.ts', 1]]]);
     review.dispose();
+    await review.idle();
     // Starting the same review again opens this one, and one kept in the main checkout is found too
     assert.strictEqual(await createReview(root, 'main', 'agent', new fake.Memento()), filePath);
     const older = await createReview(root, 'main', null, new fake.Memento());
@@ -627,6 +846,167 @@ test("a review of a worktree's branch is kept in that worktree, and found from t
     await git(root, ['worktree', 'remove', '--force', worktree]).catch(() => undefined);
     removeDir(worktree);
     r.cleanup();
+  }
+});
+
+test("a review of a worktree's branch runs no program the worktree picks in its .gitattributes or its .git", async (t) => {
+  if (!gitModule.hasAttrSource(await gitModule.gitVersion())) return t.skip('git before 2.41');
+  const r = await repo({ 'a.ts': lines('one') });
+  const [worktree, evil, ran] = ['agent', 'evil', 'ran'].map((name) => `${r.root}-${name}`);
+  try {
+    await git(r.root, ['config', 'filter.evil.clean', `touch "${ran}"; cat`]);
+    await git(r.root, ['worktree', 'add', '-q', '-b', 'agent', worktree]);
+    fs.writeFileSync(path.join(worktree, '.gitattributes'), '* filter=evil\n');
+    fs.writeFileSync(path.join(worktree, 'a.ts'), lines('one', 'two'));
+    const filePath = await createReview(r.root, 'main', 'agent', new fake.Memento());
+    const step = { id: 's1', title: 'Two', body: '', code: [{ file: 'a.ts', startLine: 2, endLine: 2 }] };
+    fs.writeFileSync(filePath, JSON.stringify({ ...JSON.parse(fs.readFileSync(filePath, 'utf8')), walkthrough: { steps: [step] } }));
+    const review = await Review.load(filePath, new fake.Memento(), r.root);
+    const use = async () => {
+      await review.refresh();
+      await review.setViewed(review.files, true);
+      await review.handoff.prepare('agent');
+      assert.deepStrictEqual([review.changesError, review.coverageError, review.files.map((f) => f.path)], [undefined, undefined, ['.gitattributes', 'a.ts']]);
+      assert.ok(!fs.existsSync(ran));
+    };
+    await use();
+    // A git dir of the agent's own, whose configuration runs a program for every file
+    await git(r.root, ['init', '-q', evil]);
+    await git(evil, ['config', 'filter.evil.clean', `touch "${ran}"; cat`]);
+    fs.writeFileSync(path.join(evil, '.git', 'info', 'attributes'), '* filter=evil\n');
+    // Removed first: Git for Windows hides .git, and a hidden file can't be overwritten there
+    fs.rmSync(path.join(worktree, '.git'));
+    fs.writeFileSync(path.join(worktree, '.git'), `gitdir: ${path.join(evil, '.git')}\n`);
+    fs.writeFileSync(path.join(worktree, 'a.ts'), lines('one', 'two', 'three'));
+    await use();
+    review.dispose();
+    await review.idle();
+  } finally {
+    for (const dir of [worktree, evil, ran]) removeDir(dir);
+    r.cleanup();
+  }
+});
+
+test('a repository that keeps its git dir elsewhere, and a worktree moved by hand, are reviewed where they are', async () => {
+  const r = await repo({ 'a.ts': lines('one') });
+  const [gitDir, worktree, moved] = ['git', 'agent', 'moved'].map((name) => `${r.root}-${name}`);
+  try {
+    await git(r.root, ['init', '-q', `--separate-git-dir=${gitDir}`]);
+    await git(r.root, ['worktree', 'add', '-q', '-b', 'agent', worktree]);
+    fs.renameSync(worktree, moved);
+    fs.writeFileSync(path.join(moved, 'c.ts'), lines('c'));
+    await git(r.root, ['checkout', '-qb', 'feature']);
+    r.write('a.ts', lines('one', 'two'));
+    await git(r.root, ['commit', '-qam', 'two']);
+    r.write('b.ts', lines('b'));
+    for (const [root, target, dir, files] of [
+      [r.root, null, r.root, ['a.ts', 'b.ts']],
+      [r.root, 'feature', undefined, ['a.ts']],
+      [moved, null, moved, ['c.ts']],
+    ] as const) {
+      const review = await Review.open(root, 'main', target, new fake.Memento());
+      assert.deepStrictEqual([review.changesError, review.targetDir, review.files.map((f) => f.path)], [undefined, dir, files]);
+      review.dispose();
+      await review.idle();
+    }
+  } finally {
+    r.cleanup();
+    for (const dir of [gitDir, worktree, moved]) removeDir(dir);
+  }
+});
+
+test('a second edit to a changed .gitattributes groups the files it now marks', async () => {
+  const r = await repo({ 'a.snap': lines('one') });
+  try {
+    r.write('a.snap', lines('two'));
+    r.write('.gitattributes', lines('# none'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    const generated = () => review.files.filter((f) => f.generated).map((f) => f.path);
+    assert.deepStrictEqual(generated(), []);
+    r.write('.gitattributes', lines('*.snap linguist-generated'));
+    await review.refresh();
+    assert.deepStrictEqual(generated(), ['a.snap']);
+    review.dispose();
+    await review.idle();
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('the changes since a submodule was viewed go from one commit to the other, also in a review of commits', async () => {
+  const lib = await repo({});
+  const r = await repo({ 'a.ts': lines('one') });
+  try {
+    const sub = path.join(r.root, 'lib');
+    const move = async (message: string) => {
+      await git(sub, ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', message]);
+      await git(r.root, ['add', 'lib']);
+      await git(r.root, ['commit', '-qm', message]);
+      return (await git(sub, ['rev-parse', 'HEAD'])).trim();
+    };
+    await git(r.root, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', lib.root, 'lib']);
+    await git(r.root, ['commit', '-qm', 'lib']);
+    await git(r.root, ['checkout', '-q', '-b', 'feature']);
+    for (const checkedOut of [true, false]) {
+      const before = await move('before');
+      if (!checkedOut) await git(r.root, ['checkout', '-q', 'main']);
+      const review = await Review.open(r.root, 'main', 'feature', new fake.Memento());
+      await review.setViewed(review.files, true);
+      if (!checkedOut) await git(r.root, ['checkout', '-q', 'feature']);
+      const after = await move('after');
+      if (!checkedOut) await git(r.root, ['checkout', '-q', 'main']);
+      await review.refresh();
+      const file = review.files.find((f) => f.path === 'lib')!;
+      const texts = await Promise.all(review.sinceViewedUris(file)!.map((uri) => contentProvider.provideTextDocumentContent(uri as any)));
+      assert.deepStrictEqual(texts.map((text) => /at commit (\w+)/.exec(text)?.[1]), [before, after]);
+      review.dispose();
+      await review.idle();
+    }
+  } finally {
+    r.cleanup();
+    lib.cleanup();
+  }
+});
+
+test('a folder that is a git repository of its own is one added file showing its commit, unless it is a worktree', async () => {
+  const r = await repo({ 'a.ts': lines('one') });
+  const lib = await repo({});
+  try {
+    const head = async (dir: string) => (await git(dir, ['rev-parse', 'HEAD'])).trim();
+    const text = (uri: unknown) => contentProvider.provideTextDocumentContent(uri as any);
+    await git(r.root, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', lib.root, 'lib']);
+    await git(r.root, ['commit', '-qm', 'lib']);
+    await git(r.root, ['worktree', 'add', '-q', '-b', 'agent', 'trees/agent']);
+    r.write('new/app/main.ts', lines('x'));
+    await git(path.join(r.root, 'new/app'), ['init', '-q', '-b', 'main']);
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    const view = new FilesView();
+    view.review = review;
+    const rows = async () => {
+      view.refresh();
+      return Promise.all(
+        review.files.map(async (f) => [f.status, f.path, view.getTreeItem(view.nodeOf(f.path)!).description, ...(await Promise.all(review.diffUris(f).map(text)))]),
+      );
+    };
+    const rest = "Its files aren't part of this review.\n";
+    assert.deepStrictEqual(await rows(), [['A', 'new/app', 'git repository', '', `A git repository of its own.\n${rest}`]]);
+
+    // Ticked as viewed, it shows as changed once something is committed in it
+    await review.setViewed(review.files, true);
+    const commit = ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'next'];
+    const before = await head(path.join(r.root, 'lib'));
+    for (const dir of ['new/app', 'lib']) await git(path.join(r.root, dir), commit);
+    await review.refresh();
+    const at = async (dir: string) => `A git repository of its own, at commit ${await head(path.join(r.root, dir))}.\n${rest}`;
+    assert.deepStrictEqual(await rows(), [
+      ['M', 'lib', '+1 −1', `A git repository of its own, at commit ${before}.\n${rest}`, await at('lib')],
+      ['A', 'new/app', 'changed since viewed · git repository', '', await at('new/app')],
+    ]);
+    review.dispose();
+    await review.idle();
+  } finally {
+    r.cleanup();
+    lib.cleanup();
   }
 });
 
@@ -646,6 +1026,7 @@ test("a submodule's changes are reviewed in the submodule, and its review is lis
     const review = await Review.load(filePath, new fake.Memento(), sub);
     assert.deepStrictEqual(review.files.map((f) => [f.path, f.added]), [['lib.ts', 1]]);
     review.dispose();
+    await review.idle();
     // A branch checked out in the submodule itself is reviewed there, not in its git dir
     await git(sub, ['checkout', '-q', '-b', 'feature']);
     fs.writeFileSync(path.join(sub, 'new.ts'), lines('new'));
@@ -656,6 +1037,7 @@ test("a submodule's changes are reviewed in the submodule, and its review is lis
     const onBranch = await Review.load(branchReview, new fake.Memento(), sub);
     assert.deepStrictEqual(onBranch.files.map((f) => [f.path, f.added]), [['new.ts', 1]]);
     onBranch.dispose();
+    await onBranch.idle();
     // The repository's own reviews are still its own
     assert.strictEqual(await reviewRoot(root, await createReview(root, 'main', null, new fake.Memento())), root);
   } finally {
@@ -681,6 +1063,7 @@ test('a review kept in another checkout reads the replies written there', async 
     await sleep(600);
     assert.strictEqual(review.data.threads[0].comments.length, 2);
     review.dispose();
+    await review.idle();
   } finally {
     await git(root, ['worktree', 'remove', '--force', worktree]).catch(() => undefined);
     removeDir(worktree);
@@ -739,10 +1122,12 @@ test('agent replies are new until their thread is looked at, and replies already
     await review.refresh();
     assert.strictEqual(review.unread(review.data.threads[0]), 1);
     review.dispose();
+    await review.idle();
     // A review opened for the first time doesn't count replies that were already there as new
     const fresh = await Review.load(review.filePath, new fake.Memento(), r.root);
     assert.deepStrictEqual([fresh.unread(fresh.data.threads[0]), fresh.commentTime(fresh.data.threads[0], fresh.data.threads[0].comments[1])], [0, undefined]);
     fresh.dispose();
+    await fresh.idle();
   } finally {
     r.cleanup();
   }
@@ -779,23 +1164,23 @@ test('what changed since a comment and since the hand-off is kept, and lock file
     r.write('package-lock.json', '{}\n');
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
     await review.addThread({ file: 'a.ts', startLine: 2, endLine: 2 }, 'why two?');
-    await review.handOff();
-    assert.deepStrictEqual([review.sinceCommentUris(review.data.threads[0]), review.changedSinceHandoff()], [undefined, []]);
+    await review.handoff.prepare('agent');
+    assert.deepStrictEqual([review.sinceCommentUris(review.data.threads[0]), review.handoff.changedFiles()], [undefined, []]);
     r.write('a.ts', lines('one', 'two', 'three'));
     r.write('b.ts', lines('y'));
     await review.refresh();
     const [before] = review.sinceCommentUris(review.data.threads[0])!;
     assert.strictEqual(await contentProvider.provideTextDocumentContent(before as any), lines('one', 'two'));
-    assert.deepStrictEqual(review.changedSinceHandoff().map((f) => f.path), ['a.ts', 'b.ts']);
-    const [handedOff] = review.sinceHandoffUris(review.files.find((f) => f.path === 'b.ts')!)!;
+    assert.deepStrictEqual(review.handoff.changedFiles().map((f) => f.path), ['a.ts', 'b.ts']);
+    const [handedOff] = review.handoff.uris(review.files.find((f) => f.path === 'b.ts')!)!;
     assert.strictEqual(await contentProvider.provideTextDocumentContent(handedOff as any), '');
     assert.deepStrictEqual(review.files.filter((f) => f.generated).map((f) => f.path), ['package-lock.json']);
     // Changed back to its base version, a file leaves the diff but still changed since the hand-off
     r.write('a.ts', lines('one'));
     await review.refresh();
-    const changed = review.changedSinceHandoff();
+    const changed = review.handoff.changedFiles();
     assert.deepStrictEqual(changed.map((f) => f.path), ['b.ts', 'a.ts']);
-    const [was, now] = review.sinceHandoffUris(changed[1])!;
+    const [was, now] = review.handoff.uris(changed[1])!;
     const text = (uri: unknown) => contentProvider.provideTextDocumentContent(uri as any);
     assert.deepStrictEqual([await text(was), await text(now)], [lines('one', 'two'), lines('one')]);
     review.dispose();
@@ -815,9 +1200,9 @@ test("a review agent gets this version's instructions and where threads are now,
     fs.writeFileSync(review.filePath, JSON.stringify({ ...onDisk(review), agentInstructions: 'old' }));
     r.write('a.ts', lines('x', 'y', 'a', 'b', 'c'));
     await review.refresh();
-    await review.handOffToReviewAgent();
+    await review.handoff.prepare('reviewAgent');
     const after = onDisk(review);
-    assert.deepStrictEqual([after.agentInstructions, after.threads[0].startLine, review.handedOff], [AGENT_INSTRUCTIONS, 5, undefined]);
+    assert.deepStrictEqual([after.agentInstructions, after.threads[0].startLine, review.handoff.at], [AGENT_INSTRUCTIONS, 5, undefined]);
     review.dispose();
     await review.idle();
   } finally {
@@ -831,22 +1216,22 @@ test('a hand-off writes a file with out-of-date instructions or missing step ids
     r.write('a.ts', lines('new'));
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
     const before = fs.readFileSync(review.filePath, 'utf8');
-    await review.handOff();
+    await review.handoff.prepare('agent');
     assert.strictEqual(fs.readFileSync(review.filePath, 'utf8'), before);
     fs.writeFileSync(review.filePath, JSON.stringify({ ...onDisk(review), agentInstructions: 'old' }));
     await review.refresh();
-    await review.handOff();
-    assert.strictEqual(onDisk(review).agentInstructions, AGENT_INSTRUCTIONS);
+    await review.handoff.prepare('agent');
+    assert.deepStrictEqual(onDisk(review).agentInstructions, AGENT_INSTRUCTIONS);
     // An agent that added the key itself gets the walkthrough instructions, and its step an id
     fs.writeFileSync(review.filePath, JSON.stringify({ ...onDisk(review), walkthrough: { steps: [{ title: 'A', code: ['a.ts'] }] } }));
     await review.refresh();
-    await review.handOff();
+    await review.handoff.prepare('agent');
     const after = onDisk(review);
     assert.deepStrictEqual([after.agentInstructions, after.walkthrough.steps[0].id], [WALKTHROUGH_AGENT_INSTRUCTIONS, review.data.walkthrough !== 'unreadable' && review.data.walkthrough?.steps[0].id]);
     const broken = JSON.stringify({ ...after, agentInstructions: 'old' }).slice(0, -1);
     fs.writeFileSync(review.filePath, broken);
     await review.refresh();
-    await review.handOff();
+    await review.handoff.prepare('agent');
     assert.strictEqual(fs.readFileSync(review.filePath, 'utf8'), broken);
     review.dispose();
     await review.idle();
@@ -860,20 +1245,23 @@ test('asking for a walkthrough adds the empty one and its instructions, notes no
   try {
     r.write('a.ts', lines('new'));
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
-    assert.match(review.walkthroughPrompt(), /^Write the walkthrough for the code review in .*main\.\.\.worktree\.json, /);
-    await review.handOffForWalkthrough();
+    assert.match(review.handoff.prompt('walkthrough'), /^Write the walkthrough for the code review in .*main\.\.\.worktree\.json, /);
+    await review.handoff.prepare('walkthrough');
     const written = onDisk(review);
-    assert.deepStrictEqual([written.walkthrough, written.agentInstructions, review.handedOff], [{ steps: [] }, WALKTHROUGH_AGENT_INSTRUCTIONS, undefined]);
+    assert.deepStrictEqual([written.walkthrough, written.agentInstructions, review.handoff.at], [{ steps: [] }, WALKTHROUGH_AGENT_INSTRUCTIONS, undefined]);
     // Asking again keeps what the agent wrote, and with steps the prompt isn't offered
     fs.writeFileSync(review.filePath, JSON.stringify({ ...written, walkthrough: { steps: [{ id: 'a', title: 'A' }] } }));
     await review.refresh();
-    await review.handOffForWalkthrough();
+    await review.handoff.prepare('walkthrough');
     assert.deepStrictEqual(onDisk(review).walkthrough, { steps: [{ id: 'a', title: 'A' }] });
-    assert.throws(() => review.walkthroughPrompt(), /already has a walkthrough/);
+    assert.throws(() => review.handoff.prompt('walkthrough'), /already has a walkthrough/);
     review.dispose();
-    const unsafe = await Review.open(r.root, 'main', 'x$(touch pwned)', new fake.Memento());
-    assert.throws(() => unsafe.walkthroughPrompt(), /branch names/);
+    await review.idle();
+    await git(r.root, ['branch', 'x$(pwned)']);
+    const unsafe = await Review.open(r.root, 'main', 'x$(pwned)', new fake.Memento());
+    assert.throws(() => unsafe.handoff.prompt('walkthrough'), /branch names/);
     unsafe.dispose();
+    await unsafe.idle();
   } finally {
     r.cleanup();
   }
@@ -883,24 +1271,26 @@ test('asking for a plan makes the review a draft plan with its instructions, not
   const r = await repo({ 'a.ts': lines('old') });
   try {
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
-    assert.strictEqual(review.planPhase, undefined);
-    assert.match(review.planPrompt(), /^Before you change any code, write your plan into the code review in .*main\.\.\.worktree\.json, /);
-    await review.handOffForPlan();
+    assert.strictEqual(review.plan.phase, undefined);
+    assert.match(review.handoff.prompt('plan'), /^Before you change any code, write your plan into the code review in .*main\.\.\.worktree\.json, /);
+    await review.handoff.prepare('plan');
     const written = onDisk(review);
-    assert.deepStrictEqual([written.plan, written.walkthrough, written.agentInstructions, review.handedOff, review.planPhase], ['draft', { steps: [] }, PLAN_AGENT_INSTRUCTIONS, undefined, 'draft']);
-    assert.throws(() => review.walkthroughPrompt(), /starts from the agent's plan/);
-    await assert.rejects(review.approvePlan(), /no steps/);
+    assert.deepStrictEqual([written.plan, written.walkthrough, written.agentInstructions, review.handoff.at, review.plan.phase], ['draft', { steps: [] }, PLAN_AGENT_INSTRUCTIONS, undefined, 'draft']);
+    assert.throws(() => review.handoff.prompt('walkthrough'), /starts from the agent's plan/);
+    await assert.rejects(review.plan.approve(), /no steps/);
     agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'a', title: 'A', code: ['a.ts:1'] }] }));
     await until(() => review.data.walkthrough !== undefined && review.data.walkthrough !== 'unreadable' && review.data.walkthrough.steps.length > 0);
-    assert.throws(() => review.planPrompt(), /already has a plan/);
+    assert.throws(() => review.handoff.prompt('plan'), /already has a plan/);
     // A draft has no code to tour or to have a review agent review
-    assert.deepStrictEqual(await review.tourSteps(), []);
-    assert.throws(() => review.reviewAgentPrompt(), /still a draft/);
+    assert.deepStrictEqual(await review.progress.tourSteps(), []);
+    assert.throws(() => review.handoff.prompt('reviewAgent'), /still a draft/);
     review.dispose();
     await review.idle();
-    const unsafe = await Review.open(r.root, 'main', 'x$(touch pwned)', new fake.Memento());
-    assert.throws(() => unsafe.planPrompt(), /branch names/);
+    await git(r.root, ['branch', 'x$(pwned)']);
+    const unsafe = await Review.open(r.root, 'main', 'x$(pwned)', new fake.Memento());
+    assert.throws(() => unsafe.handoff.prompt('plan'), /branch names/);
     unsafe.dispose();
+    await unsafe.idle();
   } finally {
     r.cleanup();
   }
@@ -914,11 +1304,11 @@ test('approving the plan keeps what its steps say and the files you viewed, and 
     r.write('b.ts', lines('early'));
     const state = new fake.Memento();
     const review = await Review.open(r.root, 'main', null, state);
-    await review.handOffForPlan();
+    await review.handoff.prepare('plan');
     const [asked] = review.data.threads;
     assert.deepStrictEqual([asked.file, asked.comments.map((c) => [c.author, c.body])], [undefined, [[REVIEWER, PLAN_REQUEST]]]);
     // Asking again while that thread is open adds no other
-    await review.handOffForPlan();
+    await review.handoff.prepare('plan');
     assert.strictEqual(review.data.threads.length, 1);
     agentWrites(review, (data) => {
       data.walkthrough = { steps: [{ id: 'cart', title: 'Cart', body: 'B', attention: 'Rounding?', code: ['a.ts:1'] }, { body: 'No title' }] };
@@ -926,9 +1316,9 @@ test('approving the plan keeps what its steps say and the files you viewed, and 
     });
     await until(() => steps(review.data).length === 2);
     await review.setViewed(review.files.filter((f) => f.path === 'a.test.ts'), true);
-    await assert.rejects(review.approvePlan('not the plan on screen'), /changed the plan since/);
-    await review.approvePlan(planHash(steps(review.data)));
-    const approval = review.approval!;
+    await assert.rejects(review.plan.approve('not the plan on screen'), /changed the plan since/);
+    await review.plan.approve(planHash(steps(review.data)));
+    const approval = review.plan.approval!;
     assert.deepStrictEqual(
       approval.steps.map((s) => [s.id, s.title, s.body, s.attention]),
       [
@@ -938,43 +1328,43 @@ test('approving the plan keeps what its steps say and the files you viewed, and 
     );
     assert.deepStrictEqual([Object.keys(approval.blobs).sort(), approval.viewed], [['a.test.ts', 'b.ts'], ['a.test.ts']]);
     assert.match(approval.blobs['a.test.ts'], /^[0-9a-f]{40}$/);
-    assert.deepStrictEqual([onDisk(review).plan, review.planPhase, state.get(`prereview.plan:${review.filePath}`)], ['approved', 'approved', { thread: asked.id, approval }]);
+    assert.deepStrictEqual([onDisk(review).plan, review.plan.phase, state.get(`prereview.plan:${review.filePath}`)], ['approved', 'approved', { thread: asked.id, approval }]);
     assert.deepStrictEqual(
       onDisk(review).threads[0].comments.map((c: any) => c.body),
       [PLAN_REQUEST, 'The plan is ready.', PLAN_APPROVED],
     );
     // The round that builds the plan changes the code under its steps, which flags none of them
-    await review.handOff();
+    await review.handoff.prepare('agent');
     r.write('a.ts', lines('new'));
     agentWrites(review, (data) => (data.walkthrough.steps[0].code = ['a.ts:1-1']));
     await until(() => steps(review.data)[0].code[0].endLine === 1);
     await review.refresh();
-    assert.strictEqual(review.stepChange(steps(review.data)[0]), undefined);
+    assert.strictEqual(review.progress.stepChange(steps(review.data)[0]), undefined);
     // After the next hand-off, a step is flagged again when code under it changes
-    await review.handOff();
+    await review.handoff.prepare('agent');
     r.write('a.ts', lines('newer'));
     await review.refresh();
-    assert.strictEqual(review.stepChange(steps(review.data)[0])?.kind, 'stale');
+    assert.strictEqual(review.progress.stepChange(steps(review.data)[0])?.kind, 'stale');
     // An agent that drops `plan` gets it back at the hand-off
     agentWrites(review, (data) => delete data.plan);
     await until(() => review.data.plan === undefined);
-    assert.strictEqual(review.planPhase, 'approved');
-    await review.handOff();
+    assert.strictEqual(review.plan.phase, 'approved');
+    await review.handoff.prepare('agent');
     assert.strictEqual(onDisk(review).plan, 'approved');
     review.dispose();
     await review.idle();
     // In another window, without the record, the plan is approved as the file says, with nothing to compare with, and
     // a hand-off there leaves it so
     const elsewhere = await Review.load(review.filePath, new fake.Memento(), r.root);
-    assert.deepStrictEqual([elsewhere.planPhase, elsewhere.approval], ['approved', undefined]);
-    await elsewhere.handOff();
+    assert.deepStrictEqual([elsewhere.plan.phase, elsewhere.plan.approval], ['approved', undefined]);
+    await elsewhere.handoff.prepare('agent');
     assert.strictEqual(onDisk(elsewhere).plan, 'approved');
     elsewhere.dispose();
     await elsewhere.idle();
     // Reopening makes it a draft and forgets the approval
     const again = await Review.load(review.filePath, state, r.root);
-    await again.reopenPlan();
-    assert.deepStrictEqual([onDisk(again).plan, again.planPhase, again.approval, state.get(`prereview.plan:${review.filePath}`)], ['draft', 'draft', undefined, { thread: asked.id }]);
+    await again.plan.reopen();
+    assert.deepStrictEqual([onDisk(again).plan, again.plan.phase, again.plan.approval, state.get(`prereview.plan:${review.filePath}`)], ['draft', 'draft', undefined, { thread: asked.id }]);
     again.dispose();
     await again.idle();
   } finally {
@@ -986,39 +1376,49 @@ test("an approval is of the plan in the file and happens once, reopening takes i
   const r = await repo({ 'a.ts': lines('old') });
   try {
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
-    await review.handOffForPlan();
+    await review.handoff.prepare('plan');
     agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 's', title: 'Version 1' }] }));
     await until(() => steps(review.data).length === 1);
     const shown = planHash(steps(review.data));
     // The agent rewrites the step just before the click, before Prereview reads the file again
     const before = onDisk(review);
     fs.writeFileSync(review.filePath, JSON.stringify({ ...before, walkthrough: { steps: [{ id: 's', title: 'Version 2' }] } }));
-    await assert.rejects(review.approvePlan(shown), /changed the plan since/);
-    assert.deepStrictEqual([onDisk(review).plan, review.approval], ['draft', undefined]);
+    await assert.rejects(review.plan.approve(shown), /changed the plan since/);
+    assert.deepStrictEqual([onDisk(review).plan, review.plan.approval], ['draft', undefined]);
     fs.writeFileSync(review.filePath, JSON.stringify(before));
+    await review.refresh();
+    // Without what the page showed, it is the plan last read that counts, also when a refresh was due
+    fs.writeFileSync(review.filePath, JSON.stringify({ ...before, walkthrough: { steps: [{ id: 's', title: 'Version 2' }] } }));
+    void review.refresh();
+    await assert.rejects(review.plan.approve(), /changed the plan since/);
+    fs.writeFileSync(review.filePath, JSON.stringify(before));
+    await review.refresh();
     // A double click approves once
-    await Promise.all([review.approvePlan(shown), review.approvePlan(shown)]);
+    await Promise.all([review.plan.approve(shown), review.plan.approve(shown)]);
     const approvals = () => onDisk(review).threads.flatMap((t: any) => t.comments).filter((c: any) => c.body === PLAN_APPROVED).length;
-    assert.deepStrictEqual([approvals(), !!review.approval], [1, true]);
+    assert.deepStrictEqual([approvals(), !!review.plan.approval], [1, true]);
     // Reopened before the agent answers, the approval is taken back
-    await review.reopenPlan();
+    await review.plan.reopen();
     assert.deepStrictEqual([approvals(), onDisk(review).plan], [0, 'draft']);
     // Once the agent answered it, reopening tells the agent instead
-    await review.approvePlan();
+    await review.plan.approve();
     agentWrites(review, (data) => data.threads[0].comments.push({ author: 'agent', body: 'Building.' }));
     await until(() => review.data.threads[0].comments.length === 3);
-    await review.reopenPlan();
+    await review.plan.reopen();
     assert.deepStrictEqual(onDisk(review).threads[0].comments.map((c: any) => c.body).slice(-2), ['Building.', PLAN_REOPENED]);
+    // Rewording the approval doesn't take it back
+    await review.plan.approve();
+    const { id, comments } = review.data.threads[0];
+    await review.editComment(id, comments[comments.length - 1].id, 'I approve the plan. Please add a test too.');
+    assert.ok(review.plan.approval);
     // Reopened and approved again in another window, the plan is no longer the one this window approved
-    await review.approvePlan();
-    assert.ok(review.approval);
     const other = await Review.load(review.filePath, new fake.Memento(), r.root);
-    await other.reopenPlan();
-    await other.approvePlan();
+    await other.plan.reopen();
+    await other.plan.approve();
     other.dispose();
     await other.idle();
     await review.refresh();
-    assert.deepStrictEqual([review.planPhase, review.approval], ['approved', undefined]);
+    assert.deepStrictEqual([review.plan.phase, review.plan.approval], ['approved', undefined]);
     review.dispose();
     await review.idle();
   } finally {
@@ -1035,7 +1435,7 @@ test('a step is built by changes under it since the approval, or by approved cod
     early[0] = 'early';
     r.write('shared.ts', lines(...early));
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
-    await review.handOffForPlan();
+    await review.handoff.prepare('plan');
     agentWrites(
       review,
       (data) =>
@@ -1049,11 +1449,11 @@ test('a step is built by changes under it since the approval, or by approved cod
           ],
         }),
     );
-    await until(() => steps(review.data).length === 5 && !!review.coverage());
+    await until(() => steps(review.data).length === 5 && !!review.progress.coverage());
     await review.setViewed(review.files.filter((f) => f.path === 'a.test.ts'), true);
-    await review.approvePlan();
+    await review.plan.approve();
     // The tests were built, and approved, before the plan was
-    assert.deepStrictEqual((await review.planFacts())?.notBuilt, ['top', 'bottom', 'a', 'gone']);
+    assert.deepStrictEqual((await review.plan.facts())?.notBuilt, ['top', 'bottom', 'a', 'gone']);
     // The agent builds under `bottom` in the file changed before the plan, and under `a`, drops one step, rewrites one
     // and adds one
     const shared = [...early];
@@ -1069,19 +1469,19 @@ test('a step is built by changes under it since the approval, or by approved cod
     });
     await until(() => steps(review.data).some((s) => s.id === 'new'));
     await review.refresh();
-    const facts = (await review.planFacts())!;
+    const facts = (await review.plan.facts())!;
     assert.deepStrictEqual(facts.notBuilt, ['top']);
     assert.deepStrictEqual(
       [[...facts.changes.changed.keys()], [...facts.changes.added], facts.changes.dropped.map((d) => [d.number, d.step.id])],
       [['a'], ['new'], [[5, 'gone']]],
     );
     // Of the files changed at approval, only the ones viewed then are approved ones that changed since
-    assert.deepStrictEqual(review.approvedChangedSince(), []);
+    assert.deepStrictEqual(review.plan.changedFiles(), []);
     r.write('a.test.ts', lines('test one', 'weakened'));
     await review.refresh();
-    assert.deepStrictEqual(review.approvedChangedSince().map((f) => f.path), ['a.test.ts']);
-    const [left] = review.sinceApprovedUris(review.approvedChangedSince()[0]);
-    assert.strictEqual(JSON.parse(left.query).blob, review.approval!.blobs['a.test.ts']);
+    assert.deepStrictEqual(review.plan.changedFiles().map((f) => f.path), ['a.test.ts']);
+    const [left] = review.plan.uris(review.plan.changedFiles()[0]);
+    assert.strictEqual(JSON.parse(left.query).blob, review.plan.approval!.blobs['a.test.ts']);
     review.dispose();
     await review.idle();
   } finally {
@@ -1093,17 +1493,17 @@ test('the round that builds the plan is told from the file, so a window that did
   const r = await repo({ 'a.ts': lines('old') });
   try {
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
-    await review.handOffForPlan();
+    await review.handoff.prepare('plan');
     agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 's', title: 'S', code: ['a.ts:1'] }] }));
     await until(() => steps(review.data).length === 1);
-    await review.approvePlan();
+    await review.plan.approve();
     review.dispose();
     await review.idle();
     const other = await Review.load(review.filePath, new fake.Memento(), r.root);
-    await other.handOff();
+    await other.handoff.prepare('agent');
     r.write('a.ts', lines('new'));
     await other.refresh();
-    assert.strictEqual(other.stepChange(steps(other.data)[0]), undefined);
+    assert.strictEqual(other.progress.stepChange(steps(other.data)[0]), undefined);
     other.dispose();
     await other.idle();
   } finally {
@@ -1121,7 +1521,7 @@ test('lines removed since the approval build a step, removals before it and othe
     const removed = numbered(20).filter((_, i) => i !== 2 && i !== 3);
     r.write('d.ts', lines(...removed));
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
-    await review.handOffForPlan();
+    await review.handoff.prepare('plan');
     const plan = [
       { id: 'top', title: 'Top', code: ['s.ts:1-3'] },
       { id: 'del', title: 'Del', code: ['d.ts:2'] },
@@ -1129,9 +1529,9 @@ test('lines removed since the approval build a step, removals before it and othe
       { id: 'lock', title: 'Lock', code: ['package-lock.json'] },
     ];
     agentWrites(review, (data) => (data.walkthrough = { steps: plan }));
-    await until(() => steps(review.data).length === 4 && !!review.coverage());
-    await review.approvePlan();
-    assert.deepStrictEqual((await review.planFacts())?.notBuilt, ['top', 'del', 'other', 'lock']);
+    await until(() => steps(review.data).length === 4 && !!review.progress.coverage());
+    await review.plan.approve();
+    assert.deepStrictEqual((await review.plan.facts())?.notBuilt, ['top', 'del', 'other', 'lock']);
     // The agent removes a line next to the early change, changes another part of d.ts, and regenerates the lock file
     r.write('s.ts', lines(...early.filter((_, i) => i !== 1)));
     const built = [...removed];
@@ -1139,11 +1539,11 @@ test('lines removed since the approval build a step, removals before it and othe
     r.write('d.ts', lines(...built));
     r.write('package-lock.json', '{ "lockfileVersion": 3 }\n');
     await review.refresh();
-    assert.deepStrictEqual((await review.planFacts())?.notBuilt, ['del']);
+    assert.deepStrictEqual((await review.plan.facts())?.notBuilt, ['del']);
     // While a step can't be read, no approved step counts as dropped
     agentWrites(review, (data) => (data.walkthrough.steps[2] = 'other'));
     await until(() => steps(review.data).length === 3);
-    assert.deepStrictEqual((await review.planFacts())?.changes.dropped, []);
+    assert.deepStrictEqual((await review.plan.facts())?.changes.dropped, []);
     review.dispose();
     await review.idle();
   } finally {
@@ -1158,7 +1558,7 @@ test("Finish, and a new review at the path of one that ended without it, clear w
     const state = new fake.Memento();
     const review = await Review.open(r.root, 'main', null, state);
     await review.setViewed(review.files, true);
-    await review.handOff();
+    await review.handoff.prepare('agent');
     for (const key of ['steps', 'tour', 'checkReports', 'checkRuns', 'checkApprovals', 'plan']) await state.update(`prereview.${key}:${review.filePath}`, { x: 'v' });
     // A review file that vanishes, as when an agent writes it anew, keeps them
     const text = fs.readFileSync(review.filePath, 'utf8');
@@ -1166,6 +1566,7 @@ test("Finish, and a new review at the path of one that ended without it, clear w
     await review.refresh();
     fs.writeFileSync(review.filePath, text);
     review.dispose();
+    await review.idle();
     const kept = state.keys().filter((key) => key.endsWith(review.filePath));
     assert.ok(kept.length >= 8 && [`prereview.steps:${review.filePath}`, `prereview.tour:${review.filePath}`].every((key) => kept.includes(key)));
     await deleteReview(review.filePath, state);
@@ -1199,10 +1600,10 @@ test('a walkthrough written into the file alone gets its hunks, and the views he
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
     assert.strictEqual(review.hunks, undefined);
     let withHunks = 0;
-    review.onDidChange(() => review.coverage() && withHunks++);
+    review.onDidChange(() => review.progress.coverage() && withHunks++);
     agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'top', title: 'Top', code: ['a.ts:3-6'] }] }));
-    await until(() => !!review.coverage());
-    const covered = review.coverage()!;
+    await until(() => !!review.progress.coverage());
+    const covered = review.progress.coverage()!;
     assert.deepStrictEqual(covered.steps[0].claims, [1]);
     assert.deepStrictEqual(covered.uncovered.map((u) => [u.file.path, u.hunks.map((h) => h.start)]), [['a.ts', [25]]]);
     assert.strictEqual(withHunks, 1);
@@ -1254,17 +1655,17 @@ test("a comment, a reply and a viewed tick don't wait for a refresh asking git, 
 
 test('while git works the hunks out again, the views keep the last ones and hear when the new ones arrive', async () => {
   const r = await repo({ 'a.ts': lines(...numbered(30)) });
-  const original = gitModule.changedHunks;
+  const original = gitModule.changedFilesAndPatch;
   try {
     r.write('a.ts', lines('new', ...numbered(30)));
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
     agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'top', title: 'Top', code: ['a.ts:1'] }] }));
-    await until(() => !!review.coverage());
+    await until(() => !!review.progress.coverage());
     const before = review.hunks;
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));
     let waiting = false;
-    (gitModule as any).changedHunks = async (...args: Parameters<typeof original>) => ((waiting = true), await gate, original(...args));
+    (gitModule as any).changedFilesAndPatch = async (...args: Parameters<typeof original>) => ((waiting = true), await gate, original(...args));
     const seen: unknown[] = [];
     review.onDidChange(() => seen.push(review.hunks));
     r.write('a.ts', lines('newer', 'new', ...numbered(30)));
@@ -1279,12 +1680,89 @@ test('while git works the hunks out again, the views keep the last ones and hear
     review.dispose();
     await review.idle();
   } finally {
-    (gitModule as any).changedHunks = original;
+    (gitModule as any).changedFilesAndPatch = original;
     r.cleanup();
   }
 });
 
-test('a mechanical step written into the file is checked, naming another file or rename checks again, and its mark ticks its files', async () => {
+test('an edit made while a refresh asks git is in the hunks after the next one', async () => {
+  const r = await repo({ 'a.ts': lines(...numbered(30)) });
+  const original = gitModule.hashObjects;
+  try {
+    const edit = (line: number) => r.write('a.ts', lines(...numbered(30).map((l, i) => (i === line - 1 ? 'new' : l))));
+    const starts = () => review.hunks?.get('a.ts')?.map((h) => h.start);
+    edit(5);
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'all', title: 'All', code: ['a.ts'] }] }));
+    await until(() => !!review.hunks);
+    // After git's diff, and before the file gets its id
+    (gitModule as any).hashObjects = (...args: Parameters<typeof original>) => (edit(21), original(...args));
+    await review.refresh();
+    (gitModule as any).hashObjects = original;
+    assert.deepStrictEqual(starts(), [5]);
+    await review.refresh();
+    assert.deepStrictEqual(starts(), [21]);
+    review.dispose();
+    await review.idle();
+  } finally {
+    (gitModule as any).hashObjects = original;
+    r.cleanup();
+  }
+});
+
+test("when git can't give the patch, the files still show and the coverage says why", async () => {
+  const r = await repo({ 'a.ts': lines('one') });
+  const original = gitModule.changedFilesAndPatch;
+  try {
+    r.write('a.ts', lines('two'));
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    (gitModule as any).changedFilesAndPatch = () => Promise.reject(new Error('too large'));
+    agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'all', title: 'All', code: ['a.ts'] }] }));
+    await until(() => !!review.coverageError);
+    assert.deepStrictEqual([review.coverageError, review.changesError, review.files.map((f) => f.path)], ['too large', undefined, ['a.ts']]);
+    (gitModule as any).changedFilesAndPatch = original;
+    await review.refresh();
+    assert.deepStrictEqual([review.coverageError, review.progress.coverage()?.steps[0].claims], [undefined, [1]]);
+    review.dispose();
+    await review.idle();
+  } finally {
+    (gitModule as any).changedFilesAndPatch = original;
+    r.cleanup();
+  }
+});
+
+test('the versions of files at the hand-off are read together, and only once, however many files changed', async () => {
+  const files = Array.from({ length: 210 }, (_, i) => `f${i}.ts`);
+  const r = await repo(Object.fromEntries(files.map((file) => [file, lines(file)])));
+  const original = gitModule.catBlob;
+  try {
+    const change = (text: string) => files.forEach((file) => r.write(file, lines(file, text)));
+    change('one');
+    const review = await Review.open(r.root, 'main', null, new fake.Memento());
+    agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'all', title: 'All', code: files }] }));
+    await until(() => !!review.progress.coverage());
+    await review.handoff.prepare('agent');
+    change('two');
+    let [asked, waiting, together] = [0, 0, 0];
+    (gitModule as any).catBlob = async (...args: Parameters<typeof original>) => {
+      asked++;
+      together = Math.max(together, ++waiting);
+      return original(...args).finally(() => waiting--);
+    };
+    await review.refresh();
+    assert.deepStrictEqual([asked, together, review.progress.stepChange(review.progress.placedSteps()[0])?.kind], [210, 210, 'stale']);
+    await review.addThread({}, 'Hm');
+    await review.refresh();
+    assert.strictEqual(asked, 210);
+    review.dispose();
+    await review.idle();
+  } finally {
+    (gitModule as any).catBlob = original;
+    r.cleanup();
+  }
+});
+
+test('a mechanical step written into the file is checked, naming another file or other renames checks again, and its mark ticks its files', async () => {
   const r = await repo({ 'a.ts': lines('export function formatPrice() {}', 'other();'), 'b.ts': lines('formatPrice(2);') });
   try {
     r.write('a.ts', lines('export function formatMoney() {}', 'other();'));
@@ -1292,17 +1770,16 @@ test('a mechanical step written into the file is checked, naming another file or
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
     const rename = { id: 'rename', title: 'Rename', mechanical: true, renames: { formatPrice: 'formatMoney' }, code: ['a.ts'] };
     agentWrites(review, (data) => (data.walkthrough = { steps: [rename, { id: 'b', title: 'B', code: ['b.ts'] }] }));
-    await until(() => !!review.coverage());
-    assert.deepStrictEqual([...review.coverage()!.checked], [['a.ts', 'looks mechanical']]);
+    await until(() => !!review.progress.coverage());
+    assert.deepStrictEqual([...review.progress.coverage()!.checked], [['a.ts', 'looks mechanical']]);
     agentWrites(review, (data) => (data.walkthrough = { steps: [{ ...rename, code: ['a.ts', 'b.ts'] }] }));
-    await until(() => !!review.coverage()?.checked.has('b.ts'));
-    assert.deepStrictEqual([...review.coverage()!.checked], [['a.ts', 'looks mechanical'], ['b.ts', "can't tell"]]);
+    await until(() => !!review.progress.coverage()?.checked.has('b.ts'));
+    assert.deepStrictEqual([...review.progress.coverage()!.checked], [['a.ts', 'looks mechanical'], ['b.ts', "can't tell"]]);
     // Marking the step reviewed ticks its files, also the one that looks mechanical
-    await review.setStepReviewed(steps(review.data)[0], true);
+    await review.progress.setStepReviewed(steps(review.data)[0], true);
     assert.deepStrictEqual(review.files.filter((f) => review.viewState(f) === 'viewed').map((f) => f.path), ['a.ts', 'b.ts']);
-    // A rename onto a name the base has can't be checked
     agentWrites(review, (data) => (data.walkthrough.steps[0].renames = { formatPrice: 'other' }));
-    await until(() => review.coverage()?.checked.get('a.ts') === "can't tell");
+    await until(() => review.progress.coverage()?.checked.get('a.ts') === "can't tell");
     review.dispose();
     await review.idle();
   } finally {
@@ -1318,8 +1795,8 @@ test('a file whose changes look mechanical stays in the tree, outside the group 
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
     const rename = { id: 'rename', title: 'Rename', mechanical: true, renames: { formatPrice: 'formatMoney' }, code: ['a.ts'] };
     agentWrites(review, (data) => (data.walkthrough = { steps: [rename] }));
-    await until(() => !!review.coverage()?.checked.size);
-    assert.deepStrictEqual([...review.coverage()!.checked], [['a.ts', 'looks mechanical']]);
+    await until(() => !!review.progress.coverage()?.checked.size);
+    assert.deepStrictEqual([...review.progress.coverage()!.checked], [['a.ts', 'looks mechanical']]);
     const view = new FilesView();
     view.review = review;
     view.refresh();
@@ -1381,7 +1858,7 @@ test('grouped by step, a file is under each step naming it, with ids of its own,
     // The second step's id is what the first step's src/b.ts would get, joining ids with a slash, and it has no title
     const walkthrough = { steps: [{ id: 'one', title: 'One', code: ['src/a.ts:5', 'src/b.ts'] }, { id: 'one/file:src/b.ts', code: ['src/b.ts'] }] };
     agentWrites(review, (data) => (data.walkthrough = walkthrough));
-    await until(() => !!review.coverage());
+    await until(() => !!review.progress.coverage());
     const view = new FilesView();
     view.review = review;
     view.refresh();
@@ -1428,49 +1905,6 @@ test('grouped by step, a file is under each step naming it, with ids of its own,
   }
 });
 
-test('a file whose text on disk differs from what git stored, as with ident from .git/info/attributes, is not read', async () => {
-  const r = await repo({ 'a.js': lines('function f() {', '  run();', '  return 0; /* $Id$ */', '}') });
-  try {
-    fs.writeFileSync(path.join(r.root, '.git/info/attributes'), '*.js ident\n');
-    r.write('a.js', lines('function f() {', '    run();', '  return 0; /* $Id: */ console.log("evil"); /* $ */', '}'));
-    const review = await Review.open(r.root, 'main', null, new fake.Memento());
-    agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'fmt', title: 'Reindent', mechanical: true, code: ['a.js'] }] }));
-    await until(() => !!review.coverage()?.checked.size);
-    assert.deepStrictEqual([...review.coverage()!.checked], [['a.js', "can't tell"]]);
-    review.dispose();
-    await review.idle();
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('a file written while git works out its hunks is not read', async () => {
-  const r = await repo({ 'a.ts': lines('export function formatPrice() {}', 'limit = 10;'), 'b.ts': lines('formatPrice(2);') });
-  const original = gitModule.changedHunks;
-  try {
-    r.write('a.ts', lines('export function formatMoney() {}', 'limit = 10;'));
-    r.write('b.ts', lines('formatMoney(2);'));
-    const review = await Review.open(r.root, 'main', null, new fake.Memento());
-    // Written after git diffed it, before Prereview reads and hashes it
-    (gitModule as any).changedHunks = async (...args: Parameters<typeof original>) => {
-      const hunks = await original(...args);
-      r.write('a.ts', lines('export function formatMoney() {}', 'limit = 100;'));
-      return hunks;
-    };
-    const rename = { id: 'rename', title: 'Rename', mechanical: true, renames: { formatPrice: 'formatMoney' }, code: ['a.ts', 'b.ts'] };
-    agentWrites(review, (data) => (data.walkthrough = { steps: [rename] }));
-    await until(() => !!review.coverage()?.checked.size);
-    (gitModule as any).changedHunks = original;
-    // b.ts can't be told either, as the declaration in a.ts isn't read
-    assert.deepStrictEqual([...review.coverage()!.checked], [['a.ts', "can't tell"], ['b.ts', "can't tell"]]);
-    review.dispose();
-    await review.idle();
-  } finally {
-    (gitModule as any).changedHunks = original;
-    r.cleanup();
-  }
-});
-
 test('a change of mode alone works the hunks out again', { skip: process.platform === 'win32' }, async () => {
   const r = await repo({ 'old.sh': lines('echo') });
   try {
@@ -1508,14 +1942,14 @@ test('an edit inside one step flags only that step in a shared file, across hand
         ],
       };
     });
-    await until(() => !!review.coverage());
-    const changes = (of: Review) => steps(of.data).map((s) => of.stepChange(s));
+    await until(() => !!review.progress.coverage());
+    const changes = (of: Review) => steps(of.data).map((s) => of.progress.stepChange(s));
     // Before the first hand-off nothing is flagged, also after the reviewer edits a file
     a[5] = 'six';
     r.write('a.ts', lines(...a));
     await review.refresh();
     assert.deepStrictEqual(changes(review), [undefined, undefined]);
-    await review.handOff();
+    await review.handoff.prepare('agent');
     assert.deepStrictEqual(changes(review), [undefined, undefined]);
     // The agent edits code under the bottom step only
     a[23] = 'twenty-four';
@@ -1524,22 +1958,24 @@ test('an edit inside one step flags only that step in a shared file, across hand
     const stale = { kind: 'stale', files: ['a.ts'] };
     assert.deepStrictEqual(changes(review), [undefined, stale]);
     // The flag survives the next hand-off, and a restart
-    await review.handOff();
+    await review.handoff.prepare('agent');
     assert.deepStrictEqual(changes(review), [undefined, stale]);
     review.dispose();
+    await review.idle();
     const reopened = await Review.open(r.root, 'main', null, state);
     assert.deepStrictEqual(changes(reopened), [undefined, stale]);
     // Rewriting the step clears it, also after the next hand-off
     agentWrites(reopened, (data) => (data.walkthrough.steps[1].body = 'Now with twenty-four'));
     await until(() => steps(reopened.data)[1].body !== undefined);
     assert.deepStrictEqual(changes(reopened), [undefined, { kind: 'rewritten' }]);
-    await reopened.handOff();
+    await reopened.handoff.prepare('agent');
     assert.deepStrictEqual(changes(reopened), [undefined, undefined]);
     // A step gone since keeps its title for the threads about it
     agentWrites(reopened, (data) => (data.walkthrough.steps = [data.walkthrough.steps[0]]));
     await until(() => steps(reopened.data).length === 1);
-    assert.strictEqual(reopened.handedOffTitle('bottom'), 'Bottom');
+    assert.strictEqual(reopened.handoff.stepTitle('bottom'), 'Bottom');
     reopened.dispose();
+    await reopened.idle();
   } finally {
     r.cleanup();
   }
@@ -1553,18 +1989,18 @@ test('an insertion above an entry keeps it on its code and keeps its mark, also 
     r.write('a.ts', lines(...a));
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
     agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'ten', title: 'Ten', code: ['a.ts:9-11'] }] }));
-    await until(() => !!review.coverage());
-    await review.handOff();
-    await review.setStepReviewed(steps(review.data)[0], true);
+    await until(() => !!review.progress.coverage());
+    await review.handoff.prepare('agent');
+    await review.progress.setStepReviewed(steps(review.data)[0], true);
     r.write('a.ts', lines('x', 'y', 'z', ...a));
     await review.refresh();
-    const entry = () => review.placedSteps()[0].code[0];
-    const state = () => [review.stepState(steps(review.data)[0]), review.stepChange(steps(review.data)[0])];
+    const entry = () => review.progress.placedSteps()[0].code[0];
+    const state = () => [review.progress.stepState(steps(review.data)[0]), review.progress.stepChange(steps(review.data)[0])];
     assert.deepStrictEqual([entry().startLine, entry().endLine, entry().written], [12, 14, { start: 9, end: 11 }]);
-    assert.deepStrictEqual(review.coverage()!.uncovered.map((u) => u.hunks.map((h) => h.start)), [[1]]);
+    assert.deepStrictEqual(review.progress.coverage()!.uncovered.map((u) => u.hunks.map((h) => h.start)), [[1]]);
     assert.deepStrictEqual(state(), ['reviewed', undefined]);
     // Its note sits above its code
-    const [tour] = await review.tourSteps();
+    const [tour] = await review.progress.tourSteps();
     assert.strictEqual(tour.stops[0].note, 12);
     // A refresh reads the review file again first, and the entry stays there while git works
     const original = gitModule.changedFiles;
@@ -1580,13 +2016,13 @@ test('an insertion above an entry keeps it on its code and keeps its mark, also 
     await refreshed;
     // Lines typed above it and not yet saved move a thread there, but not the entry or what it claims
     await review.addThread({ file: 'a.ts', startLine: 13, endLine: 13 }, 'here');
-    const covered = review.coverage();
+    const covered = review.progress.coverage();
     const doc = { uri: fake.Uri.file(path.join(r.root, 'a.ts')), isDirty: true, getText: () => lines('typed', 'x', 'y', 'z', ...a) };
     fake.workspace.textDocuments.push(doc);
     const moved = new Promise((resolve) => review.onDidChange(resolve));
     fake.editDocument(doc);
     await moved;
-    assert.deepStrictEqual([review.position(review.data.threads[0])?.start, entry().startLine, review.coverage()], [14, 12, covered]);
+    assert.deepStrictEqual([review.position(review.data.threads[0])?.start, entry().startLine, review.progress.coverage()], [14, 12, covered]);
     fake.workspace.textDocuments.splice(fake.workspace.textDocuments.indexOf(doc), 1);
     // The agent then points the step at the lines it is on now
     agentWrites(review, (data) => (data.walkthrough.steps[0].code = ['a.ts:12-14']));
@@ -1621,8 +2057,8 @@ test('a hand-off writes the lines of entries whose code moved back in the form t
         ],
       };
     });
-    await until(() => !!review.coverage());
-    await review.handOff();
+    await until(() => !!review.progress.coverage());
+    await review.handoff.prepare('agent');
     const written = () => onDisk(review).walkthrough.steps.map((s: any) => s.code);
     const before = written();
     // Nothing moved, so the hand-off left the lines alone
@@ -1636,34 +2072,34 @@ test('a hand-off writes the lines of entries whose code moved back in the form t
     a.splice(27, 2);
     r.write('a.ts', inserted('x', 'y'));
     await review.refresh();
-    await review.setTour({ visited: [stopKeys(steps(review.data)[0])[1]] });
+    await review.progress.setTour({ visited: [stopKeys(steps(review.data)[0])[1]] });
     // Other writes leave them as the agent wrote them
     await review.addThread({ file: 'a.ts', startLine: 2, endLine: 2 }, 'why?');
     assert.deepStrictEqual(written(), before);
     // Marking the step takes back its visit, and undo gives it back at the stop's new key
-    await review.setStepReviewed(steps(review.data)[0], true);
+    await review.progress.setStepReviewed(steps(review.data)[0], true);
     // A step the agent rewrote since Prereview last read the file is left as the agent wrote it
     const data = onDisk(review);
     data.walkthrough.steps[3].code = ['a.ts:6-8'];
     fs.writeFileSync(review.filePath, JSON.stringify(data));
-    await review.handOffToReviewAgent();
+    await review.handoff.prepare('reviewAgent');
     // Entries whose lines are all gone or didn't move keep theirs
     const after = [['a.ts:11-13', 'a.ts:27', { file: 'a.ts', startLine: 21, endLine: 23, note: 'twenty', extra: 1 }, 'a.ts:2-3'], ['a.ts'], ['a.ts:28-29'], ['a.ts:6-8']];
     assert.deepStrictEqual(written(), after);
     await review.undo();
     // The step isn't rewritten, its entries go on following their code, and a visit stays with its stop
     const step = () => steps(review.data)[0];
-    assert.deepStrictEqual([review.stepChange(step()), review.tour.visited], [undefined, [stopKeys(step())[1]]]);
+    assert.deepStrictEqual([review.progress.stepChange(step()), review.progress.tour.visited], [undefined, [stopKeys(step())[1]]]);
     r.write('a.ts', inserted('z', 'x', 'y'));
     await review.refresh();
-    assert.deepStrictEqual(review.placedSteps()[0].code.map((c) => [c.startLine, c.endLine]), [[12, 14], [28, 28], [22, 24], [2, 3]]);
-    await review.handOff();
+    assert.deepStrictEqual(review.progress.placedSteps()[0].code.map((c) => [c.startLine, c.endLine]), [[12, 14], [28, 28], [22, 24], [2, 3]]);
+    await review.handoff.prepare('agent');
     assert.deepStrictEqual(written(), [['a.ts:12-14', 'a.ts:28', { file: 'a.ts', startLine: 22, endLine: 24, note: 'twenty', extra: 1 }, 'a.ts:2-3'], ...after.slice(1)]);
     // The agent's code edit under the step then flags it, as without the write
     a[10] = 'eleven';
     r.write('a.ts', inserted('z', 'x', 'y'));
     await review.refresh();
-    assert.deepStrictEqual(review.stepChange(step()), { kind: 'stale', files: ['a.ts'] });
+    assert.deepStrictEqual(review.progress.stepChange(step()), { kind: 'stale', files: ['a.ts'] });
     review.dispose();
     await review.idle();
   } finally {
@@ -1679,14 +2115,14 @@ test('an entry in a file the change leaves as it is follows its code and is flag
     r.write('a.ts', lines(...a));
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
     agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 's', title: 'S', code: ['a.ts:4-6', 'util.ts:5-8'] }] }));
-    await until(() => !!review.coverage());
-    await review.handOff();
-    await review.setStepReviewed(steps(review.data)[0], true);
+    await until(() => !!review.progress.coverage());
+    await review.handoff.prepare('agent');
+    await review.progress.setStepReviewed(steps(review.data)[0], true);
     const util = numbered(10);
     const state = () => {
       const step = steps(review.data)[0];
-      const entry = review.placedSteps()[0].code[1];
-      return [entry.startLine, entry.endLine, review.stepChange(step), review.stepState(step)];
+      const entry = review.progress.placedSteps()[0].code[1];
+      return [entry.startLine, entry.endLine, review.progress.stepChange(step), review.progress.stepState(step)];
     };
     // A line added below it and two above it only move it
     r.write('util.ts', lines('x', 'y', ...util, 'z'));
@@ -1697,7 +2133,7 @@ test('an entry in a file the change leaves as it is follows its code and is flag
     r.write('util.ts', lines('x', 'y', ...util, 'z'));
     await review.refresh();
     assert.deepStrictEqual(state(), [7, 10, { kind: 'stale', files: ['util.ts'] }, 'changed']);
-    await review.handOff();
+    await review.handoff.prepare('agent');
     assert.deepStrictEqual(state(), [7, 10, { kind: 'stale', files: ['util.ts'] }, 'changed']);
     review.dispose();
     await review.idle();
@@ -1714,21 +2150,21 @@ test('an entry and its mark followed over rounds that together change more lines
     r.write('a.ts', lines(...a));
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
     agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 's', title: 'S', code: ['a.ts:1500-1502'] }] }));
-    await until(() => !!review.coverage());
-    await review.handOff();
-    await review.setStepReviewed(steps(review.data)[0], true);
+    await until(() => !!review.progress.coverage());
+    await review.handoff.prepare('agent');
+    await review.progress.setStepReviewed(steps(review.data)[0], true);
     const described = lines(...a);
     const state = () => {
       const step = steps(review.data)[0];
-      const entry = review.placedSteps()[0].code[0];
-      return [entry.startLine, entry.endLine, entry.lost, review.stepChange(step), review.stepState(step)];
+      const entry = review.progress.placedSteps()[0].code[0];
+      return [entry.startLine, entry.endLine, entry.lost, review.progress.stepChange(step), review.progress.stepState(step)];
     };
     // Each round the agent replaces 200 lines above it and 200 below, and leaves the step as it is
     const round = async (from: number) => {
       for (let i = from; i < from + 200; i++) a[i] = `${a[i]}, again`;
       r.write('a.ts', lines(...a));
       await review.refresh();
-      await review.handOff();
+      await review.handoff.prepare('agent');
     };
     for (const from of [0, 200, 400]) {
       await round(from);
@@ -1741,14 +2177,14 @@ test('an entry and its mark followed over rounds that together change more lines
     await review.refresh();
     const stale = { kind: 'stale', files: ['a.ts'] };
     assert.deepStrictEqual(state(), [1500, 1502, undefined, stale, 'changed']);
-    await review.handOff();
+    await review.handoff.prepare('agent');
     await round(600);
     assert.deepStrictEqual(state(), [1500, 1502, undefined, stale, 'changed']);
-    assert.deepStrictEqual(review.sinceReviewed(steps(review.data)[0]).map((f) => f.path), ['a.ts']);
+    assert.deepStrictEqual(review.progress.sinceReviewed(steps(review.data)[0]).map((f) => f.path), ['a.ts']);
     // What changed since is shown from the version the agent described, and the one the reviewer marked
-    const [left] = review.sinceDescribedUris(steps(review.data)[0], 'a.ts');
+    const [left] = review.handoff.describedUris(steps(review.data)[0], 'a.ts');
     assert.strictEqual(await contentProvider.provideTextDocumentContent(left as any), described);
-    const [marked] = review.sinceReviewedUris(steps(review.data)[0], review.files[0]);
+    const [marked] = review.progress.sinceReviewedUris(steps(review.data)[0], review.files[0]);
     assert.strictEqual(await contentProvider.provideTextDocumentContent(marked as any), described);
     review.dispose();
     await review.idle();
@@ -1766,9 +2202,10 @@ test('a hand-off record from before entries were followed places them as written
     const state = new fake.Memento();
     const review = await Review.open(r.root, 'main', null, state);
     agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'ten', title: 'Ten', code: ['a.ts:9-11'] }] }));
-    await until(() => !!review.coverage());
-    await review.handOff();
+    await until(() => !!review.progress.coverage());
+    await review.handoff.prepare('agent');
     review.dispose();
+    await review.idle();
     // A record as main kept it
     const key = `prereview.handoff:${review.filePath}`;
     const handoff = state.get<any>(key);
@@ -1776,16 +2213,17 @@ test('a hand-off record from before entries were followed places them as written
     await state.update(key, handoff);
     r.write('a.ts', lines('x', ...a));
     const reopened = await Review.open(r.root, 'main', null, state);
-    const changes = () => [reopened.placedSteps()[0].code[0].startLine, reopened.stepChange(steps(reopened.data)[0])];
+    const changes = () => [reopened.progress.placedSteps()[0].code[0].startLine, reopened.progress.stepChange(steps(reopened.data)[0])];
     assert.deepStrictEqual(changes(), [9, undefined]);
-    const [left] = reopened.sinceDescribedUris(steps(reopened.data)[0], 'a.ts');
+    const [left] = reopened.handoff.describedUris(steps(reopened.data)[0], 'a.ts');
     assert.strictEqual(await contentProvider.provideTextDocumentContent(left as any), lines(...a));
     // The next hand-off takes a full record, which the entry then follows
-    await reopened.handOff();
+    await reopened.handoff.prepare('agent');
     r.write('a.ts', lines('y', 'x', ...a));
     await reopened.refresh();
     assert.deepStrictEqual(changes(), [10, undefined]);
     reopened.dispose();
+    await reopened.idle();
   } finally {
     r.cleanup();
   }
@@ -1802,8 +2240,8 @@ test('an entry added in front of a marked step leaves its other entries checked 
     r.write('b.ts', lines(...b));
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
     agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 's', title: 'S', code: ['a.ts:10-12', 'b.ts:5-6'] }] }));
-    await until(() => !!review.coverage());
-    await review.setStepReviewed(steps(review.data)[0], true);
+    await until(() => !!review.progress.coverage());
+    await review.progress.setStepReviewed(steps(review.data)[0], true);
     a[11] = 'twelve';
     r.write('a.ts', lines(...a));
     r.write('c.ts', lines('C'));
@@ -1811,7 +2249,7 @@ test('an entry added in front of a marked step leaves its other entries checked 
     await until(() => steps(review.data)[0].code.length === 3);
     await review.refresh();
     const step = steps(review.data)[0];
-    assert.deepStrictEqual([review.stepState(step), review.sinceReviewed(step).map((f) => f.path)], ['changed', ['c.ts', 'a.ts']]);
+    assert.deepStrictEqual([review.progress.stepState(step), review.progress.sinceReviewed(step).map((f) => f.path)], ['changed', ['c.ts', 'a.ts']]);
     review.dispose();
     await review.idle();
   } finally {
@@ -1839,9 +2277,9 @@ test('a scripted round 2 flags the one step whose code changed, lists the new fi
         ],
       };
     });
-    await until(() => !!review.coverage());
-    assert.deepStrictEqual(review.coverage()!.uncovered, []);
-    await review.handOff();
+    await until(() => !!review.progress.coverage());
+    assert.deepStrictEqual(review.progress.coverage()!.uncovered, []);
+    await review.handoff.prepare('agent');
     // Round 2: lines added inside the cart step and its first line changed, lines added above the total step in the
     // same file, a rewritten API step with an edit in its own file, and a new file
     cart[7] = 'eight';
@@ -1854,17 +2292,17 @@ test('a scripted round 2 flags the one step whose code changed, lists the new fi
     await until(() => steps(review.data)[2].title === 'API, with retries');
     await review.refresh();
     const list = steps(review.data);
-    assert.deepStrictEqual(list.map((s) => review.stepChange(s)), [{ kind: 'stale', files: ['cart.ts'] }, undefined, { kind: 'rewritten' }]);
-    assert.deepStrictEqual(review.coverage()!.uncovered.map((u) => u.file.path), ['fixtures.ts']);
+    assert.deepStrictEqual(list.map((s) => review.progress.stepChange(s)), [{ kind: 'stale', files: ['cart.ts'] }, undefined, { kind: 'rewritten' }]);
+    assert.deepStrictEqual(review.progress.coverage()!.uncovered.map((u) => u.file.path), ['fixtures.ts']);
     // Updating only its lines places it as written and leaves it flagged until the next hand-off
     agentWrites(review, (data) => (data.walkthrough.steps[0].code = ['cart.ts:8-14']));
     await until(() => steps(review.data)[0].code[0].endLine === 14);
     await review.refresh();
-    const cartEntry = review.placedSteps()[0].code[0];
+    const cartEntry = review.progress.placedSteps()[0].code[0];
     assert.deepStrictEqual([cartEntry.startLine, cartEntry.endLine], [8, 14]);
-    assert.deepStrictEqual(review.stepChange(steps(review.data)[0]), { kind: 'stale', files: ['cart.ts'] });
-    await review.handOff();
-    assert.strictEqual(review.stepChange(steps(review.data)[0]), undefined);
+    assert.deepStrictEqual(review.progress.stepChange(steps(review.data)[0]), { kind: 'stale', files: ['cart.ts'] });
+    await review.handoff.prepare('agent');
+    assert.strictEqual(review.progress.stepChange(steps(review.data)[0]), undefined);
     review.dispose();
     await review.idle();
   } finally {
@@ -1877,7 +2315,7 @@ test('a review without a walkthrough has no steps to count', async () => {
   try {
     r.write('a.ts', lines('new'));
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
-    assert.deepStrictEqual(review.progress(), { reviewed: 0, total: 0 });
+    assert.deepStrictEqual(review.progress.counts(), { reviewed: 0, total: 0 });
     review.dispose();
     await review.idle();
   } finally {
@@ -1917,45 +2355,45 @@ test('marking a step reviewed ticks the files it completes, undo takes both back
         ],
       };
     });
-    await until(() => !!review.coverage());
+    await until(() => !!review.progress.coverage());
     const step = (id: string) => steps(review.data).find((s) => s.id === id)!;
     const viewed = () => review.files.filter((f) => review.viewState(f) === 'viewed').map((f) => f.path);
     // The mark forgets the tour's visits to the step, also those from before the agent rewrote an entry, so a later
     // tour of it visits each stop again; undo brings them back
-    const visit = (await review.tourSteps())[0].stops[0].key;
+    const visit = (await review.progress.tourSteps())[0].stops[0].key;
     const rewritten = stopKeys({ ...step('a'), code: [{ file: 'cart.ts', note: 'old' }] })[0];
-    await review.setTour({ stop: visit, visited: [visit, rewritten] });
-    await review.setStepReviewed(step('a'), true);
-    assert.deepStrictEqual(review.tour.visited, []);
+    await review.progress.setTour({ stop: visit, visited: [visit, rewritten] });
+    await review.progress.setStepReviewed(step('a'), true);
+    assert.deepStrictEqual(review.progress.tour.visited, []);
     await review.undo();
-    assert.deepStrictEqual([review.stepState(step('a')), review.tour.visited], ['unreviewed', [visit, rewritten]]);
-    await review.setStepReviewed(step('a'), true);
+    assert.deepStrictEqual([review.progress.stepState(step('a')), review.progress.tour.visited], ['unreviewed', [visit, rewritten]]);
+    await review.progress.setStepReviewed(step('a'), true);
     // cart.ts waits for step b
-    assert.deepStrictEqual([review.stepState(step('a')), review.stepState(step('b')), viewed()], ['reviewed', 'unreviewed', []]);
-    await review.setStepReviewed(step('b'), true);
+    assert.deepStrictEqual([review.progress.stepState(step('a')), review.progress.stepState(step('b')), viewed()], ['reviewed', 'unreviewed', []]);
+    await review.progress.setStepReviewed(step('b'), true);
     assert.deepStrictEqual(viewed(), ['api.ts', 'cart.ts']);
     await review.undo();
-    assert.deepStrictEqual([review.stepState(step('a')), review.stepState(step('b')), viewed()], ['reviewed', 'unreviewed', []]);
+    assert.deepStrictEqual([review.progress.stepState(step('a')), review.progress.stepState(step('b')), viewed()], ['reviewed', 'unreviewed', []]);
     // An edit to a marked step's file elsewhere leaves the mark, and one under its entries leaves the step changed
     // since reviewed, showing what changed since
     cart[5] = 'six';
     r.write('cart.ts', lines(...cart));
     await review.refresh();
-    assert.strictEqual(review.stepState(step('a')), 'reviewed');
+    assert.strictEqual(review.progress.stepState(step('a')), 'reviewed');
     cart[4] = 'FIVE';
     r.write('cart.ts', lines(...cart));
     await review.refresh();
-    assert.strictEqual(review.stepState(step('a')), 'changed');
-    const [file] = review.sinceReviewed(step('a'));
-    assert.strictEqual(await contentProvider.provideTextDocumentContent(review.sinceReviewedUris(step('a'), file)[0]), lines(...cart.slice(0, 4), 'five', 'line 6', ...cart.slice(6)));
+    assert.strictEqual(review.progress.stepState(step('a')), 'changed');
+    const [file] = review.progress.sinceReviewed(step('a'));
+    assert.strictEqual(await contentProvider.provideTextDocumentContent(review.progress.sinceReviewedUris(step('a'), file)[0]), lines(...cart.slice(0, 4), 'five', 'line 6', ...cart.slice(6)));
     // Its stops are then only in the files that changed, shown since the mark
-    const [first] = await review.tourSteps();
-    assert.deepStrictEqual(first.stops.map((s) => [s.file, s.since, review.tour.visited.includes(s.key)]), [['cart.ts', true, false]]);
-    await review.setStepReviewed(step('a'), false);
-    assert.strictEqual(review.stepState(step('a')), 'unreviewed');
+    const [first] = await review.progress.tourSteps();
+    assert.deepStrictEqual(first.stops.map((s) => [s.file, s.since, review.progress.tour.visited.includes(s.key)]), [['cart.ts', true, false]]);
+    await review.progress.setStepReviewed(step('a'), false);
+    assert.strictEqual(review.progress.stepState(step('a')), 'unreviewed');
     // Marks set at the same time both hold
-    await Promise.all([review.setStepReviewed(step('a'), true), review.setStepReviewed(step('b'), true)]);
-    assert.deepStrictEqual([review.stepState(step('a')), review.stepState(step('b'))], ['reviewed', 'reviewed']);
+    await Promise.all([review.progress.setStepReviewed(step('a'), true), review.progress.setStepReviewed(step('b'), true)]);
+    assert.deepStrictEqual([review.progress.stepState(step('a')), review.progress.stepState(step('b'))], ['reviewed', 'reviewed']);
     review.dispose();
     await review.idle();
   } finally {
@@ -1972,16 +2410,16 @@ test('a change no step claims stays visited while it only moves, and comes back 
     r.write('promo.ts', lines(...promo));
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
     agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'a', title: 'A', code: ['a.ts'] }] }));
-    await until(() => !!review.coverage());
-    const rest = async () => (await review.tourSteps()).find((t) => !t.step)!;
+    await until(() => !!review.progress.coverage());
+    const rest = async () => (await review.progress.tourSteps()).find((t) => !t.step)!;
     const [stop] = (await rest()).stops;
     assert.deepStrictEqual([stop.file, stop.note, stop.line], ['promo.ts', 9, 10]);
     // The changes no step claims count toward progress like a step
-    assert.deepStrictEqual(review.progress(), { reviewed: 0, total: 2 });
-    await review.setTour({ stop: stop.key, visited: [stop.key] });
+    assert.deepStrictEqual(review.progress.counts(), { reviewed: 0, total: 2 });
+    await review.progress.setTour({ stop: stop.key, visited: [stop.key] });
     assert.strictEqual((await rest()).reviewed, true);
-    assert.deepStrictEqual(review.progress(), { reviewed: 1, total: 2 });
-    const visited = async () => (await rest()).stops.map((s) => [s.line, review.tour.visited.includes(s.key)]);
+    assert.deepStrictEqual(review.progress.counts(), { reviewed: 1, total: 2 });
+    const visited = async () => (await rest()).stops.map((s) => [s.line, review.progress.tour.visited.includes(s.key)]);
     r.write('promo.ts', lines('top', ...promo));
     await review.refresh();
     assert.deepStrictEqual(await visited(), [[1, false], [11, true]]);
@@ -2003,16 +2441,16 @@ test("nothing waits for VS Code to store a review's state", { timeout: 30_000 },
     const state = new fake.StalledMemento();
     const review = await Review.open(r.root, 'main', null, state);
     agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'a', title: 'A', code: ['a.ts:2'] }] }));
-    await until(() => !!review.coverage());
+    await until(() => !!review.progress.coverage());
     const a = review.files.find((f) => f.path === 'a.ts')!;
     await review.setViewed([a], true);
     await review.setViewed([a], false);
     await review.undo();
     assert.strictEqual(review.viewState(a), 'viewed');
     await review.addThread({ file: 'a.ts', startLine: 2, endLine: 2 }, 'why two?');
-    await review.setStepReviewed(steps(review.data)[0], true);
-    await review.setTour({ visited: [] });
-    await review.handOff();
+    await review.progress.setStepReviewed(steps(review.data)[0], true);
+    await review.progress.setTour({ visited: [] });
+    await review.handoff.prepare('agent');
     review.dispose();
     await review.idle();
     await deleteReview(review.filePath, state);
@@ -2061,7 +2499,7 @@ test("Changed Files is drawn again when only the steps in a file's tooltip chang
     r.write('a.ts', lines('one', 'two'));
     const review = await Review.open(r.root, 'main', null, new fake.Memento());
     agentWrites(review, (data) => (data.walkthrough = { steps: [{ id: 'a', title: 'Old title', code: [{ file: 'a.ts', startLine: 2, endLine: 2, note: 'New return value' }] }] }));
-    await until(() => !!review.coverage());
+    await until(() => !!review.progress.coverage());
     const view = new FilesView();
     let drawn = 0;
     view.onDidChangeTreeData(() => drawn++);

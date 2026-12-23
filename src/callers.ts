@@ -39,6 +39,7 @@ export async function* unchangedCallers(dir: string, files: ChangedFile[], hunks
     const found: { item: vscode.CallHierarchyItem; file: string; line: number }[] = [];
     const left: ChangedFile[] = [];
     for (const f of unread) {
+      if (functions === MAX_FUNCTIONS) break;
       const uri = vscode.Uri.file(path.join(dir, f.path));
       const symbols = (await ask<vscode.DocumentSymbol[]>('vscode.executeDocumentSymbolProvider', uri)) ?? [];
       if (!symbols.length) {
@@ -75,7 +76,7 @@ export async function* unchangedCallers(dir: string, files: ChangedFile[], hunks
     }
     unread = left;
     yield { callers: [...callers], more };
-    if (!unread.length || tries === TRIES) return;
+    if (!unread.length || functions === MAX_FUNCTIONS || tries === TRIES) return;
     await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
   }
 }

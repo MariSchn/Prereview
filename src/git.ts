@@ -6,6 +6,9 @@ import * as path from 'path';
 
 export type Status = 'A' | 'M' | 'D' | 'R';
 
+// The mode git gives a submodule, and a folder that is a git repository of its own
+export const REPOSITORY = '160000';
+
 export interface ChangedFile {
   path: string;
   oldPath: string;
@@ -96,17 +99,17 @@ export function manifestChanges(file: string, before: string, after: string): { 
 }
 
 // Which of these paths are lock files or generated, so they can be kept out of the way
-export async function generatedPaths(cwd: string, paths: string[]): Promise<Set<string>> {
+export async function generatedPaths(cwd: string, paths: string[], gitDir: string[] = []): Promise<Set<string>> {
   const generated = new Set(paths.filter((p) => LOCK_FILES.test(p)));
   const rest = paths.filter((p) => !generated.has(p));
   if (!rest.length) return generated;
   // Marks from the repository's info/attributes, which no diff shows, aren't trusted: with any rule there, only lock
   // files count
-  const info = await git(cwd, ['rev-parse', '--git-path', 'info/attributes']).then((out) => fs.readFile(path.resolve(cwd, out.trim()), 'utf8')).catch(() => '');
+  const info = await git(cwd, [...gitDir, 'rev-parse', '--git-path', 'info/attributes']).then((out) => fs.readFile(path.resolve(cwd, out.trim()), 'utf8')).catch(() => '');
   if (info.split('\n').some((line) => line.trim() && !line.trim().startsWith('#'))) return generated;
   // With -z, each answer is the path, the attribute and its value; the user's attributes file, which no diff shows
   // either and the repository's config can point anywhere, isn't read
-  const args = ['-c', 'core.attributesFile=', 'check-attr', '-z', '--stdin', 'linguist-generated'];
+  const args = [...gitDir, '-c', 'core.attributesFile=', 'check-attr', '-z', '--stdin', 'linguist-generated'];
   const parts = (await git(cwd, args, rest.join('\0') + '\0').catch(() => '')).split('\0');
   for (let i = 0; i + 2 < parts.length; i += 3) if (parts[i + 2] === 'set' || parts[i + 2] === 'true') generated.add(parts[i]);
   return generated;
@@ -127,10 +130,10 @@ const PINNED = [
   ...['-c', 'core.checkStat=default', '-c', 'core.trustctime=true', '-c', 'sparse.expectFilesOutsideOfPatterns=false'],
 ];
 
-export function git(cwd: string, args: string[], input?: string, options: { env?: Record<string, string>; timeout?: number } = {}): Promise<string> {
-  const { env, timeout = TIMEOUT } = options;
+export function git(cwd: string, args: string[], input?: string, options: { env?: Record<string, string>; timeout?: number; encoding?: BufferEncoding } = {}): Promise<string> {
+  const { env, timeout = TIMEOUT, encoding = 'utf8' } = options;
   return new Promise((resolve, reject) => {
-    const child = execFile('git', [...PINNED, ...args], { cwd, maxBuffer: 64 * 1024 * 1024, timeout, env: env && { ...process.env, ...env } }, (err, stdout, stderr) => {
+    const child = execFile('git', [...PINNED, ...args], { cwd, maxBuffer: 64 * 1024 * 1024, timeout, encoding, env: env && { ...process.env, ...env } }, (err, stdout, stderr) => {
       if (!err) return resolve(stdout);
       const message = err.killed ? `git ${args[0]} did not finish within ${timeout / 1000} seconds` : stderr.trim() || err.message;
       reject(Object.assign(new Error(message), { exitCode: typeof err.code === 'number' ? err.code : undefined }));
@@ -159,11 +162,13 @@ export function hasAttrSource(version: number[]): boolean {
 }
 
 // Options that make git use the repository's own record of a linked worktree, not the checkout's .git, which whoever
-// writes to the checkout can replace with, or point at, a git dir whose config runs programs
-export async function gitDirOptions(root: string, dir: string): Promise<string[]> {
+// writes to the checkout can replace with, or point at, a git dir whose config runs programs. The .git of `root`, the
+// checkout opened, is trusted, as that record is found through it.
+export async function gitDirOptions(root: string, dir: string, trees?: Worktree[]): Promise<string[]> {
   const real = await fs.realpath(dir);
+  if (real === (await fs.realpath(root))) return [];
   // Only the main checkout, as the repository records it, keeps its git dir in its own .git
-  const main = (await worktreeList(root))[0];
+  const main = (trees ?? (await worktreeList(root)))[0];
   if (main && real === (await fs.realpath(main.dir).catch(() => ''))) return [];
   const records = path.join(await commonDir(root), 'worktrees');
   for (const id of await fs.readdir(records).catch(() => [])) {
@@ -195,6 +200,8 @@ export function defaultBase(refs: string[]): string | undefined {
 
 // The checked-out submodules of a repository, nested ones too, as paths relative to it
 export async function submodules(root: string): Promise<string[]> {
+  // Asking git takes long, also where there are none
+  if (!(await fs.stat(path.join(root, '.gitmodules')).catch(() => undefined))) return [];
   const out = await git(root, ['submodule', 'foreach', '--quiet', '--recursive', 'printf "%s\\0" "$displaypath"']);
   return out.split('\0').filter(Boolean);
 }
@@ -222,10 +229,13 @@ export async function worktreeList(root: string): Promise<Worktree[]> {
     throw e;
   });
   const list = parseWorktreeList(out);
-  // A submodule's main worktree is listed as its git dir, inside the repository's .git/modules
+  // git lists the main checkout as its git dir when that isn't in it: a submodule's, which records its checkout, or one
+  // made with --separate-git-dir, which only the checkout itself knows
   const main = list[0];
   if (main && !(await fs.stat(path.join(main.dir, '.git')).catch(() => undefined))) {
-    main.dir = (await git(main.dir, ['rev-parse', '--show-toplevel']).catch(() => main.dir)).trim();
+    const [own, common, top] = (await git(root, ['rev-parse', '--git-dir', '--git-common-dir', '--show-toplevel']).catch(() => '')).split('\n');
+    if (top && path.resolve(root, own) === path.resolve(root, common)) main.dir = top;
+    else main.dir = (await git(main.dir, ['rev-parse', '--show-toplevel']).catch(() => main.dir)).trim();
   }
   return list;
 }
@@ -249,7 +259,9 @@ function rev(ref: string): string {
 export async function commitOf(root: string, ref: string): Promise<string> {
   try {
     return (await git(root, ['rev-parse', '--verify', '--quiet', `${rev(ref)}^{commit}`])).trim();
-  } catch {
+  } catch (e) {
+    // git exits with 1 when it doesn't know the name
+    if ((e as GitError).exitCode !== 1) throw e;
     throw new Error(`"${ref}" isn't a branch, tag or commit in this repository.`);
   }
 }
@@ -258,16 +270,62 @@ export async function revParse(root: string, ref: string): Promise<string> {
   return (await git(root, ['rev-parse', rev(ref)])).trim();
 }
 
-export async function mergeBase(root: string, a: string, b: string): Promise<string> {
-  return (await git(root, ['merge-base', rev(a), rev(b)])).trim();
+export async function mergeBase(root: string, base: string, head: string): Promise<string> {
+  const args = ['merge-base', rev(base), rev(head)];
+  try {
+    return (await git(root, args)).trim();
+  } catch (e) {
+    // git exits with 1 when there is none
+    if ((e as GitError).exitCode === 1) throw new Error(`"${base}" and the changes under review have no commit in common, so they can't be compared.`);
+    // Says which one isn't there, if that is why
+    await commitOf(root, base);
+    await commitOf(root, head);
+    throw e;
+  }
 }
 
 export async function show(root: string, sha: string, file: string): Promise<string> {
-  return git(root, ['show', `${rev(sha)}:${file}`]);
+  const name = `${rev(sha)}:${file}`;
+  return (await batched(root, name)) ?? git(root, ['show', name]);
 }
 
 export async function catBlob(root: string, sha: string): Promise<string> {
-  return git(root, ['cat-file', 'blob', rev(sha)]);
+  const name = rev(sha);
+  return (await batched(root, name)) ?? git(root, ['cat-file', 'blob', name]);
+}
+
+const asked = new Map<string, { name: string; answer: (text: string | undefined) => void }[]>();
+
+// A file's text from a git process that reads all those asked for at the same moment, as for a diff of all changes.
+// Undefined for one asked for alone, and for what isn't a file or can't be read.
+function batched(root: string, name: string): Promise<string | undefined> {
+  // git reads one name a line
+  if (/[\r\n]/.test(name)) return Promise.resolve(undefined);
+  return new Promise((answer) => {
+    const list = asked.get(root) ?? [];
+    if (list.push({ name, answer }) > 1) return;
+    asked.set(root, list);
+    setImmediate(async () => {
+      asked.delete(root);
+      const texts = list.length > 1 ? await catFiles(root, list.map((a) => a.name)).catch(() => []) : [];
+      list.forEach((a, i) => a.answer(texts[i]));
+    });
+  });
+}
+
+async function catFiles(root: string, names: string[]): Promise<(string | undefined)[]> {
+  // One character a byte, as git gives sizes in bytes
+  const out = await git(root, ['cat-file', '--batch'], names.join('\n') + '\n', { encoding: 'latin1' });
+  let at = 0;
+  return names.map(() => {
+    const line = out.slice(at, out.indexOf('\n', at));
+    at += line.length + 1;
+    const [, type, size] = /^[0-9a-f]+ (\w+) (\d+)$/.exec(line) ?? [];
+    if (!size) return undefined;
+    const text = out.slice(at, at + Number(size));
+    at += text.length + 1;
+    return type === 'blob' ? Buffer.from(text, 'latin1').toString() : undefined;
+  });
 }
 
 // The blob of each of these paths at a commit, or undefined where it has none. Paths can't hold line breaks.
@@ -280,10 +338,10 @@ export async function blobIds(root: string, sha: string, paths: string[]): Promi
 
 // Which of these paths, relative to `cwd`, git ignores, or undefined when git can't tell, for example for a path
 // inside a submodule. Tracked files are never ignored.
-export async function ignoredPaths(cwd: string, paths: string[]): Promise<Set<string> | undefined> {
+export async function ignoredPaths(cwd: string, paths: string[], gitDir: string[] = []): Promise<Set<string> | undefined> {
   if (!paths.length) return new Set();
   try {
-    return new Set((await git(cwd, ['check-ignore', '--stdin', '-z'], paths.join('\0') + '\0')).split('\0').filter(Boolean));
+    return new Set((await git(cwd, [...gitDir, 'check-ignore', '--stdin', '-z'], paths.join('\0') + '\0')).split('\0').filter(Boolean));
   } catch (e) {
     // Exit code 1 means none of them is ignored
     return (e as GitError).exitCode === 1 ? new Set() : undefined;
@@ -396,20 +454,45 @@ export function parseNumstat(out: string): Map<string, { added?: number; deleted
   return stats;
 }
 
+// The untracked files of a checkout. git doesn't look into a folder that is a repository of its own, which counts as one
+// file, unless it is one of this repository's worktrees.
+async function untrackedFiles(run: Git, cwd: string): Promise<string[]> {
+  const files = (await run(['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean);
+  if (!files.some((f) => f.endsWith('/'))) return files;
+  const own = await worktreeList(cwd);
+  return files.filter((f) => !f.endsWith('/') || !own.some((w) => !path.relative(w.dir, path.join(cwd, f)))).map((f) => f.replace(/\/$/, ''));
+}
+
 // The files that differ between `base` and the target. `global` holds options for git calls in the target's checkout.
 export async function changedFiles(root: string, base: string, target: { ref?: string; dir?: string }, global: string[] = []): Promise<ChangedFile[]> {
+  return (await diffOf(root, base, target, global)).files;
+}
+
+// The same with the patch hunksIn reads. Options and the environment override configuration that would merge, move, hide
+// or reword hunks.
+export function changedFilesAndPatch(root: string, base: string, target: { ref?: string; dir?: string }, global: string[] = []): Promise<{ files: ChangedFile[]; patch: string }> {
+  const lines = ['-U0', '--inter-hunk-context=0', '--no-color', '--no-ext-diff', '--no-textconv', '--submodule=short', '--src-prefix=a/', '--dst-prefix=b/'];
+  return diffOf(root, base, target, global, lines);
+}
+
+// `lines` holds the options for a patch. git makes it while it counts the lines, as one process would do both in turn.
+async function diffOf(root: string, base: string, target: { ref?: string; dir?: string }, global: string[], lines?: string[]): Promise<{ files: ChangedFile[]; patch: string }> {
   const cwd = target.dir ?? root;
   const run: Git = (args, input, options) => git(cwd, [...global, ...args], input, options);
   const range = target.ref ? [rev(base), rev(target.ref)] : [rev(base)];
-  const args = ['diff', '--raw', '--numstat', '-z', '-M', '--no-abbrev', '--ignore-submodules=none', ...range];
-  const parts = (target.dir ? await worktreeDiff(run, cwd, global, args) : await run(args)).split('\0');
+  const diff = (options: string[], env?: Record<string, string>) =>
+    run(['-c', 'core.quotePath=false', 'diff', ...options, '-M', '--ignore-submodules=none', ...range], undefined, { env: { ...env, GIT_DIFF_OPTS: '' } });
+  const both = (env?: Record<string, string>) => Promise.all([diff(['--raw', '--numstat', '-z', '--no-abbrev'], env), lines ? diff(lines, env) : '']);
+  const [[out, patch], untracked] = await Promise.all([target.dir ? worktreeDiff(run, cwd, global, both) : both(), target.dir ? untrackedFiles(run, cwd) : []]);
+  const parts = out.split('\0');
   const [raw, end] = readRaw(parts);
   const stats = parseNumstat(parts.slice(end).join('\0'));
   const files = raw.map((f) => ({ ...f, ...stats.get(f.path) }));
-  if (!target.dir) return files;
-  const untracked = (await run(['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter((file) => file && !file.endsWith('/'));
-  const counts = await mapLimit(untracked, 16, (file) => lineCount(path.join(cwd, file)));
-  const fileMode = untracked.length > 0 && (await run(['config', '--bool', 'core.fileMode']).catch(() => '')).trim() !== 'false';
+  if (!target.dir) return { files, patch };
+  const [counts, fileMode] = await Promise.all([
+    mapLimit(untracked, 16, (file) => lineCount(path.join(cwd, file))),
+    untracked.length > 0 && run(['config', '--bool', 'core.fileMode']).then((out) => out.trim() !== 'false', () => true),
+  ]);
   const modes = await mapLimit(untracked, 16, (file) => addedMode(path.join(cwd, file), fileMode));
   const deleted = new Map(files.map((f, i) => [f.path, i] as const).filter(([, i]) => files[i].status === 'D'));
   untracked.forEach((file, k) => {
@@ -418,7 +501,7 @@ export async function changedFiles(root: string, base: string, target: { ref?: s
     if (gone !== undefined) files[gone] = { ...files[gone], status: 'M', added: counts[k].added, mode: modes[k] };
     else files.push({ path: file, oldPath: file, status: 'A', ...counts[k], mode: modes[k] });
   });
-  return files;
+  return { files, patch };
 }
 
 // A change git shows as one `@@` section of a `-U0` diff: `added` lines on the new side from `start`, or with none, a
@@ -437,30 +520,13 @@ export interface Hunk {
   mode?: true;
 }
 
-// The hunks of each changed file, by its path. Options and the environment override configuration that would merge,
-// move, hide or reword hunks, and the base's attributes are used, so the checkout's can't pick a filter for git to
-// run. A file the patch lacks or whose header can't be read is one hunk over all its lines. The hunks of the files in
-// `keep` keep their lines.
-export async function changedHunks(
-  root: string,
-  base: string,
-  target: { ref?: string; dir?: string },
-  files: ChangedFile[],
-  keep = new Set<string>(),
-): Promise<Map<string, Hunk[]>> {
-  const cwd = target.dir ?? root;
-  const attr = hasAttrSource(await gitVersion()) ? [`--attr-source=${rev(base)}`] : [];
-  const range = target.ref ? [rev(base), rev(target.ref)] : [rev(base)];
-  const args = [
-    ...['-c', 'core.quotePath=false', ...attr, 'diff', '-U0', '--inter-hunk-context=0', '--no-color', '--no-ext-diff', '--no-textconv'],
-    ...['--submodule=short', '--ignore-submodules=none', '--src-prefix=a/', '--dst-prefix=b/', '-M', ...range],
-  ];
-  const run: Git = (args, input, options) => git(cwd, args, input, options);
-  const env = { GIT_DIFF_OPTS: '' };
-  const patch = parsePatch(target.dir ? await worktreeDiff(run, cwd, [], args, env) : await run(args, undefined, { env }));
+// The hunks of each changed file in a patch, by its path. A file the patch lacks or whose header can't be read is one hunk
+// over all its lines. The hunks of the files in `keep` keep their lines.
+export function hunksIn(patch: string, files: ChangedFile[], keep = new Set<string>()): Map<string, Hunk[]> {
+  const found = parsePatch(patch);
   return new Map(
     files.map((f) => {
-      const p = patch.get(f.path);
+      const p = found.get(f.path);
       // A file removed from the index and written again is only a deletion in the patch
       if (!p?.hunks || p.deleted !== (f.status === 'D')) return [f.path, [{ start: f.added ? 1 : 0, added: f.added ?? 0, deleted: f.deleted ?? 0 }]];
       const mode = p.mode ? { mode: true as const } : {};
@@ -468,49 +534,6 @@ export async function changedHunks(
       return [f.path, p.hunks.map(({ lines, ...h }) => ({ ...h, ...mode, ...(keep.has(f.path) && { lines }) }))];
     }),
   );
-}
-
-// Whether a word occurs as a whole word in the files of a commit or, in a checkout, of its tracked and untracked files,
-// with `base`'s attributes, as for changedHunks; also when git can't tell
-export async function hasWord(root: string, base: string, where: { ref?: string; dir?: string }, word: string): Promise<boolean> {
-  return (await grepLines(root, base, where, ['-w', '-F', '-e', word]))?.length !== 0;
-}
-
-export interface GrepLine {
-  file: string;
-  line: number;
-  text: string;
-}
-
-// The lines git grep finds with these options in the files of a commit or, in a checkout, of its tracked and untracked
-// files, limited to `paths`, with `base`'s attributes, as for changedHunks; undefined when git can't tell or finds
-// a binary file
-export async function grepLines(root: string, base: string, where: { ref?: string; dir?: string }, options: string[], paths: string[] = []): Promise<GrepLine[] | undefined> {
-  const attr = hasAttrSource(await gitVersion()) ? [`--attr-source=${rev(base)}`] : [];
-  const grep = (extra: string[], ref: string[]) => [...attr, 'grep', '-n', '-z', ...options, ...extra, ...ref, '--', ...paths];
-  const read = (out: Promise<string>, prefix = '') =>
-    out.then(
-      (text) => {
-        const found: GrepLine[] = [];
-        for (const record of text.split('\n').filter(Boolean)) {
-          const [file, line, ...rest] = record.split('\0');
-          if (!rest.length || !file.startsWith(prefix) || !/^\d+$/.test(line)) return undefined;
-          found.push({ file: file.slice(prefix.length), line: Number(line), text: rest.join('\0') });
-        }
-        return found;
-      },
-      (e: GitError) => (e.exitCode === 1 ? [] : undefined),
-    );
-  const { dir } = where;
-  if (!dir) return read(git(root, grep([], [rev(where.ref!)])), `${where.ref}:`);
-  const run: Git = (args, input, options) => git(dir, args, input, options);
-  // --untracked skips tracked files that match an ignore pattern, so both are asked
-  return withOwnIndex(dir, [], async (index) => {
-    if (index) await unhide(run, index);
-    const both = await Promise.all([read(run(grep([], []), undefined, { env: index })), read(run(grep(['--untracked'], []), undefined, { env: index }))]);
-    if (!both[0] || !both[1]) return undefined;
-    return [...new Map([...both[0], ...both[1]].map((m) => [`${m.file}\0${m.line}`, m])).values()];
-  }).catch(() => undefined);
 }
 
 const HUNK = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
@@ -617,20 +640,24 @@ async function addedMode(file: string, fileMode: boolean): Promise<string | unde
   const stat = await fs.lstat(file).catch(() => undefined);
   if (!stat) return undefined;
   if (stat.isSymbolicLink()) return '120000';
+  if (stat.isDirectory()) return REPOSITORY;
   return fileMode && stat.mode & 0o100 ? '100755' : '100644';
 }
 
 type Git = (args: string[], input?: string, options?: { env?: Record<string, string> }) => Promise<string>;
 
-// Clears the assume-unchanged and skip-worktree marks, which keep files out of a diff, in Prereview's own index
-async function unhide(git: Git, env: Record<string, string>): Promise<void> {
+// Clears the assume-unchanged and skip-worktree marks, which keep files out of a diff, in Prereview's own index, once
+// `diff` no longer uses it, and returns whether there were any
+async function unhide(git: Git, env: Record<string, string>, diff: Promise<unknown>): Promise<boolean> {
   // A lowercase tag means assume-unchanged, S or s skip-worktree
   const entries = (await git(['ls-files', '-v', '-z'], undefined, { env })).split('\0').filter(Boolean);
   const assumed = entries.filter((e) => /^[a-z]/.test(e)).map((e) => e.slice(2));
   const skipped = entries.filter((e) => /^[Ss]/.test(e)).map((e) => e.slice(2));
+  if (!assumed.length && !skipped.length) return false;
+  await diff;
   // Two calls, since one with both flags clears only assume-unchanged
   if (assumed.length) await git(['update-index', '--no-assume-unchanged', '-z', '--stdin'], assumed.join('\0') + '\0', { env });
-  if (!skipped.length) return;
+  if (!skipped.length) return true;
   // In a sparse checkout, files outside it are marked skip-worktree and would all show as deleted. git still clears
   // the mark on files that are on disk, and the agent can claim a sparse checkout, so files whose index entry
   // differs from HEAD, which those outside a real one never do, are cleared too. A deleted one stays hidden.
@@ -644,13 +671,17 @@ async function unhide(git: Git, env: Record<string, string>): Promise<void> {
     if (differ) clear = skipped.filter((file) => differ.has(file));
   }
   if (clear.length) await git(['update-index', '--no-skip-worktree', '-z', '--stdin'], clear.join('\0') + '\0', { env });
+  return assumed.length + clear.length > 0;
 }
 
-// Runs a diff of a worktree on Prereview's own index, with the files the worktree's index hides shown
-function worktreeDiff(run: Git, cwd: string, global: string[], args: string[], env: Record<string, string> = {}): Promise<string> {
+// Runs a diff of a worktree on Prereview's own index, with the files the worktree's index hides shown. It rarely hides
+// any, so the diff doesn't wait to know, and runs again if it did.
+function worktreeDiff<T>(run: Git, cwd: string, global: string[], diff: (env?: Record<string, string>) => Promise<T>): Promise<T> {
   return withOwnIndex(cwd, global, async (index) => {
-    if (index) await unhide(run, index);
-    return run(args, undefined, { env: { ...index, ...env } });
+    const first = diff(index);
+    if (!index) return first;
+    const [out, hidden] = await Promise.all([first, unhide(run, index, first)]);
+    return hidden ? diff(index) : out;
   });
 }
 

@@ -2764,6 +2764,11 @@ textarea:focus {
   outline: none;
 }
 
+/* Being saved */
+textarea[readonly] {
+  opacity: 0.6;
+}
+
 .reply-box {
   display: flex;
   gap: 12px;

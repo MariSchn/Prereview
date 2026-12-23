@@ -133,3 +133,21 @@ test('lines removed after a function change what holds them, not the function ab
     registered.forEach((r) => r.dispose());
   }
 });
+
+test('once it knows as many functions as it asks about, it looks at no more files', async () => {
+  const files = Array.from({ length: 60 }, (_, i): ChangedFile => ({ path: `f${i}.ts`, oldPath: `f${i}.ts`, status: 'M' }));
+  const hunks = new Map(files.map((f) => [f.path, [{ start: 1, added: 1, deleted: 0 }]]));
+  let asked = 0;
+  const registered = [
+    // The first file has no symbols, for which it would look again
+    vscode.commands.registerCommand('vscode.executeDocumentSymbolProvider', () => (asked++ ? [symbol('f', 0, 3)] : [])),
+    vscode.commands.registerCommand('vscode.prepareCallHierarchy', (uri: vscode.Uri) => [item('f', path.basename(uri.fsPath), 0)]),
+    vscode.commands.registerCommand('vscode.provideIncomingCalls', () => []),
+  ];
+  try {
+    assert.strictEqual((await looks(unchangedCallers(dir, files, hunks))).length, 1);
+    assert.strictEqual(asked, 41);
+  } finally {
+    registered.forEach((r) => r.dispose());
+  }
+});
