@@ -1121,6 +1121,7 @@
     "watch:webview": "tsc -watch -p src/webview",
     "test": "npm run compile && node --test \"out/test/**/*.test.js\"",
     "package": "vsce package",
+    "install:editors": "scripts/install.sh",
     "test:integration": "npm run compile && node out/test/integration/runTests.js"
   },
   "devDependencies": {

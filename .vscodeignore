@@ -4,6 +4,7 @@ out/test/**
 .vscode/**
 .github/**
 docs/**
+scripts/**
 media/logo.svg
 tsconfig.json
 .gitignore
