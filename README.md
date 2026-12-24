@@ -16,7 +16,7 @@
 Comment on your coding agent's changes inside VS Code or Cursor, send the review back, and read the reply in the same thread. Nothing is pushed, and there is no pull request.
 
 <p align="center">
-  <img src="docs/assets/demo.gif" width="880" alt="Starting a review, commenting on a line, sending it to the agent, and resolving the thread after the reply">
+  <img src="docs/assets/demo.gif" width="880" alt="Opening the code from the walkthrough the agent was asked for, commenting on a line, sending the review to the agent, and resolving the thread after the reply">
 </p>
 
 ## Why
